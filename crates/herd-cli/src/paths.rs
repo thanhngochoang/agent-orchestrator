@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
 #[derive(Debug, Clone)]
 pub struct HerdPaths {
@@ -25,7 +25,13 @@ impl HerdPaths {
             other => anyhow::Error::new(other),
         })?;
         let herd_home = match std::env::var_os("HERD_HOME") {
-            Some(h) if !h.is_empty() => PathBuf::from(h),
+            Some(h) if !h.is_empty() => {
+                let h = PathBuf::from(h);
+                if !h.is_absolute() {
+                    bail!("HERD_HOME must be an absolute path, got {}", h.display());
+                }
+                h
+            }
             _ => {
                 let home = std::env::var_os("HOME")
                     .context("HOME is not set and HERD_HOME was not given")?;

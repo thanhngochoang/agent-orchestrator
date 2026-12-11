@@ -161,3 +161,27 @@ fn stubs_report_not_implemented() {
         .failure()
         .stderr(predicate::str::contains("not implemented"));
 }
+
+#[test]
+fn relative_herd_home_is_rejected() {
+    let env = TestEnv::new();
+    env.herd(["profile", "list"])
+        .env("HERD_HOME", "~/.herd")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "HERD_HOME must be an absolute path",
+        ));
+}
+
+#[test]
+fn existing_herd_home_mode_is_untouched() {
+    let env = TestEnv::new();
+    std::fs::set_permissions(&env.herd_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    env.herd(["profile", "add", "a", "--kind", "claude"])
+        .assert()
+        .success();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&env.herd_home), 0o755);
+    assert_eq!(mode(&env.herd_home.join("profiles")), 0o700);
+}

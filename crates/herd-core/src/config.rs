@@ -159,6 +159,11 @@ impl HerdConfig {
             }
             match p.kind {
                 ProfileKind::Local => {
+                    if p.home.is_none() {
+                        return invalid(format!(
+                            "profiles.{id}.home is required for kind \"local\""
+                        ));
+                    }
                     if p.endpoint.is_none() {
                         return invalid(format!(
                             "profiles.{id}.endpoint is required for kind \"local\""
@@ -169,6 +174,14 @@ impl HerdConfig {
                             "profiles.{id}.model is required for kind \"local\""
                         ));
                     }
+                }
+                ProfileKind::Claude if p.config_dir.is_none() => {
+                    return invalid(format!(
+                        "profiles.{id}.config_dir is required for kind \"claude\""
+                    ));
+                }
+                ProfileKind::Codex if p.home.is_none() => {
+                    return invalid(format!("profiles.{id}.home is required for kind \"codex\""));
                 }
                 ProfileKind::Exec if p.command.is_empty() => {
                     return invalid(format!(
@@ -217,7 +230,10 @@ mod tests {
 
     #[test]
     fn profile_defaults_and_kind() {
-        let c = HerdConfig::from_toml_str("[profiles.claude-max]\nkind = \"claude\"\n").unwrap();
+        let c = HerdConfig::from_toml_str(
+            "[profiles.claude-max]\nkind = \"claude\"\nconfig_dir = \"/x\"\n",
+        )
+        .unwrap();
         let p = &c.profiles["claude-max"];
         assert_eq!(p.kind, ProfileKind::Claude);
         assert_eq!(p.max_concurrent, 1);
@@ -257,5 +273,22 @@ mod tests {
             HerdConfig::load(&dir.path().join("missing.toml")),
             Err(ConfigError::Io(_))
         ));
+    }
+
+    #[test]
+    fn isolation_dirs_are_required() {
+        for (bad, key) in [
+            ("[profiles.a]\nkind = \"claude\"\n", "profiles.a.config_dir"),
+            ("[profiles.a]\nkind = \"codex\"\n", "profiles.a.home"),
+            (
+                "[profiles.a]\nkind = \"local\"\nendpoint = \"u\"\nmodel = \"m\"\n",
+                "profiles.a.home",
+            ),
+        ] {
+            match HerdConfig::from_toml_str(bad) {
+                Err(ConfigError::Invalid(m)) => assert!(m.contains(key), "{m}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
     }
 }

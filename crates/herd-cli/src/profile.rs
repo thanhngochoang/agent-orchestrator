@@ -111,7 +111,8 @@ pub fn add_profile(
         kind,
         ProfileKind::Claude | ProfileKind::Codex | ProfileKind::Local
     ) {
-        mkdir_0700(&paths.herd_home)?;
+        std::fs::create_dir_all(&paths.herd_home)
+            .with_context(|| format!("cannot create {}", paths.herd_home.display()))?;
         mkdir_0700(&paths.herd_home.join("profiles"))?;
         mkdir_0700(&profile_dir)?;
     }
