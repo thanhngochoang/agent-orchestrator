@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use herd_cli::inbox::{self, Verdict};
 use herd_cli::paths::HerdPaths;
 use herd_cli::profile;
@@ -29,6 +29,8 @@ enum Cmd {
     /// Manage tasks
     #[command(subcommand)]
     Task(TaskCmd),
+    /// Draft a plan for a goal with the planner agent
+    Plan(PlanArgs),
     /// Show tasks and runs
     Status,
     /// Start every queued task that may run now
@@ -143,6 +145,18 @@ enum TaskCmd {
     },
 }
 
+/// `herd plan "<goal>" [--agent <p>]`; subcommands on plans will sit next
+/// to the positional goal (a goal equal to a subcommand name is taken as one).
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+struct PlanArgs {
+    /// What the plan should achieve
+    goal: Option<String>,
+    /// Planner profile (default: routing.planner in herd.toml)
+    #[arg(long)]
+    agent: Option<String>,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Kind {
     Claude,
@@ -232,6 +246,20 @@ fn run(cli: Cli) -> Result<i32> {
             let (out, code) = block_on(task::add_task(&paths, args))?;
             print!("{out}");
             Ok(code)
+        }
+        Cmd::Plan(PlanArgs { goal, agent }) => {
+            let Some(goal) = goal else {
+                anyhow::bail!("herd plan needs a goal: herd plan \"<goal>\" [--agent <profile>]");
+            };
+            print!(
+                "{}",
+                block_on(herd_cli::plan::plan_command(
+                    &paths()?,
+                    &goal,
+                    agent.as_deref()
+                ))?
+            );
+            Ok(0)
         }
         Cmd::Status => {
             print!("{}", block_on(task::status(&paths()?))?);

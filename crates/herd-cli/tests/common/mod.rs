@@ -280,7 +280,8 @@ impl TestEnv {
 /// Fake `claude` CLI driven by `$CLAUDE_CONFIG_DIR/scenario` (read on fd 3,
 /// so `read` consumes the process's stdin). Commands: `emit <json>`, `read`
 /// (one stdin line appended to `received.jsonl`), `sleep <s>`,
-/// `stderr <text>`, `exit <n>`, `wait-eof`. Argv goes to `argv.txt`.
+/// `stderr <text>`, `exit <n>`, `wait-eof`, `sh <command line>` (run with
+/// `sh -c` in the agent's cwd, stdin from `/dev/null`). Argv goes to `argv.txt`.
 pub fn fake_claude_script() -> String {
     format!(
         r#"#!/bin/sh
@@ -304,6 +305,7 @@ while IFS= read -r line <&3; do
     stderr) printf '%s\n' "$arg" >&2 ;;
     exit) exit "$arg" ;;
     wait-eof) cat > /dev/null ;;
+    sh) sh -c "$arg" < /dev/null ;;
   esac
 done
 exit 0

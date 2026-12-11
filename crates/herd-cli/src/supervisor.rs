@@ -18,6 +18,11 @@
 //! - Once the agent's pipes are closed (or the drain grace ran out) its whole
 //!   process group is SIGKILLed before the diff is taken, so a detached
 //!   grandchild cannot keep changing the worktree after `diff.patch` exists.
+//! - Planner tasks (`TaskKind::Planner`) get no commit, diff or verify: on
+//!   every path to the end the plan file is written (the planner's
+//!   `HERD_PLAN.toml`, or a skeleton with the reason), the plan moves to
+//!   `Draft`, and the planner's worktree and branch are removed, all before
+//!   the final run state (success → `Done { verify_passed: None }`).
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -35,8 +40,8 @@ use herd_adapters::claude::Outcome;
 use herd_approvals::Policy;
 use herd_core::config::{HerdConfig, ProfileKind, VerifyConfig};
 use herd_core::env::agent_env;
-use herd_core::ids::RunId;
-use herd_core::state::{FailureKind, RunState};
+use herd_core::ids::{PlanId, RunId};
+use herd_core::state::{FailureKind, RunState, TaskKind};
 use herd_git::Worktree;
 use herd_store::{RunRecord, Store, TaskRecord};
 use serde::Serialize;
@@ -157,7 +162,13 @@ pub async fn supervise(paths: &HerdPaths, run: &RunId) -> Result<()> {
     if rec.state != RunState::Starting {
         bail!("run {run} is {:?}, expected Starting", rec.state);
     }
-    let result = run_to_end(paths, &store, &rec, &dir, &log).await;
+    // A planner's plan; `None` for work tasks (or an unreadable task, which
+    // fails the run before the agent starts anyway).
+    let planner = match store.get_task(&rec.task).await {
+        Ok(Some(t)) if t.kind == TaskKind::Planner => t.plan,
+        _ => None,
+    };
+    let result = run_to_end(paths, &store, &rec, &dir, &log, planner.as_ref()).await;
     // The run's final state is written: its slot is free for the queue.
     dispatch_on_exit(paths, &store, &log).await;
     result
@@ -182,6 +193,7 @@ async fn run_to_end(
     rec: &RunRecord,
     dir: &Path,
     log: &SupLog,
+    planner: Option<&PlanId>,
 ) -> Result<()> {
     let run = &rec.id;
     let my_pid = std::process::id() as i32;
@@ -201,6 +213,10 @@ async fn run_to_end(
         Ok(Some(s)) => s,
         Ok(None) => {
             log.line("abort requested before the agent started; not starting it");
+            if let Some(plan) = planner {
+                let contents = planner_skeleton(&RunState::Aborted);
+                crate::planner::finish_planner(paths, store, rec, plan, &contents, log).await;
+            }
             store
                 .set_run_state(run, &RunState::Aborted)
                 .await
@@ -209,6 +225,10 @@ async fn run_to_end(
         }
         Err(e) => {
             log.line(format_args!("run failed before the agent started: {e:#}"));
+            if let Some(plan) = planner {
+                let contents = planner_skeleton(&RunState::Failed(FailureKind::Unknown));
+                crate::planner::finish_planner(paths, store, rec, plan, &contents, log).await;
+            }
             if let Err(e2) = store
                 .set_run_state(run, &RunState::Failed(FailureKind::Unknown))
                 .await
@@ -223,7 +243,17 @@ async fn run_to_end(
         started.pgid,
         started.worktree.path.display()
     ));
-    monitor(store, run, started, dir, log, drain_grace).await
+    let planner = planner.map(|plan| (paths, rec, plan));
+    monitor(store, run, started, dir, log, drain_grace, planner).await
+}
+
+/// Plan file of a planner run that did not succeed.
+fn planner_skeleton(state: &RunState) -> String {
+    let word = match state {
+        RunState::Aborted => "aborted",
+        _ => "failed",
+    };
+    herd_core::plan::skeleton(&format!("planner run {word}"))
 }
 
 struct Started {
@@ -508,6 +538,7 @@ async fn monitor(
     dir: &Path,
     log: &SupLog,
     drain_grace: Duration,
+    planner: Option<(&HerdPaths, &RunRecord, &PlanId)>,
 ) -> Result<()> {
     let Started {
         mut child,
@@ -655,6 +686,50 @@ async fn monitor(
         log.line(format_args!("cannot record exit code: {e}"));
     }
 
+    let verdict = match (&outcome, &status) {
+        (Some(o), _) => claude_run::verdict(o, exit_code),
+        (None, Ok(s)) if s.success() => Verdict::Verify,
+        (None, Ok(_)) => Verdict::Failed(FailureKind::TaskFailed),
+        (None, Err(_)) => Verdict::Failed(FailureKind::Unknown),
+    };
+
+    if let Some((paths, rec, plan)) = planner {
+        let next = if abort_requested(store, run, log).await {
+            RunState::Aborted
+        } else {
+            match verdict {
+                Verdict::Verify => RunState::Done {
+                    verify_passed: None,
+                },
+                Verdict::Failed(kind) => {
+                    if let Some(o) = &outcome {
+                        claude_run::mark_profile(store, &rec.profile, &kind, o, log).await;
+                    }
+                    RunState::Failed(kind)
+                }
+            }
+        };
+        let contents = match next {
+            RunState::Done { .. } => {
+                crate::planner::collect_plan(&worktree.path).unwrap_or_else(|why| {
+                    log.line(format_args!("no usable plan: {why}"));
+                    herd_core::plan::skeleton(&why)
+                })
+            }
+            _ => planner_skeleton(&next),
+        };
+        // Not under `heartbeat_while`: a heartbeat write while this future
+        // is suspended inside its own write transaction would wait on it.
+        crate::planner::finish_planner(paths, store, rec, plan, &contents, log).await;
+        log.line(format_args!("planner run finished: {next:?}"));
+        let result = store
+            .set_run_state(run, &next)
+            .await
+            .with_context(|| format!("cannot mark run {run} as {next:?}"));
+        expire_requests(store, run, log).await;
+        return result;
+    }
+
     // Commit and diff before verify, so files verify creates stay out of both.
     heartbeat_while(
         store,
@@ -664,12 +739,6 @@ async fn monitor(
     )
     .await;
 
-    let verdict = match (&outcome, &status) {
-        (Some(o), _) => claude_run::verdict(o, exit_code),
-        (None, Ok(s)) if s.success() => Verdict::Verify,
-        (None, Ok(_)) => Verdict::Failed(FailureKind::TaskFailed),
-        (None, Err(_)) => Verdict::Failed(FailureKind::Unknown),
-    };
     let next = if abort_requested(store, run, log).await {
         RunState::Aborted
     } else {

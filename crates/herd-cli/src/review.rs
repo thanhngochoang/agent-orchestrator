@@ -139,9 +139,8 @@ async fn task_runs(paths: &HerdPaths, task: &str) -> Result<(Store, TaskId, Vec<
     let no_such = || anyhow!("no such task {task}");
     let id = TaskId::parse(task).map_err(|_| no_such())?;
     let store = open_existing_store(paths).await?.ok_or_else(no_such)?;
-    if store.get_task(&id).await?.is_none() {
-        return Err(no_such());
-    }
+    let rec = store.get_task(&id).await?.ok_or_else(no_such)?;
+    crate::plan::refuse_planner(&rec)?;
     let runs = store.list_runs(Some(&id)).await?;
     Ok((store, id, runs))
 }

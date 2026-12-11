@@ -44,7 +44,7 @@ async fn require_store(paths: &HerdPaths) -> Result<Store> {
 }
 
 /// Warns when worktrees would land outside `.herd/` (which herd git-ignores).
-fn warn_unignored_worktree_root(cfg: &HerdConfig) {
+pub(crate) fn warn_unignored_worktree_root(cfg: &HerdConfig) {
     let normal: std::path::PathBuf = cfg
         .project
         .worktree_root
@@ -58,6 +58,35 @@ fn warn_unignored_worktree_root(cfg: &HerdConfig) {
             cfg.project.worktree_root.display()
         );
     }
+}
+
+/// Fails unless `project.main_branch` resolves to a commit.
+pub(crate) fn require_main_commit(paths: &HerdPaths, cfg: &HerdConfig) -> Result<()> {
+    let main = &cfg.project.main_branch;
+    herd_git::resolve_commit(&paths.repo, main).map_err(|e| {
+        anyhow!("main_branch '{main}' does not resolve to a commit: {e} (set project.main_branch in herd.toml, or make an initial commit)")
+    })?;
+    Ok(())
+}
+
+/// Refuses profiles the user must fix first (`unsafe-auto-approve`,
+/// `needs-login`, ...); a cooldown ends on its own, so the task queues.
+pub(crate) async fn refuse_unusable_profiles(store: &Store, profiles: &[ProfileId]) -> Result<()> {
+    let now = now_ms();
+    for p in profiles {
+        let (status, reason) = store.get_profile_status(p).await?;
+        if !status.usable(now) && !matches!(status, ProfileStatus::Cooldown { .. }) {
+            let hint = match status {
+                ProfileStatus::UnsafeAutoApprove => {
+                    format!(" (run `herd profile check {p}` once the config is fixed)")
+                }
+                ProfileStatus::NeedsLogin => format!(" (run `herd profile login {p}`)"),
+                _ => String::new(),
+            };
+            bail!("profile \"{p}\" is {}: {reason}{hint}", status.as_str());
+        }
+    }
+    Ok(())
 }
 
 pub struct AddArgs {
@@ -103,29 +132,12 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
             profiles.len()
         );
     }
-    let main = &cfg.project.main_branch;
-    herd_git::resolve_commit(&paths.repo, main).map_err(|e| {
-        anyhow!("main_branch '{main}' does not resolve to a commit: {e} (set project.main_branch in herd.toml, or make an initial commit)")
-    })?;
+    require_main_commit(paths, &cfg)?;
 
     warn_unignored_worktree_root(&cfg);
 
     let store = open_store(paths).await?;
-    let now = now_ms();
-    for p in &profiles {
-        let (status, reason) = store.get_profile_status(p).await?;
-        // A cooldown ends on its own: the task queues until then.
-        if !status.usable(now) && !matches!(status, ProfileStatus::Cooldown { .. }) {
-            let hint = match status {
-                ProfileStatus::UnsafeAutoApprove => {
-                    format!(" (run `herd profile check {p}` once the config is fixed)")
-                }
-                ProfileStatus::NeedsLogin => format!(" (run `herd profile login {p}`)"),
-                _ => String::new(),
-            };
-            bail!("profile \"{p}\" is {}: {reason}{hint}", status.as_str());
-        }
-    }
+    refuse_unusable_profiles(&store, &profiles).await?;
 
     let prompt = args.prompt.unwrap_or_else(|| args.title.clone());
     let task = store

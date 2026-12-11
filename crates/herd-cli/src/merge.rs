@@ -77,6 +77,7 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     let id = TaskId::parse(task).map_err(|_| no_such())?;
     let store = open_existing_store(paths).await?.ok_or_else(no_such)?;
     let rec = store.get_task(&id).await?.ok_or_else(no_such)?;
+    crate::plan::refuse_planner(&rec)?;
     if rec.state != TaskState::Picked {
         bail!(
             "task {task} is {}; only a picked task can be merged (herd pick {task} <agent>)",

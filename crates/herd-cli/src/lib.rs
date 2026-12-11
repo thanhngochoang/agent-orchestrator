@@ -6,6 +6,8 @@ pub mod inbox;
 pub mod lifecycle;
 pub mod merge;
 pub mod paths;
+pub mod plan;
+pub mod planner;
 pub mod probe;
 pub mod profile;
 pub mod review;
