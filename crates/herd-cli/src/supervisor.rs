@@ -38,7 +38,7 @@ use herd_core::env::agent_env;
 use herd_core::ids::RunId;
 use herd_core::state::{FailureKind, RunState};
 use herd_git::Worktree;
-use herd_store::{RunRecord, Store};
+use herd_store::{RunRecord, Store, TaskRecord};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -157,6 +157,33 @@ pub async fn supervise(paths: &HerdPaths, run: &RunId) -> Result<()> {
     if rec.state != RunState::Starting {
         bail!("run {run} is {:?}, expected Starting", rec.state);
     }
+    let result = run_to_end(paths, &store, &rec, &dir, &log).await;
+    // The run's final state is written: its slot is free for the queue.
+    dispatch_on_exit(paths, &store, &log).await;
+    result
+}
+
+/// Starts queued tasks; failures only go to `supervisor.log`.
+async fn dispatch_on_exit(paths: &HerdPaths, store: &Store, log: &SupLog) {
+    match crate::dispatch::dispatch(paths, store).await {
+        Ok(runs) => {
+            for r in runs {
+                log.line(crate::dispatch::started_line(&r).trim_end());
+            }
+        }
+        Err(e) => log.line(format_args!("dispatch failed: {e:#}")),
+    }
+}
+
+/// Everything from registering the supervisor to writing the final run state.
+async fn run_to_end(
+    paths: &HerdPaths,
+    store: &Store,
+    rec: &RunRecord,
+    dir: &Path,
+    log: &SupLog,
+) -> Result<()> {
+    let run = &rec.id;
     let my_pid = std::process::id() as i32;
     log.line(format_args!("supervisor {my_pid} started for run {run}"));
     let drain_grace = std::env::var(DRAIN_GRACE_ENV)
@@ -168,7 +195,7 @@ pub async fn supervise(paths: &HerdPaths, run: &RunId) -> Result<()> {
         store
             .set_supervisor(run, my_pid, crate::boot::current_boot_id())
             .await?;
-        start_agent(paths, &store, &rec, &dir).await
+        start_agent(paths, store, rec, dir).await
     };
     let started = match started.await {
         Ok(Some(s)) => s,
@@ -196,7 +223,7 @@ pub async fn supervise(paths: &HerdPaths, run: &RunId) -> Result<()> {
         started.pgid,
         started.worktree.path.display()
     ));
-    monitor(&store, run, started, &dir, &log, drain_grace).await
+    monitor(store, run, started, dir, log, drain_grace).await
 }
 
 struct Started {
@@ -355,9 +382,18 @@ async fn start_agent(
         worktree,
         transcript: Transcript(Arc::new(Mutex::new(transcript))),
         commit_message: format!("herd: {} ({}, {})", task.title, rec.task, id),
-        verify: cfg.verify,
+        verify: task_verify(&task, &cfg.verify),
         claude,
     }))
+}
+
+/// The task's own verify commands when it has them (`Some(vec![])` means
+/// none), else `[verify].commands`; the timeout is always `[verify].timeout`.
+pub(crate) fn task_verify(task: &TaskRecord, cfg: &VerifyConfig) -> VerifyConfig {
+    VerifyConfig {
+        commands: task.verify.clone().unwrap_or_else(|| cfg.commands.clone()),
+        timeout: cfg.timeout,
+    }
 }
 
 pub(crate) fn base_env() -> HashMap<String, String> {

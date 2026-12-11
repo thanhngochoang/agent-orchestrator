@@ -246,10 +246,11 @@ async fn run_whose_supervisor_never_registered_is_reaped_after_30s() {
 #[tokio::test]
 async fn clean_removes_aborted_worktrees_only() {
     let env = TestEnv::with_exec_profiles(&[("s", "sleep 60"), ("d", "echo done")]);
-    env.herd(["task", "add", "Slow", "--agents", "s"])
+    // Disjoint scopes: both run at once (empty scopes would overlap).
+    env.herd(["task", "add", "Slow", "--agents", "s", "--scope", "slow"])
         .assert()
         .success();
-    env.herd(["task", "add", "Quick", "--agents", "d"])
+    env.herd(["task", "add", "Quick", "--agents", "d", "--scope", "quick"])
         .assert()
         .success();
     env.wait_task_ready("task-2").await;

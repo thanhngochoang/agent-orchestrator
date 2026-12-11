@@ -30,7 +30,7 @@ async fn task_add_runs_exec_agents_and_status_shows_them() {
 }
 
 #[tokio::test]
-async fn capacity_is_enforced_without_side_effects() {
+async fn capacity_queues_without_starting_runs() {
     let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
         "[project]\nmax_parallel = 1\n",
         &[("e", "sleep 30")],
@@ -40,17 +40,16 @@ async fn capacity_is_enforced_without_side_effects() {
         .success();
     env.herd(["task", "add", "Two", "--agents", "e"])
         .assert()
-        .failure()
-        .code(1)
-        .stderr(contains("capacity exceeded").and(contains("queueing arrives in M2")));
+        .success()
+        .stdout(contains("task-2 queued: max_parallel reached"));
     let store = env.store().await;
-    assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+    assert_eq!(store.list_tasks().await.unwrap().len(), 2);
     assert_eq!(store.list_runs(None).await.unwrap().len(), 1);
     env.kill_runs().await;
 }
 
 #[tokio::test]
-async fn per_profile_capacity_is_enforced() {
+async fn per_profile_capacity_queues() {
     // max_parallel is high enough that only the per-profile limit can trip.
     let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
         "[project]\nmax_parallel = 10\n",
@@ -61,17 +60,11 @@ async fn per_profile_capacity_is_enforced() {
         .success();
     env.herd(["task", "add", "Two", "--agents", "e,f"])
         .assert()
-        .failure()
-        .code(1)
-        .stderr(
-            contains("capacity exceeded")
-                .and(contains(
-                    "profile 'e' has 1 active run(s), max_concurrent 1",
-                ))
-                .and(contains("max_parallel").not())
-                .and(contains("profile 'f'").not()),
-        );
-    assert_eq!(env.store().await.list_tasks().await.unwrap().len(), 1);
+        .success()
+        .stdout(contains("task-2 queued: profile e busy"));
+    let store = env.store().await;
+    assert_eq!(store.list_tasks().await.unwrap().len(), 2);
+    assert_eq!(store.list_runs(None).await.unwrap().len(), 1);
     env.kill_runs().await;
 }
 
@@ -230,7 +223,7 @@ async fn read_only_commands_create_no_state() {
 }
 
 #[tokio::test]
-async fn task_add_refuses_unusable_profiles_until_cooldown_expires() {
+async fn task_add_queues_on_cooldown_and_refuses_needs_login() {
     use herd_core::request::ProfileStatus;
     let env = TestEnv::with_exec_profile("e", &["sh", "-c", "true"]);
     let store = env.store().await;
@@ -247,10 +240,11 @@ async fn task_add_refuses_unusable_profiles_until_cooldown_expires() {
         .unwrap();
     env.herd(["task", "add", "x", "--agents", "e"])
         .assert()
-        .failure()
-        .stderr(contains("profile \"e\" is cooldown: quota"));
-    assert!(store.list_tasks().await.unwrap().is_empty());
+        .success()
+        .stdout(contains("task-1 queued: profile e unusable"));
+    assert!(store.list_runs(None).await.unwrap().is_empty());
 
+    // Once the cooldown has expired, the next dispatch starts it.
     store
         .set_profile_status(
             &p,
@@ -262,9 +256,10 @@ async fn task_add_refuses_unusable_profiles_until_cooldown_expires() {
         )
         .await
         .unwrap();
-    env.herd(["task", "add", "x", "--agents", "e"])
+    env.herd(["dispatch"])
         .assert()
-        .success();
+        .success()
+        .stdout(contains("started task-1-e (e)"));
     env.wait_task_ready("task-1").await;
 
     store
@@ -275,4 +270,5 @@ async fn task_add_refuses_unusable_profiles_until_cooldown_expires() {
         .assert()
         .failure()
         .stderr(contains("is needs-login: expired").and(contains("herd profile login e")));
+    assert_eq!(store.list_tasks().await.unwrap().len(), 1);
 }

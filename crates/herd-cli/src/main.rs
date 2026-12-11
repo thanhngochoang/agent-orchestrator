@@ -31,6 +31,8 @@ enum Cmd {
     Task(TaskCmd),
     /// Show tasks and runs
     Status,
+    /// Start every queued task that may run now
+    Dispatch,
     /// Print a task's agent transcripts
     Logs {
         task: String,
@@ -123,7 +125,7 @@ enum ProfileCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
-    /// Create a task and start one run per agent
+    /// Create a task; it starts one run per agent now, or queues
     Add {
         title: String,
         /// Comma-separated profile ids
@@ -132,9 +134,12 @@ enum TaskCmd {
         /// Prompt for the agents (defaults to the title)
         #[arg(long)]
         prompt: Option<String>,
-        /// Path the task may touch (repeatable; enforced from M2)
+        /// Path the task may touch (repeatable); overlapping tasks queue
         #[arg(long)]
         scope: Vec<String>,
+        /// Start even if the scope overlaps a running task
+        #[arg(long)]
+        allow_overlap: bool,
     },
 }
 
@@ -214,6 +219,7 @@ fn run(cli: Cli) -> Result<i32> {
             agents,
             prompt,
             scope,
+            allow_overlap,
         }) => {
             let paths = paths()?;
             let args = task::AddArgs {
@@ -221,6 +227,7 @@ fn run(cli: Cli) -> Result<i32> {
                 agents,
                 prompt,
                 scope,
+                allow_overlap,
             };
             let (out, code) = block_on(task::add_task(&paths, args))?;
             print!("{out}");
@@ -228,6 +235,13 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Status => {
             print!("{}", block_on(task::status(&paths()?))?);
+            Ok(0)
+        }
+        Cmd::Dispatch => {
+            print!(
+                "{}",
+                block_on(herd_cli::dispatch::dispatch_command(&paths()?))?
+            );
             Ok(0)
         }
         Cmd::Logs {

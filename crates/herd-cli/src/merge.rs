@@ -7,7 +7,7 @@
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 
 use anyhow::{Context, Result, anyhow, bail};
-use herd_core::config::{HerdConfig, MergeStrategy};
+use herd_core::config::MergeStrategy;
 use herd_core::env::agent_env;
 use herd_core::ids::TaskId;
 use herd_core::state::TaskState;
@@ -15,7 +15,7 @@ use herd_git::RebaseOutcome;
 
 use crate::inbox::sanitise;
 use crate::paths::HerdPaths;
-use crate::supervisor::base_env;
+use crate::supervisor::{base_env, task_verify};
 use crate::task::open_existing_store;
 
 pub const VERIFY_MERGE_JSON: &str = "verify-merge.json";
@@ -83,12 +83,7 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
             format!("{:?}", rec.state).to_lowercase()
         );
     }
-    let cfg = if paths.config.exists() {
-        HerdConfig::load(&paths.config)
-            .with_context(|| format!("cannot load {}", paths.config.display()))?
-    } else {
-        HerdConfig::default()
-    };
+    let cfg = crate::dispatch::load_config(paths)?;
     if cfg.merge.strategy != MergeStrategy::Rebase {
         bail!(
             "merge strategy \"{}\" is not implemented yet",
@@ -159,10 +154,11 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     std::fs::create_dir_all(&log_dir)
         .with_context(|| format!("cannot create {}", log_dir.display()))?;
     let env = agent_env(&base_env(), &[("HERD_RUN_ID".into(), run_id.to_string())]);
+    let verify = task_verify(&rec, &cfg.verify);
     let report = herd_verify::run_verify(
         &wt,
-        &cfg.verify.commands,
-        cfg.verify.timeout,
+        &verify.commands,
+        verify.timeout,
         &env,
         &log_dir,
         || false,
@@ -210,6 +206,17 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
             Ok(()) => out.push_str(&format!("deleted worktree and branch {branch}\n")),
             Err(e) => eprintln!("warning: cannot remove worktree/branch {branch}: {e}"),
         }
+    }
+
+    // 8. Tasks waiting for this one (or for capacity) may start now. main
+    //    has moved; a failure here is only a warning.
+    match crate::dispatch::dispatch(paths, &store).await {
+        Ok(runs) => {
+            for r in &runs {
+                out.push_str(&crate::dispatch::started_line(r));
+            }
+        }
+        Err(e) => eprintln!("warning: cannot start queued tasks: {e:#}"),
     }
     Ok(out)
 }
