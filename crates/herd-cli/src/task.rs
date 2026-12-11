@@ -28,7 +28,7 @@ async fn open_store(paths: &HerdPaths) -> Result<Store> {
 
 /// Opens the store only if herd has state here; read-only commands must not
 /// create `.herd/` in a repo that never used herd.
-async fn open_existing_store(paths: &HerdPaths) -> Result<Option<Store>> {
+pub(crate) async fn open_existing_store(paths: &HerdPaths) -> Result<Option<Store>> {
     if !paths.has_state() {
         return Ok(None);
     }

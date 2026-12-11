@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use herd_cli::inbox::{self, Verdict};
 use herd_cli::paths::HerdPaths;
 use herd_cli::profile;
 use herd_cli::task;
@@ -51,6 +52,20 @@ enum Cmd {
     /// Uncommitted changes in those worktrees are discarded: the diff remains in
     /// .herd/runs/<run>/diff.patch and the branch keeps only commits.
     Clean,
+    /// List pending approval requests
+    Approvals,
+    /// Approve a pending command, file change or permission request
+    Approve { id: i64 },
+    /// Deny a pending request
+    Deny { id: i64, reason: Option<String> },
+    /// Answer a pending question
+    Answer { id: i64, text: String },
+    /// Print pending requests as they arrive (prompts to decide on a terminal)
+    Watch {
+        /// Only print; never read stdin
+        #[arg(long)]
+        no_prompt: bool,
+    },
     #[command(name = "__supervise", hide = true)]
     Supervise { run_id: String },
 }
@@ -195,6 +210,29 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Clean => {
             let n = block_on(task::clean_worktrees(&paths()?))?;
             println!("removed {n} worktree(s)");
+            Ok(0)
+        }
+        Cmd::Approvals => {
+            print!("{}", block_on(inbox::approvals(&paths()?))?);
+            Ok(0)
+        }
+        Cmd::Approve { id } => {
+            block_on(inbox::decide_command(&paths()?, id, Verdict::Approve))?;
+            println!("approved #{id}");
+            Ok(0)
+        }
+        Cmd::Deny { id, reason } => {
+            block_on(inbox::decide_command(&paths()?, id, Verdict::Deny(reason)))?;
+            println!("denied #{id}");
+            Ok(0)
+        }
+        Cmd::Answer { id, text } => {
+            block_on(inbox::decide_command(&paths()?, id, Verdict::Answer(text)))?;
+            println!("answered #{id}");
+            Ok(0)
+        }
+        Cmd::Watch { no_prompt } => {
+            block_on(inbox::watch(&paths()?, no_prompt))?;
             Ok(0)
         }
         Cmd::Supervise { run_id } => {

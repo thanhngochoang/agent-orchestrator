@@ -1,0 +1,243 @@
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use common::{TestEnv, now_ms, pid, tid};
+use herd_cli::inbox::{Verdict, decide, format_request, guard};
+use herd_core::request::{Ask, RequestKind, RequestState};
+use herd_store::{RequestRecord, Store};
+
+fn ask(kind: RequestKind, summary: &str) -> Ask {
+    Ask {
+        kind,
+        summary: summary.to_string(),
+        detail: serde_json::json!({}),
+        command: None,
+        paths: vec![],
+    }
+}
+
+/// Creates a run and one request of `kind` in a fresh store; returns the request id.
+async fn one_request(env: &TestEnv, kind: RequestKind) -> (Store, i64) {
+    let run = env.new_run("claude").await;
+    let store = env.store().await;
+    let id = store
+        .create_request(&run, &ask(kind, "do it"), now_ms())
+        .await
+        .unwrap();
+    (store, id)
+}
+
+#[test]
+fn guard_rules() {
+    let e = guard(true, true).unwrap_err().to_string();
+    assert!(e.contains("HERD_RUN_ID"), "{e}");
+    let e = guard(false, false).unwrap_err().to_string();
+    assert!(e.contains("terminal"), "{e}");
+    assert!(guard(false, true).is_ok());
+}
+
+#[tokio::test]
+async fn decide_rules() {
+    let env = TestEnv::new();
+    let (store, q) = one_request(&env, RequestKind::Question).await;
+    let e = decide(&store, q, Verdict::Approve, now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(e, format!("request #{q} is a question; use herd answer"));
+
+    let run = env.new_run("claude").await;
+    let c = store
+        .create_request(&run, &ask(RequestKind::Command, "ls"), now_ms())
+        .await
+        .unwrap();
+    let e = decide(&store, c, Verdict::Answer("x".into()), now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        e,
+        format!("request #{c} is a command; use herd approve/deny")
+    );
+
+    decide(&store, c, Verdict::Approve, now_ms()).await.unwrap();
+    assert_eq!(
+        store.get_request(c).await.unwrap().unwrap().state,
+        RequestState::Approved
+    );
+    let e = decide(&store, c, Verdict::Approve, now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(e, format!("request #{c} is already approved"));
+
+    // answer and deny record their text
+    decide(&store, q, Verdict::Answer("blue".into()), now_ms())
+        .await
+        .unwrap();
+    let r = store.get_request(q).await.unwrap().unwrap();
+    assert_eq!(
+        (r.state, r.answer.as_deref()),
+        (RequestState::Answered, Some("blue"))
+    );
+    let d = store
+        .create_request(&run, &ask(RequestKind::Permission, "p"), now_ms())
+        .await
+        .unwrap();
+    decide(&store, d, Verdict::Deny(Some("no".into())), now_ms())
+        .await
+        .unwrap();
+    let r = store.get_request(d).await.unwrap().unwrap();
+    assert_eq!(
+        (r.state, r.answer.as_deref()),
+        (RequestState::Denied, Some("no"))
+    );
+
+    // expired request cannot be approved
+    let x = store
+        .create_request(&run, &ask(RequestKind::Command, "x"), now_ms())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .decide_request(x, RequestState::Expired, None, now_ms())
+            .await
+            .unwrap()
+    );
+    let e = decide(&store, x, Verdict::Approve, now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(e, format!("request #{x} is already expired"));
+
+    let e = decide(&store, 999, Verdict::Approve, now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(e, "no such request #999");
+}
+
+#[tokio::test]
+async fn format_truncates_and_flattens() {
+    let rec = |summary: String| RequestRecord {
+        id: 7,
+        run: herd_core::ids::RunId::parse("task-1-claude").unwrap(),
+        kind: RequestKind::Command,
+        summary,
+        detail: serde_json::json!({}),
+        state: RequestState::Pending,
+        answer: None,
+        created_ms: 0,
+        decided_ms: None,
+    };
+    let line = format_request(&rec("ls\n-la".into()), &tid(1), &pid("claude"));
+    assert_eq!(line, "#7  task-1  claude  COMMAND  ls⏎-la");
+    let long = "a".repeat(300);
+    let line = format_request(&rec(long), &tid(1), &pid("claude"));
+    assert_eq!(
+        line.chars().count(),
+        "#7  task-1  claude  COMMAND  ".chars().count() + 120
+    );
+}
+
+#[test]
+fn cli_refuses_inside_agent_and_without_tty() {
+    let env = TestEnv::new();
+    env.herd(["approve", "1"])
+        .env("HERD_RUN_ID", "x")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("HERD_RUN_ID"));
+    env.herd(["approve", "1"])
+        .env_remove("HERD_RUN_ID")
+        .write_stdin("")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("terminal"));
+}
+
+#[test]
+fn approvals_on_empty_repo_creates_no_state() {
+    let env = TestEnv::new();
+    env.herd(["approvals"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("no pending requests"));
+    assert!(!env.paths.herd_dir.exists());
+}
+
+#[tokio::test]
+async fn approvals_lists_pending_only() {
+    let env = TestEnv::new();
+    let (store, id) = one_request(&env, RequestKind::Command).await;
+    let run = env.new_run("claude").await;
+    let done = store
+        .create_request(&run, &ask(RequestKind::Notice, "old"), now_ms())
+        .await
+        .unwrap();
+    decide(&store, done, Verdict::Approve, now_ms())
+        .await
+        .unwrap();
+    let out = env.herd(["approvals"]).assert().success();
+    let out = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(
+        out.contains(&format!("#{id}  task-1  claude  COMMAND  do it")),
+        "{out}"
+    );
+    assert!(!out.contains("old"), "{out}");
+}
+
+#[tokio::test]
+async fn watch_streams_new_requests() {
+    let env = TestEnv::new();
+    let run = env.new_run("claude").await;
+    let store = env.store().await;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herd"))
+        .args(["watch", "--no-prompt"])
+        .current_dir(&env.repo)
+        .env("HERD_HOME", &env.herd_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let result = async {
+        // let the watcher start, then create the request
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        store
+            .create_request(&run, &ask(RequestKind::Command, "cargo test"), now_ms())
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut seen = vec![];
+        while std::time::Instant::now() < deadline {
+            if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+                if line.contains("#1") && line.contains("COMMAND") {
+                    return Ok(line);
+                }
+                seen.push(line);
+            }
+        }
+        Err(seen)
+    }
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let line = result.unwrap_or_else(|seen| panic!("no #1 COMMAND line; saw {seen:?}"));
+    assert!(line.contains("cargo test"), "{line}");
+}
