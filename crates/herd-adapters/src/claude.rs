@@ -364,19 +364,15 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     }
 
     let mut tasks = JoinSet::new();
-    let mut pending: Option<ResultMsg> = None;
     let outcome = 'outer: loop {
-        let r = match pending.take() {
-            Some(r) => r,
-            None => loop {
-                let Some(line) = lines.recv().await else {
-                    break 'outer Outcome::EndOfOutput;
-                };
-                match parse_line(&line) {
-                    Inbound::Result(r) => break r,
-                    other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
-                }
-            },
+        let mut r = loop {
+            let Some(line) = lines.recv().await else {
+                break 'outer Outcome::EndOfOutput;
+            };
+            match parse_line(&line) {
+                Inbound::Result(r) => break r,
+                other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
+            }
         };
         let Some(ask) = opts
             .follow_up_questions
@@ -386,16 +382,18 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
             break Outcome::Result(r);
         };
         // The agent is idle while the question is open; keep serving its lines.
+        // The same `decide` future is never dropped before it completes (a stray
+        // result only updates the fallback `r`), so no request is left pending.
         let decision = {
             let decide = broker.decide(ask);
             tokio::pin!(decide);
             loop {
                 tokio::select! {
-                    d = &mut decide => break Some(d),
+                    d = &mut decide => break d,
                     line = lines.recv() => {
                         let Some(line) = line else { break 'outer Outcome::EndOfOutput };
                         match parse_line(&line) {
-                            Inbound::Result(r2) => { pending = Some(r2); break None; }
+                            Inbound::Result(r2) => r = r2,
                             other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
                         }
                     }
@@ -403,13 +401,12 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
             }
         };
         match decision {
-            None => continue, // a newer result superseded the question
-            Some(Decision::Answer { text }) => {
+            Decision::Answer { text } => {
                 if send(&stdin, &on_sent, &user_line(&text)).await.is_err() {
                     break Outcome::EndOfOutput;
                 }
             }
-            Some(_) => break Outcome::Result(r),
+            _ => break Outcome::Result(r),
         }
     };
     tasks.abort_all();
@@ -1001,5 +998,70 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, Outcome::EndOfOutput);
+    }
+
+    /// Resolves with `Answer` once released through the channel.
+    struct GatedBroker(
+        std::sync::Mutex<usize>,
+        tokio::sync::Mutex<mpsc::Receiver<()>>,
+    );
+    impl Broker for GatedBroker {
+        async fn decide(&self, _ask: Ask) -> Decision {
+            *self.0.lock().unwrap() += 1;
+            self.1.lock().await.recv().await;
+            Decision::Answer { text: "a".into() }
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_follow_up_stray_result_keeps_one_decide() {
+        let (tx, rx) = mpsc::channel(16);
+        let (w, r) = tokio::io::duplex(1 << 16);
+        let (gate_tx, gate_rx) = mpsc::channel(1);
+        let broker = Arc::new(GatedBroker(
+            Default::default(),
+            tokio::sync::Mutex::new(gate_rx),
+        ));
+        let h = tokio::spawn({
+            let b = broker.clone();
+            async move { drive("p", rx, w, b, |_| {}, FOLLOW, None).await }
+        });
+        tx.send(result_line("First?")).await.unwrap();
+        tx.send(result_line("Second?")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*broker.0.lock().unwrap(), 1);
+        gate_tx.send(()).await.unwrap();
+        let mut rd = BufReader::new(r).lines();
+        rd.next_line().await.unwrap().unwrap();
+        rd.next_line().await.unwrap().unwrap();
+        assert_eq!(rd.next_line().await.unwrap().unwrap(), user_line("a"));
+        tx.send(result_line("done")).await.unwrap();
+        let out = h.await.unwrap();
+        assert!(matches!(out, Outcome::Result(ref r) if r.result.as_deref() == Some("done")));
+        assert_eq!(*broker.0.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn drive_without_follow_up_never_waits_on_question() {
+        let (tx, rx) = mpsc::channel(16);
+        let (w, _r) = tokio::io::duplex(1 << 16);
+        tx.send(result_line("Which?")).await.unwrap();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            drive(
+                "p",
+                rx,
+                w,
+                Arc::new(HangBroker),
+                |_| {},
+                DriveOptions {
+                    follow_up_questions: false,
+                },
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, Outcome::Result(_)));
     }
 }
