@@ -5,14 +5,25 @@ use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid"])
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn init_empty() -> tempfile::TempDir {
@@ -39,11 +50,19 @@ fn pid(s: &str) -> ProfileId {
 #[test]
 fn create_diff_remove() {
     let repo = init_repo();
-    let wt = create_worktree(repo.path(), Path::new(".herd/worktrees"), &tid(3), &pid("codex-plus"), "main").unwrap();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(3),
+        &pid("codex-plus"),
+        "main",
+    )
+    .unwrap();
     assert_eq!(wt.branch, "herd/task-3/codex-plus");
     assert!(wt.path.ends_with(".herd/worktrees/task-3-codex-plus"));
     std::fs::write(wt.path.join("new.txt"), "hi\n").unwrap();
-    let d = worktree_diff(&wt.path, &wt.base_commit).unwrap();
+    let d =
+        String::from_utf8_lossy(&worktree_diff(&wt.path, &wt.base_commit).unwrap()).into_owned();
     assert!(d.contains("new.txt") && d.contains("+hi"));
     assert!(!repo.path().join("new.txt").exists());
     remove_worktree(repo.path(), &wt.path, Some(&wt.branch)).unwrap();
@@ -52,15 +71,37 @@ fn create_diff_remove() {
 
 #[test]
 fn errors_are_specific() {
-    assert!(matches!(repo_root(tempfile::tempdir().unwrap().path()), Err(GitError::NotARepo)));
+    assert!(matches!(
+        repo_root(tempfile::tempdir().unwrap().path()),
+        Err(GitError::NotARepo)
+    ));
     let repo = init_repo();
     assert!(matches!(
-        create_worktree(repo.path(), Path::new(".herd/worktrees"), &tid(1), &pid("a"), "develop"),
+        create_worktree(
+            repo.path(),
+            Path::new(".herd/worktrees"),
+            &tid(1),
+            &pid("a"),
+            "develop"
+        ),
         Err(GitError::UnknownRev(_))
     ));
-    create_worktree(repo.path(), Path::new(".herd/worktrees"), &tid(1), &pid("a"), "main").unwrap();
+    create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("a"),
+        "main",
+    )
+    .unwrap();
     assert!(matches!(
-        create_worktree(repo.path(), Path::new(".herd/worktrees"), &tid(1), &pid("a"), "main"),
+        create_worktree(
+            repo.path(),
+            Path::new(".herd/worktrees"),
+            &tid(1),
+            &pid("a"),
+            "main"
+        ),
         Err(GitError::AlreadyExists(_))
     ));
 }
@@ -68,20 +109,45 @@ fn errors_are_specific() {
 #[test]
 fn remove_tolerates_manually_deleted_dir() {
     let repo = init_repo();
-    let wt = create_worktree(repo.path(), Path::new(".herd/worktrees"), &tid(2), &pid("a"), "main").unwrap();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(2),
+        &pid("a"),
+        "main",
+    )
+    .unwrap();
     std::fs::remove_dir_all(&wt.path).unwrap();
     remove_worktree(repo.path(), &wt.path, Some(&wt.branch)).unwrap();
-    let out = Command::new("git").arg("-C").arg(repo.path()).args(["branch", "--list", &wt.branch]).output().unwrap();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["branch", "--list", &wt.branch])
+        .output()
+        .unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     // branch is gone, so the same run can be created again
-    create_worktree(repo.path(), Path::new(".herd/worktrees"), &tid(2), &pid("a"), "main").unwrap();
+    create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(2),
+        &pid("a"),
+        "main",
+    )
+    .unwrap();
 }
 
 #[test]
 fn empty_repo_without_commits_is_unknown_rev() {
     let repo = init_empty();
     assert!(matches!(
-        create_worktree(repo.path(), Path::new(".herd/worktrees"), &tid(1), &pid("a"), "main"),
+        create_worktree(
+            repo.path(),
+            Path::new(".herd/worktrees"),
+            &tid(1),
+            &pid("a"),
+            "main"
+        ),
         Err(GitError::UnknownRev(_))
     ));
 }
@@ -92,6 +158,25 @@ fn repo_root_and_resolve_commit() {
     let sub = repo.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
     let root = repo_root(&sub).unwrap();
-    assert_eq!(root.canonicalize().unwrap(), repo.path().canonicalize().unwrap());
+    assert_eq!(
+        root.canonicalize().unwrap(),
+        repo.path().canonicalize().unwrap()
+    );
     assert_eq!(resolve_commit(repo.path(), "main").unwrap().len(), 40);
+}
+
+#[test]
+fn diff_preserves_non_utf8_bytes() {
+    let repo = init_repo();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(4),
+        &pid("a"),
+        "main",
+    )
+    .unwrap();
+    std::fs::write(wt.path.join("l1.txt"), b"caf\xe9\n").unwrap();
+    let d = worktree_diff(&wt.path, &wt.base_commit).unwrap();
+    assert!(d.windows(4).any(|w| w == b"caf\xe9"));
 }

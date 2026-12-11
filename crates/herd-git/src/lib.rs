@@ -27,7 +27,7 @@ pub struct Worktree {
 
 struct Out {
     ok: bool,
-    stdout: String,
+    stdout: Vec<u8>,
     stderr: String,
     args: String,
 }
@@ -38,32 +38,41 @@ fn run(dir: &Path, args: &[&str]) -> Result<Out, GitError> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .output()?;
     Ok(Out {
         ok: out.status.success(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stdout: out.stdout,
         stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         args: args.join(" "),
     })
 }
 
-fn run_ok(dir: &Path, args: &[&str]) -> Result<String, GitError> {
+fn run_ok(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     let o = run(dir, args)?;
     if o.ok {
         Ok(o.stdout)
     } else {
-        Err(GitError::Command { args: o.args, stderr: o.stderr })
+        Err(GitError::Command {
+            args: o.args,
+            stderr: o.stderr,
+        })
     }
 }
 
 pub fn repo_root(cwd: &Path) -> Result<PathBuf, GitError> {
     let o = run(cwd, &["rev-parse", "--show-toplevel"])?;
     if o.ok {
-        Ok(PathBuf::from(o.stdout.trim()))
+        Ok(PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
     } else if o.stderr.contains("not a git repository") {
         Err(GitError::NotARepo)
     } else {
-        Err(GitError::Command { args: o.args, stderr: o.stderr })
+        Err(GitError::Command {
+            args: o.args,
+            stderr: o.stderr,
+        })
     }
 }
 
@@ -74,7 +83,7 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, GitError> {
     let spec = format!("{rev}^{{commit}}");
     let o = run(repo, &["rev-parse", "--verify", "--quiet", &spec])?;
     if o.ok {
-        Ok(o.stdout.trim().to_string())
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
     } else {
         Err(GitError::UnknownRev(rev.to_string()))
     }
@@ -105,11 +114,22 @@ pub fn create_worktree(
         std::fs::create_dir_all(parent)?;
     }
     let path_s = path.to_string_lossy();
-    run_ok(repo, &["worktree", "add", "-b", &branch, &path_s, &base_commit])?;
-    Ok(Worktree { path, branch, base_commit })
+    run_ok(
+        repo,
+        &["worktree", "add", "-b", &branch, &path_s, &base_commit],
+    )?;
+    Ok(Worktree {
+        path,
+        branch,
+        base_commit,
+    })
 }
 
-pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: Option<&str>) -> Result<(), GitError> {
+pub fn remove_worktree(
+    repo: &Path,
+    path: &Path,
+    delete_branch: Option<&str>,
+) -> Result<(), GitError> {
     if path.exists() {
         let path_s = path.to_string_lossy();
         run_ok(repo, &["worktree", "remove", "--force", &path_s])?;
@@ -124,8 +144,21 @@ pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: Option<&str>) ->
 }
 
 /// Stages everything inside the worktree (never the main tree) and returns the
-/// binary-safe diff against `base_commit`.
-pub fn worktree_diff(worktree: &Path, base_commit: &str) -> Result<String, GitError> {
+/// binary-safe diff (raw bytes, may be non-UTF-8) against `base_commit`.
+pub fn worktree_diff(worktree: &Path, base_commit: &str) -> Result<Vec<u8>, GitError> {
     run_ok(worktree, &["add", "-A"])?;
-    run_ok(worktree, &["diff", "--cached", "--binary", base_commit])
+    run_ok(
+        worktree,
+        &[
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base_commit,
+        ],
+    )
 }
