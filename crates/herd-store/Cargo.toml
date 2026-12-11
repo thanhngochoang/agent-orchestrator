@@ -1,0 +1,14 @@
+[package]
+name = "herd-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+herd-core = { path = "../herd-core" }
+sqlx.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
