@@ -151,6 +151,9 @@ impl HerdConfig {
             return invalid("project.max_parallel must be at least 1".into());
         }
         for (id, p) in &self.profiles {
+            if let Err(e) = crate::ids::ProfileId::parse(id) {
+                return invalid(format!("profiles.{id}: {e}"));
+            }
             if p.max_concurrent == 0 {
                 return invalid(format!("profiles.{id}.max_concurrent must be at least 1"));
             }
@@ -191,6 +194,14 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn config_rejects_bad_profile_id() {
+        assert!(matches!(
+            HerdConfig::from_toml_str("[profiles.Bad_Id]\nkind = \"claude\"\n"),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn empty_file_gives_spec_defaults() {
