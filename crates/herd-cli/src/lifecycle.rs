@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use herd_core::ids::{ProfileId, RunId, TaskId};
+use herd_core::request::RequestState;
 use herd_core::state::{FailureKind, RunState};
 use herd_store::{RunRecord, Store};
 
@@ -91,14 +92,17 @@ pub async fn reap_stale(store: &Store, now_ms: i64) -> Result<Vec<RunId>> {
         {
             signal_group(pg, libc::SIGKILL);
         }
+        // Expire first: once the run is marked lost, nobody must still be able
+        // to approve its requests. A failure here must not skip the run (it is
+        // never revisited once terminal) nor the others; the sweep below retries.
+        if let Err(e) = store.expire_pending_for_run(&r.id, now_ms).await {
+            eprintln!("warning: cannot expire requests of {}: {e}", r.id);
+        }
         match store
             .set_run_state(&r.id, &RunState::Failed(FailureKind::SupervisorLost))
             .await
         {
-            Ok(()) => {
-                store.expire_pending_for_run(&r.id, now_ms).await?;
-                reaped.push(r.id);
-            }
+            Ok(()) => reaped.push(r.id),
             Err(e) => {
                 // Lost a race with a supervisor that just finished: nothing to reap.
                 let ended = store
@@ -111,7 +115,28 @@ pub async fn reap_stale(store: &Store, now_ms: i64) -> Result<Vec<RunId>> {
             }
         }
     }
+    sweep_terminal_requests(store, now_ms).await;
     Ok(reaped)
+}
+
+/// Expires pending requests that belong to runs which already ended (left by
+/// a crash between ending a run and expiring its requests). Best effort.
+async fn sweep_terminal_requests(store: &Store, now_ms: i64) {
+    let Ok(pending) = store.list_requests(Some(RequestState::Pending), 0).await else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for req in pending {
+        if !seen.insert(req.run.clone()) {
+            continue;
+        }
+        if let Ok(Some(run)) = store.get_run(&req.run).await
+            && run.state.is_terminal()
+            && let Err(e) = store.expire_pending_for_run(&run.id, now_ms).await
+        {
+            eprintln!("warning: cannot expire requests of {}: {e}", run.id);
+        }
+    }
 }
 
 /// Polls until every run in `pending` is terminal or `until` passes;

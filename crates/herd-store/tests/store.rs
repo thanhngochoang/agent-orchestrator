@@ -254,24 +254,53 @@ async fn request_lifecycle() {
     assert!(s.get_request(999).await.unwrap().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_decisions_one_winner() {
+    // Two separate handles on one file, like two processes.
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("herd.db");
+    let s1 = Store::open(&path).await.unwrap();
+    let s2 = Store::open(&path).await.unwrap();
+    let (_t, run) = running_run(&s1, "a").await;
+    for i in 0..50 {
+        let id = s1.create_request(&run, &ask("x"), i).await.unwrap();
+        let (c1, c2) = (s1.clone(), s2.clone());
+        let a = tokio::spawn(async move {
+            c1.decide_request(id, RequestState::Approved, None, 2)
+                .await
+                .unwrap()
+        });
+        let b = tokio::spawn(async move {
+            c2.decide_request(id, RequestState::Denied, Some("no"), 3)
+                .await
+                .unwrap()
+        });
+        let (a, b) = (a.await.unwrap(), b.await.unwrap());
+        assert!(a ^ b, "request {id}: exactly one winner, got {a} {b}");
+    }
+}
+
+#[tokio::test]
+async fn decide_after_expiry_is_rejected_and_pending_is_not_a_decision() {
     let (_d, s) = open_tmp().await;
     let (_t, run) = running_run(&s, "a").await;
     let id = s.create_request(&run, &ask("x"), 1).await.unwrap();
-    let (s1, s2) = (s.clone(), s.clone());
-    let a = tokio::spawn(async move {
-        s1.decide_request(id, RequestState::Approved, None, 2)
+    assert!(matches!(
+        s.decide_request(id, RequestState::Pending, None, 2).await,
+        Err(StoreError::InvalidDecision(_))
+    ));
+    assert_eq!(
+        s.get_request(id).await.unwrap().unwrap().state,
+        RequestState::Pending
+    );
+    assert_eq!(s.expire_pending_for_run(&run, 5).await.unwrap(), 1);
+    assert!(
+        !s.decide_request(id, RequestState::Approved, None, 6)
             .await
             .unwrap()
-    });
-    let b = tokio::spawn(async move {
-        s2.decide_request(id, RequestState::Denied, Some("no"), 3)
-            .await
-            .unwrap()
-    });
-    let (a, b) = (a.await.unwrap(), b.await.unwrap());
-    assert!(a ^ b, "exactly one winner, got {a} {b}");
+    );
+    let g = s.get_request(id).await.unwrap().unwrap();
+    assert_eq!((g.state, g.decided_ms), (RequestState::Expired, Some(5)));
 }
 
 #[tokio::test]

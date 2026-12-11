@@ -419,3 +419,30 @@ async fn reap_expires_pending_requests() {
     assert_eq!(q.state, RequestState::Expired);
     wait_group_gone(r.agent_pgid.unwrap()).await;
 }
+
+#[tokio::test]
+async fn status_expires_pending_requests_of_terminal_runs() {
+    use herd_core::request::{Ask, RequestKind, RequestState};
+    let env = TestEnv::with_exec_profile("e", &["sleep", "300"]);
+    let run = env.new_run("e").await;
+    let store = env.store().await;
+    store.set_run_state(&run, &RunState::Running).await.unwrap();
+    let ask = Ask {
+        kind: RequestKind::Command,
+        summary: "x".into(),
+        detail: serde_json::json!({}),
+        command: Some("x".into()),
+        paths: vec![],
+    };
+    let req = store.create_request(&run, &ask, now_ms()).await.unwrap();
+    store.set_run_state(&run, &RunState::Aborted).await.unwrap();
+    assert_eq!(
+        store.get_request(req).await.unwrap().unwrap().state,
+        RequestState::Pending
+    );
+    env.herd(["status"]).assert().success();
+    assert_eq!(
+        store.get_request(req).await.unwrap().unwrap().state,
+        RequestState::Expired
+    );
+}

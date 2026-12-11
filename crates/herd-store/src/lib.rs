@@ -20,6 +20,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub enum StoreError {
     #[error("invalid run state transition {from:?} -> {to:?}")]
     InvalidTransition { from: RunState, to: RunState },
+    #[error("invalid request decision: {0}")]
+    InvalidDecision(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("database error: {0}")]
@@ -606,6 +608,11 @@ impl Store {
         answer: Option<&str>,
         now_ms: i64,
     ) -> Result<bool> {
+        if state == RequestState::Pending {
+            return Err(StoreError::InvalidDecision(
+                "cannot decide a request as pending".into(),
+            ));
+        }
         let n = sqlx::query(
             "UPDATE requests SET state = ?, answer = ?, decided_ms = ? \
              WHERE id = ? AND state = 'pending'",
