@@ -95,7 +95,10 @@ pub async fn reap_stale(store: &Store, now_ms: i64) -> Result<Vec<RunId>> {
             .set_run_state(&r.id, &RunState::Failed(FailureKind::SupervisorLost))
             .await
         {
-            Ok(()) => reaped.push(r.id),
+            Ok(()) => {
+                store.expire_pending_for_run(&r.id, now_ms).await?;
+                reaped.push(r.id);
+            }
             Err(e) => {
                 // Lost a race with a supervisor that just finished: nothing to reap.
                 let ended = store

@@ -387,3 +387,35 @@ async fn abort_of_run_from_previous_boot_marks_aborted_without_signalling() {
         "a reused pgid from a previous boot was signalled"
     );
 }
+
+#[tokio::test]
+async fn reap_expires_pending_requests() {
+    use herd_core::request::{Ask, RequestKind, RequestState};
+    let env = TestEnv::with_exec_profile("e", &["sleep", "300"]);
+    let run = env.start_run("e").await;
+    let r = env
+        .wait_until(&run, |r| {
+            r.state == RunState::Running && r.agent_pgid.is_some()
+        })
+        .await;
+    let store = env.store().await;
+    let ask = Ask {
+        kind: RequestKind::Question,
+        summary: "which db?".into(),
+        detail: serde_json::json!({}),
+        command: None,
+        paths: vec![],
+    };
+    let req = store.create_request(&run, &ask, now_ms()).await.unwrap();
+    kill_supervisor(r.supervisor_pid.unwrap());
+    store.heartbeat(&run, now_ms() - 31_000).await.unwrap();
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains("SupervisorLost"));
+    let r = store.get_run(&run).await.unwrap().unwrap();
+    assert_eq!(r.state, RunState::Failed(FailureKind::SupervisorLost));
+    let q = store.get_request(req).await.unwrap().unwrap();
+    assert_eq!(q.state, RequestState::Expired);
+    wait_group_gone(r.agent_pgid.unwrap()).await;
+}

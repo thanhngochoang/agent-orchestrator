@@ -1,4 +1,5 @@
-use herd_core::ids::{ProfileId, TaskId};
+use herd_core::ids::{ProfileId, RunId, TaskId};
+use herd_core::request::{Ask, ProfileStatus, RequestKind, RequestState};
 use herd_core::state::{FailureKind, RunState, TaskState};
 use herd_store::{Store, StoreError};
 use tempfile::TempDir;
@@ -188,4 +189,228 @@ async fn get_task_returns_prompt_or_none() {
     let t = s.create_task("title", "the prompt", &[]).await.unwrap();
     assert_eq!(s.get_task(&t).await.unwrap().unwrap().prompt, "the prompt");
     assert!(s.get_task(&TaskId::from_seq(99)).await.unwrap().is_none());
+}
+
+fn ask(summary: &str) -> Ask {
+    Ask {
+        kind: RequestKind::Command,
+        summary: summary.into(),
+        detail: serde_json::json!({"command": "cargo test"}),
+        command: Some("cargo test".into()),
+        paths: vec![],
+    }
+}
+
+async fn running_run(s: &Store, profile: &str) -> (TaskId, RunId) {
+    let t = s.create_task("x", "y", &[]).await.unwrap();
+    let r = s.create_run(&t, &pid(profile)).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Running).await.unwrap();
+    (t, r.id)
+}
+
+#[tokio::test]
+async fn request_lifecycle() {
+    let (_d, s) = open_tmp().await;
+    let (_t, run) = running_run(&s, "a").await;
+    let id = s.create_request(&run, &ask("run tests"), 10).await.unwrap();
+    let pending = s
+        .list_requests(Some(RequestState::Pending), 0)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, id);
+    assert_eq!(pending[0].run, run);
+    assert_eq!(pending[0].kind, RequestKind::Command);
+    assert_eq!(pending[0].detail["command"], "cargo test");
+    assert_eq!(pending[0].created_ms, 10);
+    assert!(
+        s.list_requests(Some(RequestState::Pending), id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(
+        s.decide_request(id, RequestState::Approved, None, 20)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.decide_request(id, RequestState::Denied, None, 30)
+            .await
+            .unwrap()
+    );
+    let got = s.get_request(id).await.unwrap().unwrap();
+    assert_eq!(got.state, RequestState::Approved);
+    assert_eq!(got.decided_ms, Some(20));
+    assert_eq!(got.answer, None);
+    assert!(
+        s.list_requests(Some(RequestState::Pending), 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(s.list_requests(None, 0).await.unwrap().len(), 1);
+    assert!(s.get_request(999).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn concurrent_decisions_one_winner() {
+    let (_d, s) = open_tmp().await;
+    let (_t, run) = running_run(&s, "a").await;
+    let id = s.create_request(&run, &ask("x"), 1).await.unwrap();
+    let (s1, s2) = (s.clone(), s.clone());
+    let a = tokio::spawn(async move {
+        s1.decide_request(id, RequestState::Approved, None, 2)
+            .await
+            .unwrap()
+    });
+    let b = tokio::spawn(async move {
+        s2.decide_request(id, RequestState::Denied, Some("no"), 3)
+            .await
+            .unwrap()
+    });
+    let (a, b) = (a.await.unwrap(), b.await.unwrap());
+    assert!(a ^ b, "exactly one winner, got {a} {b}");
+}
+
+#[tokio::test]
+async fn sync_waiting_toggles() {
+    let (_d, s) = open_tmp().await;
+    let (_t, run) = running_run(&s, "a").await;
+    s.sync_waiting(&run).await.unwrap();
+    assert_eq!(
+        s.get_run(&run).await.unwrap().unwrap().state,
+        RunState::Running
+    );
+    let id = s.create_request(&run, &ask("x"), 1).await.unwrap();
+    s.sync_waiting(&run).await.unwrap();
+    assert_eq!(
+        s.get_run(&run).await.unwrap().unwrap().state,
+        RunState::Waiting
+    );
+    s.decide_request(id, RequestState::Approved, None, 2)
+        .await
+        .unwrap();
+    s.sync_waiting(&run).await.unwrap();
+    assert_eq!(
+        s.get_run(&run).await.unwrap().unwrap().state,
+        RunState::Running
+    );
+
+    let (_t2, run2) = running_run(&s, "b").await;
+    s.create_request(&run2, &ask("y"), 1).await.unwrap();
+    s.set_run_state(&run2, &RunState::Verifying).await.unwrap();
+    s.sync_waiting(&run2).await.unwrap();
+    assert_eq!(
+        s.get_run(&run2).await.unwrap().unwrap().state,
+        RunState::Verifying
+    );
+}
+
+#[tokio::test]
+async fn expire_pending_for_run_only_touches_that_run() {
+    let (_d, s) = open_tmp().await;
+    let (_t1, r1) = running_run(&s, "a").await;
+    let (_t2, r2) = running_run(&s, "b").await;
+    let a1 = s.create_request(&r1, &ask("1"), 1).await.unwrap();
+    let a2 = s.create_request(&r1, &ask("2"), 1).await.unwrap();
+    let b1 = s.create_request(&r2, &ask("3"), 1).await.unwrap();
+    s.decide_request(a2, RequestState::Denied, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(s.expire_pending_for_run(&r1, 5).await.unwrap(), 1);
+    let g = s.get_request(a1).await.unwrap().unwrap();
+    assert_eq!((g.state, g.decided_ms), (RequestState::Expired, Some(5)));
+    assert_eq!(
+        s.get_request(a2).await.unwrap().unwrap().state,
+        RequestState::Denied
+    );
+    assert_eq!(
+        s.get_request(b1).await.unwrap().unwrap().state,
+        RequestState::Pending
+    );
+}
+
+#[tokio::test]
+async fn profile_status_default_and_set() {
+    let (_d, s) = open_tmp().await;
+    assert_eq!(
+        s.get_profile_status(&pid("a")).await.unwrap(),
+        (ProfileStatus::Ok, String::new())
+    );
+    s.set_profile_status(
+        &pid("a"),
+        &ProfileStatus::Cooldown { until_ms: 500 },
+        "quota",
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.get_profile_status(&pid("a")).await.unwrap(),
+        (
+            ProfileStatus::Cooldown { until_ms: 500 },
+            "quota".to_string()
+        )
+    );
+    s.set_profile_status(&pid("a"), &ProfileStatus::UnsafeAutoApprove, "probe", 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_profile_status(&pid("a")).await.unwrap(),
+        (ProfileStatus::UnsafeAutoApprove, "probe".to_string())
+    );
+    s.set_profile_status(&pid("a"), &ProfileStatus::NeedsLogin, "login", 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_profile_status(&pid("a")).await.unwrap().0,
+        ProfileStatus::NeedsLogin
+    );
+    assert_eq!(
+        s.get_profile_status(&pid("b")).await.unwrap().0,
+        ProfileStatus::Ok
+    );
+}
+
+#[tokio::test]
+async fn task_pick_and_merge() {
+    let (_d, s) = open_tmp().await;
+    let (t, run) = running_run(&s, "a").await;
+    s.set_run_state(
+        &run,
+        &RunState::Done {
+            verify_passed: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let g = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!(
+        (g.state, g.picked_run.clone(), g.conflict),
+        (TaskState::Ready, None, false)
+    );
+    s.set_task_picked(&t, Some(&run)).await.unwrap();
+    let g = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!(
+        (g.state, g.picked_run),
+        (TaskState::Picked, Some(run.clone()))
+    );
+    s.set_task_conflict(&t, true).await.unwrap();
+    assert!(s.get_task(&t).await.unwrap().unwrap().conflict);
+    s.set_task_picked(&t, None).await.unwrap();
+    let g = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!((g.state, g.picked_run), (TaskState::Ready, None));
+    s.set_task_picked(&t, Some(&run)).await.unwrap();
+    s.set_task_merged(&t).await.unwrap();
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Merged
+    );
+    let ghost = TaskId::from_seq(77);
+    assert!(matches!(
+        s.set_task_merged(&ghost).await,
+        Err(StoreError::NotFound(_))
+    ));
 }

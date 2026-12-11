@@ -1,4 +1,4 @@
-//! SQLite-backed store for tasks and runs.
+//! SQLite-backed store for tasks, runs, approval requests and profile status.
 //!
 //! Many processes (CLI invocations, supervisors) share one database file, so
 //! the pool runs in WAL mode with a 10 s busy timeout, and every
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use herd_core::ids::{ProfileId, RunId, TaskId};
+use herd_core::request::{Ask, ProfileStatus, RequestKind, RequestState};
 use herd_core::state::{FailureKind, RunState, TaskState};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
@@ -58,6 +59,23 @@ pub struct TaskRecord {
     pub scope: Vec<String>,
     pub state: TaskState,
     pub created_ms: i64,
+    /// The run whose result the user picked for merging.
+    pub picked_run: Option<RunId>,
+    /// The picked run could not be merged cleanly.
+    pub conflict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestRecord {
+    pub id: i64,
+    pub run: RunId,
+    pub kind: RequestKind,
+    pub summary: String,
+    pub detail: serde_json::Value,
+    pub state: RequestState,
+    pub answer: Option<String>,
+    pub created_ms: i64,
+    pub decided_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +226,29 @@ fn task_from_row(row: &SqliteRow) -> Result<TaskRecord> {
         scope: serde_json::from_str(&scope).map_err(|e| corrupt("task scope", e))?,
         state: parse_task_state(&state)?,
         created_ms: row.try_get("created_ms")?,
+        picked_run: row
+            .try_get::<Option<String>, _>("picked_run")?
+            .map(|r| RunId::parse(&r).map_err(|e| corrupt("picked run id", e)))
+            .transpose()?,
+        conflict: row.try_get::<i64, _>("conflict")? != 0,
+    })
+}
+
+fn request_from_row(row: &SqliteRow) -> Result<RequestRecord> {
+    let run: String = row.try_get("run_id")?;
+    let kind: String = row.try_get("kind")?;
+    let state: String = row.try_get("state")?;
+    let detail: String = row.try_get("detail")?;
+    Ok(RequestRecord {
+        id: row.try_get("id")?,
+        run: RunId::parse(&run).map_err(|e| corrupt("run id", e))?,
+        kind: RequestKind::parse(&kind).ok_or_else(|| corrupt("request kind", &kind))?,
+        summary: row.try_get("summary")?,
+        detail: serde_json::from_str(&detail).map_err(|e| corrupt("request detail", e))?,
+        state: RequestState::parse(&state).ok_or_else(|| corrupt("request state", &state))?,
+        answer: row.try_get("answer")?,
+        created_ms: row.try_get("created_ms")?,
+        decided_ms: row.try_get("decided_ms")?,
     })
 }
 
@@ -505,5 +546,212 @@ impl Store {
             }
         };
         Ok(n as u32)
+    }
+    /// Records a new `pending` request for `run`; returns its id.
+    pub async fn create_request(&self, run: &RunId, ask: &Ask, now_ms: i64) -> Result<i64> {
+        let detail =
+            serde_json::to_string(&ask.detail).map_err(|e| corrupt("request detail", e))?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO requests (run_id, kind, summary, detail, state, created_ms) \
+             VALUES (?, ?, ?, ?, 'pending', ?) RETURNING id",
+        )
+        .bind(run.as_str())
+        .bind(ask.kind.as_str())
+        .bind(&ask.summary)
+        .bind(detail)
+        .bind(now_ms)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn get_request(&self, id: i64) -> Result<Option<RequestRecord>> {
+        let row = sqlx::query("SELECT * FROM requests WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(request_from_row).transpose()
+    }
+
+    /// Requests with `id > after_id`, ascending, optionally only in `state`.
+    pub async fn list_requests(
+        &self,
+        state: Option<RequestState>,
+        after_id: i64,
+    ) -> Result<Vec<RequestRecord>> {
+        let rows = match state {
+            Some(st) => {
+                sqlx::query("SELECT * FROM requests WHERE id > ? AND state = ? ORDER BY id")
+                    .bind(after_id)
+                    .bind(st.as_str())
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query("SELECT * FROM requests WHERE id > ? ORDER BY id")
+                    .bind(after_id)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        rows.iter().map(request_from_row).collect()
+    }
+
+    /// Settles a request that is still `pending`. Returns `false` if somebody
+    /// else (or an expiry) got there first.
+    pub async fn decide_request(
+        &self,
+        id: i64,
+        state: RequestState,
+        answer: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let n = sqlx::query(
+            "UPDATE requests SET state = ?, answer = ?, decided_ms = ? \
+             WHERE id = ? AND state = 'pending'",
+        )
+        .bind(state.as_str())
+        .bind(answer)
+        .bind(now_ms)
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    /// Expires every still-pending request of `run`; returns how many.
+    pub async fn expire_pending_for_run(&self, run: &RunId, now_ms: i64) -> Result<u64> {
+        let n = sqlx::query(
+            "UPDATE requests SET state = 'expired', decided_ms = ? \
+             WHERE run_id = ? AND state = 'pending'",
+        )
+        .bind(now_ms)
+        .bind(run.as_str())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n)
+    }
+
+    /// Keeps the run's `Running`/`Waiting` state in step with its pending
+    /// requests; any other state is left alone.
+    pub async fn sync_waiting(&self, run: &RunId) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM runs WHERE id = ?")
+            .bind(run.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let state = state.ok_or_else(|| StoreError::NotFound(format!("run {run}")))?;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM requests WHERE run_id = ? AND state = 'pending'",
+        )
+        .bind(run.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let next = match (state.as_str(), pending > 0) {
+            ("running", true) => "waiting",
+            ("waiting", false) => "running",
+            _ => return Ok(()),
+        };
+        sqlx::query("UPDATE runs SET state = ? WHERE id = ?")
+            .bind(next)
+            .bind(run.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_profile_status(
+        &self,
+        profile: &ProfileId,
+        s: &ProfileStatus,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        let until = match s {
+            ProfileStatus::Cooldown { until_ms } => Some(*until_ms),
+            _ => None,
+        };
+        sqlx::query(
+            "INSERT INTO profile_status (profile, status, until_ms, reason, updated_ms) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(profile) DO UPDATE SET status = excluded.status, \
+             until_ms = excluded.until_ms, reason = excluded.reason, \
+             updated_ms = excluded.updated_ms",
+        )
+        .bind(profile.as_str())
+        .bind(s.as_str())
+        .bind(until)
+        .bind(reason)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Status and reason of a profile; `(Ok, "")` when nothing was recorded.
+    pub async fn get_profile_status(&self, profile: &ProfileId) -> Result<(ProfileStatus, String)> {
+        let row =
+            sqlx::query("SELECT status, until_ms, reason FROM profile_status WHERE profile = ?")
+                .bind(profile.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(row) = row else {
+            return Ok((ProfileStatus::Ok, String::new()));
+        };
+        let status: String = row.try_get("status")?;
+        let until: Option<i64> = row.try_get("until_ms")?;
+        let st = match status.as_str() {
+            "ok" => ProfileStatus::Ok,
+            "needs-login" => ProfileStatus::NeedsLogin,
+            "unsafe-auto-approve" => ProfileStatus::UnsafeAutoApprove,
+            "cooldown" => ProfileStatus::Cooldown {
+                until_ms: until.ok_or_else(|| corrupt("cooldown", "missing until_ms"))?,
+            },
+            other => return Err(corrupt("profile status", other)),
+        };
+        Ok((st, row.try_get("reason")?))
+    }
+
+    async fn update_task<'a>(
+        &self,
+        id: &TaskId,
+        q: sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>,
+    ) -> Result<()> {
+        let n = q.execute(&self.pool).await?.rows_affected();
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("task {id}")));
+        }
+        Ok(())
+    }
+
+    /// Records the picked run and moves the task to `Picked`; `None` clears the
+    /// pick and returns the task to `Ready`.
+    pub async fn set_task_picked(&self, task: &TaskId, run: Option<&RunId>) -> Result<()> {
+        let state = if run.is_some() {
+            TaskState::Picked
+        } else {
+            TaskState::Ready
+        };
+        let q = sqlx::query("UPDATE tasks SET picked_run = ?, state = ? WHERE seq = ?")
+            .bind(run.map(|r| r.as_str().to_owned()))
+            .bind(task_state_str(state))
+            .bind(task_seq(task)?);
+        self.update_task(task, q).await
+    }
+
+    pub async fn set_task_merged(&self, task: &TaskId) -> Result<()> {
+        let q =
+            sqlx::query("UPDATE tasks SET state = 'merged' WHERE seq = ?").bind(task_seq(task)?);
+        self.update_task(task, q).await
+    }
+
+    pub async fn set_task_conflict(&self, task: &TaskId, conflict: bool) -> Result<()> {
+        let q = sqlx::query("UPDATE tasks SET conflict = ? WHERE seq = ?")
+            .bind(i64::from(conflict))
+            .bind(task_seq(task)?);
+        self.update_task(task, q).await
     }
 }
