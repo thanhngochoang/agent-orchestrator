@@ -71,5 +71,7 @@ agy nói ACP. Có adapter ACP cộng đồng cho Claude Code và Codex. Nếu sa
 - [x] Claude: chạy thật SDK host (`can_use_tool`, `AskUserQuestion`, deny, chờ 3 phút)
 - [ ] Claude: thử `CLAUDE_CONFIG_DIR` riêng (đăng nhập riêng cho profile) thay cho `--setting-sources`
 - [ ] agy: chạy lại thử chờ 31 phút (`CALL_TIMEOUT=2400 DELAY=1860`); thử `--app-data-dir` / `--gemini-dir`
-- [ ] Codex: cài và chạy thử app-server (đầu M3)
+- [ ] Codex: chạy `docs/m3/probes/codex_app_server_probe.py`, thay fixture `_verified: false` trong `docs/m3/fixtures/codex/`, đối chiếu và sửa adapter nếu khác
+- [ ] Nghiệm thu M3 với CLI thật: agy (`profile check` + approve một lệnh + một `ask_user`, kiểm transcript không có token), Codex, local (Ollama), `herd reassign` sau abort
+- [ ] Xác nhận agy / codex thật tạo yêu cầu `COMMAND` với prompt probe ("Use the Bash tool" là cách nói của claude)
 - [ ] Mẫu lỗi hết quota thật của cả ba CLI (chỉ thu được khi thực sự chạm hạn mức)

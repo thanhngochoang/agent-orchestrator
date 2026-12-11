@@ -2,7 +2,7 @@
 
 > Orchestrator viết bằng Rust, cho nhiều AI coding agent cùng làm việc trên **một repo** — mỗi agent đăng nhập bằng **CLI chính chủ** của nó: **Claude Code**, **Codex**, **Antigravity CLI**, và **local model** (qua một CLI agent có sẵn trỏ vào Ollama, llama.cpp, vLLM, LM Studio).
 
-**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) và M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`); adapter `codex` / `antigravity` / `local` có ở M3; xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
+**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`) và M3 (adapter `antigravity` / `codex` / `local` trên một driver chung, `herd __mcp` cho `ask_user`, `herd reassign`); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
 
 ### Ý tưởng
 
@@ -68,15 +68,23 @@ Tham khảo khi build: executor của Vibe Kanban (parse output Claude Code / Co
 | Adapter | Cách chạy | Duyệt quyền / hỏi giữa chừng | Tách tài khoản |
 |---|---|---|---|
 | `claude` | `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` (herd là "SDK host") | `can_use_tool` qua stdin/stdout → hộp duyệt; câu hỏi qua tool có sẵn `AskUserQuestion` — **đã chạy thử** | `CLAUDE_CONFIG_DIR` riêng mỗi profile |
-| `codex` | `codex app-server` (JSON-RPC qua stdio) | Request duyệt của app-server → hộp duyệt (`codex exec` từ chối mọi yêu cầu duyệt nên không dùng) — theo tài liệu, chưa chạy thử | `CODEX_HOME` riêng mỗi profile |
-| `antigravity` | `agy acp` (Agent Client Protocol qua stdio), cwd = worktree | `session/request_permission` → hộp duyệt; câu hỏi qua tool `ask_user` của `herd __mcp` — **đã chạy thử** | 1 profile / user OS tới khi xác nhận `--app-data-dir` / `--gemini-dir` |
-| `local` | Adapter `codex` với provider local: `ollama` / `lmstudio` có sẵn, hoặc provider tự khai báo (`base_url`) cho vLLM / llama.cpp | Như `codex` | Như `codex` |
+| `codex` | `codex app-server` (JSON-RPC qua stdio) | Request duyệt của app-server → hộp duyệt (`codex exec` từ chối mọi yêu cầu duyệt nên không dùng) — theo tài liệu, **chờ nghiệm thu** (chưa chạy với CLI thật) | `CODEX_HOME` riêng mỗi profile |
+| `antigravity` | `agy acp` (Agent Client Protocol qua stdio), cwd = worktree | `session/request_permission` → hộp duyệt; câu hỏi qua tool `ask_user` của `herd __mcp` — **đã chạy thật ở M-1**; adapter M3 chờ nghiệm thu lại | 1 profile / user OS tới khi xác nhận `--app-data-dir` / `--gemini-dir` |
+| `local` | Adapter `codex` với provider local: `ollama` / `lmstudio` có sẵn, hoặc provider tự khai báo (`base_url`) cho vLLM / llama.cpp | Như `codex` — theo tài liệu, chờ nghiệm thu | Như `codex` |
 
 > Flag CLI thay đổi theo phiên bản. Khi khởi động, mỗi adapter chạy `--version` và kiểm tra các flag nó cần; nếu thiếu, profile bị đánh dấu `unsupported` thay vì chạy sai.
+
+### Ghi chú Codex và local
+
+Adapter `codex` viết theo tài liệu (Codex chưa được cài khi làm M3): fixture trong `docs/m3/fixtures/codex/` đều `_verified: false`. herd gửi `thread/start` với `approvalPolicy: "untrusted"` và `sandbox: "workspace-write"`, không bao giờ `never` / `danger-full-access`; `CODEX_HOME` = `home` của profile. Lệnh xin chạy có `cwd` ngoài worktree thành `PERMISSION` (không bao giờ tự duyệt); thay đổi file lấy đường dẫn từ `item/started`, item lạ → `PERMISSION`. Mọi request `account/*` bị từ chối (-32601) và dòng transcript tương ứng bị che. Chạy `docs/m3/probes/codex_app_server_probe.py` để đối chiếu với fixture.
+
+**Profile `local`:** `herd profile add local-qwen --kind local --endpoint … --model …` ghi `<home>/config.toml` (chỉ khi file chưa có) gồm `model`, `model_provider = "herd-local"` và `[model_providers.herd-local]` với `base_url` và `wire_api = "responses"`. Nếu server của bạn không hỗ trợ Responses API, sửa file đó (ví dụ `wire_api` hoặc provider) rồi chạy lại `herd profile check`. Model phải hỗ trợ tool calling.
 
 ### Ghi chú Antigravity
 
 Khảo sát M-1 (agy 1.5.2, chi tiết trong [`docs/PLAN.md`](docs/PLAN.md)): dùng `agy acp` thay `agy -p`. Luồng `initialize` → `session/new {cwd, mcpServers}` → `session/prompt`. agy xin quyền cho **mọi** hành động — chạy lệnh, ghi file, kể cả gọi MCP tool — và chờ ít nhất 15 phút không timeout. `session/new` nạp MCP server do herd truyền (dùng cho `ask_user`), nhưng **cũng nạp MCP server toàn cục của người dùng** → cần tách config theo profile. Phiên resume được (`session/load` / `resume`). Chạy qua pipe bình thường, không gặp lỗi non-TTY như `agy -p`. Tín hiệu hết quota **chưa được tài liệu hoá**.
+
+Adapter M3: `session/new` truyền MCP server tên `herd-<8 hex ngẫu nhiên>` (`herd __mcp`). herd chỉ tự duyệt lời gọi `ask_user` của chính server đó; mọi MCP call khác (kể cả server tên `herd`) luôn hỏi bạn. `edit` → `FILE` qua quy tắc tự duyệt (chỉ trong worktree); `run_command` → `COMMAND` qua `auto_approve`; loại tool khác → `PERMISSION`. agy dùng config của user OS nên **một profile cho mỗi user OS** (cô lập `--app-data-dir` / `--gemini-dir` để M4). CLI dạng server (agy, codex) không thoát sau mỗi lượt: herd đóng stdin và kill process group, mã thoát không được tính.
 
 ## Kiến trúc
 
@@ -92,8 +100,8 @@ herd __supervise <run-id>   ×N            (tách khỏi terminal, sống suốt
    │                                      ⇄ bảng Request trong herd.db
    └─ agent xong → chạy verify            → diff.patch, verify.json
 
-herd __mcp --run <run-id>                 (do agy spawn, stdio MCP)
-   └─ tool ask_user: chỉ tạo câu hỏi và đọc câu trả lời của run đó
+herd __mcp --run <run-id> --repo <path>   (do agy spawn, stdio MCP)
+   └─ tool ask_user: chỉ tạo câu hỏi và đọc câu trả lời của run đó (token riêng mỗi run)
 
 herd watch / approve / deny / answer     (CLI) ⇄ herd.db
 herd compare / diff / pick / merge       (CLI) ← .herd/runs/
@@ -162,9 +170,10 @@ herd profile add agy-google --kind antigravity
 #   → agy   (đăng nhập tương tác một lần; agy acp dùng lại credential đã cache)
 
 herd profile add local-qwen --kind local --endpoint http://localhost:11434/v1 --model qwen2.5-coder:32b
+#   → ghi <home>/config.toml nếu chưa có (xem "Ghi chú Codex và local"); sửa `wire_api` nếu server không hỗ trợ
 
-herd profile check     # CLI có, đã đăng nhập, flag cần thiết có, endpoint sống
-                       # (M0 chỉ kiểm tra tĩnh; lượt thử duyệt trả deny có từ M1)
+herd profile check     # CLI có, đã đăng nhập, flag cần thiết có, endpoint sống,
+                       # rồi lượt thử duyệt trả deny (claude, antigravity, codex, local)
 herd profile login <id>   # đăng nhập lại khi profile ở trạng thái needs-login
 ```
 
@@ -229,13 +238,16 @@ herd plan reject plan-7
 herd status                   # task đang xếp hàng hiện lý do chờ
 herd dispatch                 # khởi chạy mọi task trong hàng đợi có thể chạy ngay
 
-# Hoặc thêm task lẻ (nhiều agent cùng làm một task qua --agents; M2 chỉ có profile claude/exec)
+# Hoặc thêm task lẻ (nhiều agent cùng làm một task qua --agents)
 herd task add "Viết unit test cho ContactExporter" --agents claude-max,claude-alt --scope src/export/ [--allow-overlap]
 
 # Trả lời agent đang chạy
 herd watch
 herd approvals
 herd approve 31 | herd deny 32 "lý do" | herd answer 33 "..."   # answer --all: báo cho cả plan
+
+# Làm tiếp bằng agent khác (người dùng gọi, không xếp hàng)
+herd reassign task-12 --to codex-plus [--from claude-max]
 
 # Theo dõi
 herd status
@@ -263,7 +275,7 @@ herd clean                       # xoá worktree của run bị abort và run kh
 | `id` | bắt buộc; khớp `^[a-z0-9][a-z0-9-]{0,39}$`, duy nhất trong plan |
 | `title` | bắt buộc, không rỗng |
 | `prompt` | hướng dẫn cho agent; mặc định = `title` |
-| `agents` | bắt buộc, ≥ 1 profile có trong `herd.toml`, không trùng; profile phải có adapter (M2: `claude`, `exec`) và task không được cần nhiều agent hơn `max_parallel` |
+| `agents` | bắt buộc, ≥ 1 profile có trong `herd.toml`, không trùng; profile phải được định nghĩa trong `herd.toml` và task không được cần nhiều agent hơn `max_parallel` |
 | `depends_on` | mặc định `[]`; id các task cùng plan phải **merged** trước |
 | `scope` | mặc định `[]`; file / thư mục task sẽ sửa |
 | `verify` | tuỳ chọn; lệnh **cộng thêm** vào `[verify].commands` (chạy sau các lệnh của `herd.toml`, bỏ lệnh trùng nguyên văn); `[]` hoặc vắng = chỉ `[verify].commands`. Plan không thể thay thế hay tắt cổng verify của dự án. Áp dụng cho cả verify cuối run và verify lại khi `merge` |
@@ -294,10 +306,20 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 
 `herd merge` (M1 chỉ có `merge.strategy = "rebase"`; strategy khác báo `not implemented yet`): commit thay đổi bạn tự sửa trong worktree (nếu có), rebase branch của run lên `main` (xung đột → task giữ `Picked`, đánh dấu conflict), chạy lại verify (`verify-merge.json`), hỏi `Fast-forward main to <sha> (...)? [y/N]`, rồi mới fast-forward `main`. Không có TTY thì phải truyền `--yes`. Lỗi ở bất kỳ bước nào trước fast-forward thì `main` và working tree chính không đổi.
 
+### `herd reassign`
+
+`herd reassign <task> --to <profile> [--from <profile>]` chạy tiếp một task bằng profile khác. Chỉ người dùng gọi được (từ chối bên trong run của agent). Điều kiện:
+
+- Task đang `Running` / `Ready`, hoặc `Picked` kèm conflict.
+- Run nguồn = `--from`, hoặc run đã kết thúc gần nhất không qua verify (run đã chọn nếu `Picked` + conflict). Run nguồn phải đã kết thúc (còn chạy thì `herd abort` trước).
+- Profile đích phải có trong `herd.toml`, dùng được, và chưa có run nào trong task.
+
+Run mới **chạy ngay** theo luật hàng đợi trong một transaction, hoặc bị từ chối với `cannot start now: …; try again later` — không bao giờ xếp hàng. Prompt = prompt gốc + diff của lần thử trước (tối đa 100 KiB, giữ phần đầu) + các dòng stdout cuối của transcript (tối đa 8 KiB, giữ phần cuối). Lệnh xoá trạng thái pick / conflict của task. `herd status` gợi ý đúng lệnh này cho run hết quota.
+
 ## Hết quota & lỗi
 
 - Adapter phân loại lỗi qua `classify_failure`: `QuotaExhausted{retry_after}`, `AuthExpired`, `ContextOverflow`, `ToolError`, `TaskFailed`, `Unknown`.
-- `QuotaExhausted` → run `Failed`, profile `cooldown`. `herd` **không tự chuyển** — nó gợi ý `herd reassign task-12 --to <profile>`. Run mới nhận prompt gốc + diff dở dang + tóm tắt log của run cũ, để làm tiếp thay vì làm lại.
+- `QuotaExhausted` → run `Failed`, profile `cooldown`. `herd` **không tự chuyển** — nó gợi ý `herd reassign task-12 --to <profile>`. Run mới nhận prompt gốc + diff dở dang + tóm tắt log của run cũ, để làm tiếp thay vì làm lại (chi tiết ở mục `herd reassign` bên dưới). `classify` là heuristic theo nội dung thông báo; mã trạng thái số `429` / `401` chỉ khớp khi đứng thành từ riêng.
 - `AuthExpired` → profile `needs-login`; chạy `herd profile login <id>`.
 - Supervisor chết (heartbeat cũ, PID không còn) → run `Failed{SupervisorLost}`, request đang chờ hết hạn.
 
@@ -308,7 +330,7 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 - **Không lưu token.** `herd` chỉ lưu đường dẫn config dir; không xử lý bất kỳ yêu cầu làm mới token nào từ CLI.
 - `~/.herd/profiles/` tạo với quyền `0700`.
 - Biến môi trường truyền vào agent và verify theo **allow-list**.
-- Hộp duyệt một chiều: agent chỉ tạo request; `herd approve/deny/answer` từ chối chạy bên trong agent (`HERD_RUN_ID`) và cần TTY. (Token riêng mỗi run cho `herd __mcp` là kế hoạch của M3.) **Giới hạn thiết kế:** một agent có pty có thể vượt qua chặn `HERD_RUN_ID` bằng `env -u HERD_RUN_ID herd approve …`; chặn này chỉ ngăn lỗi vô tình, không phải ranh giới bảo mật.
+- Hộp duyệt một chiều: agent chỉ tạo request; `herd approve/deny/answer` từ chối chạy bên trong agent (`HERD_RUN_ID`) và cần TTY. `herd __mcp` có token ngẫu nhiên 32 byte riêng mỗi run (env `HERD_MCP_TOKEN`, lưu ở `runs.mcp_token`), kiểm tra ở mọi lời gọi: run đã kết thúc / sai run / không có token → `herd: not authorized for this run`, không tạo request. Transcript và stderr được che token. **Giới hạn:** agent vẫn đọc được DB trên đĩa; token chỉ ngăn nhầm lẫn giữa các run, không phải ranh giới bảo mật. **Giới hạn thiết kế:** một agent có pty có thể vượt qua chặn `HERD_RUN_ID` bằng `env -u HERD_RUN_ID herd approve …`; chặn này chỉ ngăn lỗi vô tình, không phải ranh giới bảo mật.
 - **Verify chạy code do agent viết mà không hỏi.** `[verify].commands` (cả lần verify lại trong `herd merge`) chạy trong worktree với code agent vừa viết (build script, test, ...). Chỉ verify run của agent bạn tin ở mức đó. Sau mỗi lệnh, herd kill cả process group của lệnh đó.
 - **Quy tắc đường dẫn chỉ chặn yêu cầu sửa file**, không chặn code do lệnh được duyệt chạy.
 - **Profile chưa từng probe được coi là dùng được.** Chạy `herd profile check` trước khi giao việc. Lượt probe chạy trong một thư mục rỗng tạm thời, nên quy tắc trong `.claude/settings*.json` của **project** không được probe kiểm tra.
@@ -317,6 +339,7 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 - Lệnh verify do planner viết vào plan mà không có trong `herd.toml` được liệt kê và phải xác nhận riêng khi `herd plan approve` (`[y/N]` trên TTY, hoặc `--yes`; không TTY mà thiếu `--yes` → từ chối).
 - Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID` (chặn này có giới hạn đã nêu ở trên: agent có pty vượt được bằng `env -u HERD_RUN_ID`, nên chỉ ngăn lỗi vô tình). herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
 - Với hàng đợi (M2), run có thể khởi chạy khi bạn không ngồi trước máy: chạy `herd profile check` **trước** `herd plan approve`.
+- **Giới hạn M3 còn mở:** adapter Codex / `local` chưa được thử với CLI thật; prompt của lượt probe viết "Use the Bash tool" (cách nói của claude) nên chưa rõ agy / codex thật có phát sinh yêu cầu `COMMAND` không; nếu client `__mcp` ngắt kết nối thì câu hỏi đang chờ vẫn nằm tới khi hết hạn ở cuối run; prompt của `exec` đi qua biến môi trường (prompt `reassign` rất lớn có thể chạm giới hạn đối số trên Linux). Agy: một profile mỗi user OS, MCP toàn cục luôn hỏi.
 - **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver); không có timeout cho lệnh git của herd.
 - Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
 
@@ -337,17 +360,19 @@ herd/
 ├── crates/
 │   ├── herd-core/             # Plan, Task, Run, Request, state machine, scheduling theo max_parallel/scope
 │   ├── herd-git/              # worktree, branch, rebase/merge, conflict detection (gọi lệnh git)
-│   ├── herd-adapters/
-│   │   ├── claude/            # claude -p stream-json, control protocol (can_use_tool)
-│   │   ├── codex/             # codex app-server JSON-RPC client (+ cấu hình provider local)
-│   │   └── antigravity/       # agy acp — ACP client
-│   ├── herd-approvals/        # broker, MCP server ask_user (herd __mcp), auto_approve matching
+│   ├── herd-adapters/         # session.rs: driver chung (trait Protocol + drive); classify.rs
+│   │   ├── claude.rs          # claude -p stream-json, control protocol (can_use_tool)
+│   │   ├── codex.rs           # codex app-server JSON-RPC client (codex + local)
+│   │   └── acp.rs             # agy acp — ACP client (antigravity)
+│   ├── herd-approvals/        # broker, auto_approve matching
+│   │   (MCP server ask_user = herd-cli/src/mcp.rs; reassign = herd-cli/src/reassign.rs)
 │   ├── herd-verify/           # chạy verify commands, thu kết quả
 │   ├── herd-store/            # SQLite: plans, tasks, runs, requests; transcript JSONL
 │   └── herd-cli/              # clap CLI, supervisor (herd __supervise); ratatui TUI sau
 └── docs/
     ├── PLAN.md                # kết quả khảo sát M-1
     ├── m1/                    # fixture + script thử của M-1
+    ├── m3/                    # fixture (codex, _verified: false) + probe của M3
     └── superpowers/specs/     # tài liệu thiết kế
 ```
 
@@ -362,7 +387,7 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [x] Chọn CLI cho local model: Codex với provider local
 - [ ] agy chờ duyệt 30 phút (đã xác nhận ≥ 15 phút)
 - [ ] Tách config agy theo profile; thử `CLAUDE_CONFIG_DIR` riêng
-- [ ] Chạy thử `codex app-server` (đầu M3)
+- [ ] Chạy thử `codex app-server`: `docs/m3/probes/codex_app_server_probe.py` (adapter M3 viết theo tài liệu)
 - [ ] Mẫu lỗi hết quota thật làm fixture cho `classify_failure` (đã có mẫu `AuthExpired` của Claude)
 
 **M0 — Nền**
@@ -379,8 +404,9 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [ ] Chưa có: huỷ / sửa task đang chờ, sửa plan đã duyệt; nghiệm thu thủ công với Claude thật (ghi chú giữa lượt) — xem `docs/PLAN.md`
 
 **M3 — Nhiều agent**
-- [ ] Adapter `codex` (app-server), `antigravity`, `local`
-- [ ] Fan-out `--agents`; `herd reassign` kèm ngữ cảnh
+- [x] Adapter `antigravity` (`agy acp`), `codex` (app-server), `local` trên driver chung `session::Protocol`; `herd __mcp` (`ask_user`, token mỗi run)
+- [x] Fan-out `--agents`; `herd reassign` kèm ngữ cảnh; `profile check` chạy lượt thử deny cho cả bốn loại
+- [ ] Nghiệm thu với CLI thật: agy (adapter mới), Codex, local — xem `docs/PLAN.md`
 
 **M4 — Trải nghiệm**
 - [ ] TUI (ratatui), mode `pr` qua `gh`, sandbox Linux, daemon nếu cần realtime
