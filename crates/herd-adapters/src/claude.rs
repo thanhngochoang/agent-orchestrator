@@ -428,7 +428,7 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
                 pending_notes.push(n);
             }
         }
-        if !pending_notes.is_empty() {
+        if !r.is_error && !pending_notes.is_empty() {
             let text = pending_notes.join("\n\n");
             pending_notes.clear();
             if send(&stdin, &on_sent, &user_line(&text)).await.is_err() {
@@ -993,6 +993,19 @@ mod tests {
         tx.send(result_line("second")).await.unwrap();
         let out = h.await.unwrap();
         assert!(matches!(out, Outcome::Result(ref r) if r.result.as_deref() == Some("second")));
+        assert_eq!(rd.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn drive_ends_on_error_result_without_sending_notes() {
+        let (tx, ntx, mut rd, h) = notes_drive().await;
+        ntx.send("note".into()).await.unwrap();
+        nothing_written(&mut rd).await;
+        let err = json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom","session_id":"s"})
+            .to_string();
+        tx.send(err).await.unwrap();
+        let out = h.await.unwrap();
+        assert!(matches!(out, Outcome::Result(ref r) if r.is_error));
         assert_eq!(rd.next_line().await.unwrap(), None);
     }
 
