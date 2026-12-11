@@ -50,10 +50,12 @@ pub async fn plan_command(paths: &HerdPaths, goal: &str, agent: Option<&str>) ->
     let store = open_store(paths).await?;
     refuse_unusable_profiles(&store, std::slice::from_ref(&id)).await?;
 
+    // Only kinds `plan approve` accepts; the others would be rejected later.
     let all: Vec<ProfileId> = cfg
         .profiles
-        .keys()
-        .filter_map(|p| ProfileId::parse(p).ok())
+        .iter()
+        .filter(|(_, p)| matches!(p.kind, ProfileKind::Claude | ProfileKind::Exec))
+        .filter_map(|(id, _)| ProfileId::parse(id).ok())
         .collect();
     let plan = store.create_plan(goal, now_ms()).await?;
     let task = store

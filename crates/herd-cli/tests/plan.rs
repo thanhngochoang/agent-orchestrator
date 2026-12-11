@@ -853,3 +853,17 @@ async fn titles_and_goal_are_sanitised_in_show_and_status() {
     assert!(status.contains("T\u{FFFD}[2Kx"), "{status:?}");
     env.kill_runs().await;
 }
+
+#[tokio::test]
+async fn planner_prompt_lists_only_runnable_profiles() {
+    let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
+        "[routing]\nplanner = \"p\"\n[profiles.cx]\nkind = \"codex\"\nhome = \"/x/cx\"\n",
+        &[("p", "true")],
+    ));
+    env.herd(["plan", "goal"]).assert().success();
+    let store = env.store().await;
+    let task = store.get_task(&tid(1)).await.unwrap().unwrap();
+    assert!(task.prompt.contains("choose from: p\n"), "{}", task.prompt);
+    assert!(!task.prompt.contains("cx"), "{}", task.prompt);
+    env.kill_runs().await;
+}
