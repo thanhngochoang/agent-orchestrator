@@ -6,7 +6,7 @@ use herd_cli::paths::HerdPaths;
 use herd_cli::profile;
 use herd_cli::task;
 use herd_core::config::ProfileKind;
-use herd_core::ids::{ProfileId, RunId};
+use herd_core::ids::{ProfileId, RunId, TaskId};
 
 #[derive(Parser)]
 #[command(
@@ -39,14 +39,15 @@ enum Cmd {
         #[arg(short = 'f', long)]
         follow: bool,
     },
+    /// Stop a task's running agents (worktrees and branches are kept)
     Abort {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        task: String,
+        /// Only this agent's run
+        #[arg(long)]
+        agent: Option<String>,
     },
-    Clean {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    /// Remove worktrees of aborted runs (branches are kept)
+    Clean,
     #[command(name = "__supervise", hide = true)]
     Supervise { run_id: String },
 }
@@ -107,11 +108,6 @@ impl From<Kind> for ProfileKind {
             Kind::Exec => Self::Exec,
         }
     }
-}
-
-fn not_implemented(what: &str) -> Result<i32> {
-    eprintln!("herd: {what}: not implemented yet");
-    Ok(2)
 }
 
 fn block_on<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -184,8 +180,20 @@ fn run(cli: Cli) -> Result<i32> {
             block_on(task::logs(&paths()?, &task, agent.as_deref(), follow))?;
             Ok(0)
         }
-        Cmd::Abort { .. } => not_implemented("abort"),
-        Cmd::Clean { .. } => not_implemented("clean"),
+        Cmd::Abort { task, agent } => {
+            let task = TaskId::parse(&task)?;
+            let agent = agent.as_deref().map(ProfileId::parse).transpose()?;
+            let ids = block_on(task::abort_task(&paths()?, &task, agent.as_ref()))?;
+            for id in ids {
+                println!("aborted {id}");
+            }
+            Ok(0)
+        }
+        Cmd::Clean => {
+            let n = block_on(task::clean_worktrees(&paths()?))?;
+            println!("removed {n} worktree(s)");
+            Ok(0)
+        }
         Cmd::Supervise { run_id } => {
             let run = RunId::parse(&run_id)?;
             let paths = paths()?;

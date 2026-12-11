@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use herd_core::config::HerdConfig;
@@ -11,17 +11,11 @@ use herd_core::ids::{ProfileId, TaskId};
 use herd_core::state::{FailureKind, RunState, TaskState};
 use herd_store::{RunRecord, Store};
 
+use crate::lifecycle::now_ms;
 use crate::paths::HerdPaths;
 use crate::supervisor::spawn_supervisor;
 
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 async fn open_store(paths: &HerdPaths) -> Result<Store> {
     paths.ensure_dirs()?;
@@ -211,8 +205,23 @@ fn table(header: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
+pub async fn abort_task(
+    paths: &HerdPaths,
+    task: &TaskId,
+    profile: Option<&ProfileId>,
+) -> Result<Vec<herd_core::ids::RunId>> {
+    let store = open_store(paths).await?;
+    crate::lifecycle::abort_runs(&store, task, profile).await
+}
+
+pub async fn clean_worktrees(paths: &HerdPaths) -> Result<usize> {
+    let store = open_store(paths).await?;
+    crate::lifecycle::clean(paths, &store).await
+}
+
 pub async fn status(paths: &HerdPaths) -> Result<String> {
     let store = open_store(paths).await?;
+    crate::lifecycle::reap_stale(&store, now_ms()).await?;
     let tasks = store.list_tasks().await?;
     let runs = store.list_runs(None).await?;
     let now = now_ms();
@@ -331,6 +340,8 @@ pub async fn logs(paths: &HerdPaths, task: &str, agent: Option<&str>, follow: bo
     }
     let mut done = vec![false; tails.len()];
     while done.iter().any(|d| !d) {
+        // A dead supervisor never ends its run; reap so -f cannot wait forever.
+        crate::lifecycle::reap_stale(&store, now_ms()).await?;
         let mut any = false;
         for (i, t) in tails.iter_mut().enumerate() {
             if done[i] {

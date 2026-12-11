@@ -1,0 +1,224 @@
+//! `herd abort`, `herd clean` and recovery of runs whose supervisor died.
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use herd_core::ids::{ProfileId, RunId, TaskId};
+use herd_core::state::{FailureKind, RunState};
+use herd_store::{RunRecord, Store};
+
+use crate::paths::HerdPaths;
+
+/// A heartbeat older than this, together with a missing supervisor, marks a run dead.
+const STALE_MS: i64 = 30_000;
+/// How long `abort` waits after SIGTERM before escalating to SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(10);
+/// How long `abort` waits for the supervisor to record the end after SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(100);
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Whether `pid` exists. EPERM means it exists but is not ours: alive.
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes for existence.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Sends `sig` to a process group; a group that is already gone (ESRCH) is fine.
+fn signal_group(pgid: i32, sig: libc::c_int) {
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: plain signal delivery to a process group recorded by our own supervisor.
+    unsafe {
+        libc::killpg(pgid, sig);
+    }
+}
+
+/// Last sign of life: the heartbeat, or the start time before the first one.
+fn last_seen_ms(r: &RunRecord) -> i64 {
+    r.heartbeat_ms.unwrap_or(r.started_ms)
+}
+
+/// True when the run's supervisor has not been seen for 30 s and is gone.
+/// A run whose supervisor never registered a pid counts as gone.
+fn supervisor_lost(r: &RunRecord, now_ms: i64) -> bool {
+    now_ms - last_seen_ms(r) > STALE_MS && !r.supervisor_pid.is_some_and(pid_alive)
+}
+
+/// Marks runs whose supervisor died as `Failed(SupervisorLost)` and kills the
+/// agent process group they left behind. Returns the runs it marked.
+pub async fn reap_stale(store: &Store, now_ms: i64) -> Result<Vec<RunId>> {
+    let mut reaped = Vec::new();
+    for r in store.list_runs(None).await? {
+        if r.state.is_terminal() || !supervisor_lost(&r, now_ms) {
+            continue;
+        }
+        if let Some(pg) = r.agent_pgid {
+            signal_group(pg, libc::SIGKILL);
+        }
+        match store
+            .set_run_state(&r.id, &RunState::Failed(FailureKind::SupervisorLost))
+            .await
+        {
+            Ok(()) => reaped.push(r.id),
+            Err(e) => {
+                // Lost a race with a supervisor that just finished: nothing to reap.
+                let ended = store
+                    .get_run(&r.id)
+                    .await?
+                    .is_some_and(|c| c.state.is_terminal());
+                if !ended {
+                    return Err(e).with_context(|| format!("cannot mark {} as lost", r.id));
+                }
+            }
+        }
+    }
+    Ok(reaped)
+}
+
+/// Polls until every run in `pending` is terminal or `until` passes;
+/// returns the ones still running. Also hands the agent group SIGTERM once
+/// it appears (a run that was still Starting when abort was requested).
+async fn wait_terminal(
+    store: &Store,
+    pending: Vec<RunId>,
+    until: Instant,
+    mut on_record: impl FnMut(&RunRecord),
+) -> Result<Vec<RunId>> {
+    let mut pending = pending;
+    loop {
+        let mut still = Vec::new();
+        for id in pending {
+            if let Some(r) = store.get_run(&id).await?
+                && !r.state.is_terminal()
+            {
+                on_record(&r);
+                still.push(id);
+            }
+        }
+        pending = still;
+        if pending.is_empty() || Instant::now() >= until {
+            return Ok(pending);
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Aborts the task's non-terminal runs (optionally only one profile's):
+/// SIGTERM to each agent group, SIGKILL after 10 s. The supervisor records
+/// `Aborted`; worktree and branch are kept.
+pub async fn abort_runs(
+    store: &Store,
+    task: &TaskId,
+    profile: Option<&ProfileId>,
+) -> Result<Vec<RunId>> {
+    if store.get_task(task).await?.is_none() {
+        bail!("unknown task '{task}'");
+    }
+    let mut runs = store.list_runs(Some(task)).await?;
+    if let Some(p) = profile {
+        runs.retain(|r| &r.profile == p);
+        if runs.is_empty() {
+            bail!("task '{task}' has no run for agent '{p}'");
+        }
+    }
+    runs.retain(|r| !r.state.is_terminal());
+    if runs.is_empty() {
+        bail!("task '{task}' has no active runs to abort");
+    }
+
+    let ids: Vec<RunId> = runs.iter().map(|r| r.id.clone()).collect();
+    for r in &runs {
+        store.request_abort(&r.id).await?;
+        if let Some(pg) = r.agent_pgid {
+            signal_group(pg, libc::SIGTERM);
+        }
+    }
+    let mut termed: Vec<RunId> = runs
+        .iter()
+        .filter(|r| r.agent_pgid.is_some())
+        .map(|r| r.id.clone())
+        .collect();
+
+    // Phase 1: wait for graceful exit; catch agents that spawned after our first look.
+    let pending = wait_terminal(store, ids.clone(), Instant::now() + TERM_GRACE, |r| {
+        if let Some(pg) = r.agent_pgid
+            && !termed.contains(&r.id)
+        {
+            signal_group(pg, libc::SIGTERM);
+            termed.push(r.id.clone());
+        }
+    })
+    .await?;
+
+    // Phase 2: escalate.
+    for id in &pending {
+        if let Some(r) = store.get_run(id).await?
+            && let Some(pg) = r.agent_pgid
+        {
+            signal_group(pg, libc::SIGKILL);
+        }
+    }
+    let pending = wait_terminal(store, pending, Instant::now() + KILL_GRACE, |r| {
+        if let Some(pg) = r.agent_pgid {
+            signal_group(pg, libc::SIGKILL);
+        }
+    })
+    .await?;
+
+    // Phase 3: a supervisor that is gone cannot record the abort; do it for it.
+    let mut stuck = Vec::new();
+    for id in pending {
+        let Some(r) = store.get_run(&id).await? else {
+            continue;
+        };
+        let dead = !r.supervisor_pid.is_some_and(pid_alive);
+        if dead && store.set_run_state(&id, &RunState::Aborted).await.is_ok() {
+            continue;
+        }
+        if !store
+            .get_run(&id)
+            .await?
+            .is_some_and(|c| c.state.is_terminal())
+        {
+            stuck.push(id.to_string());
+        }
+    }
+    if !stuck.is_empty() {
+        bail!(
+            "run(s) {} did not stop after SIGKILL (supervisor still alive)",
+            stuck.join(", ")
+        );
+    }
+    Ok(ids)
+}
+
+/// Removes the worktrees of `Aborted` runs (branches are kept); returns how many.
+/// Worktrees that are already gone are skipped.
+pub async fn clean(paths: &HerdPaths, store: &Store) -> Result<usize> {
+    let mut removed = 0;
+    for r in store.list_runs(None).await? {
+        if r.state != RunState::Aborted {
+            continue;
+        }
+        let Some(wt) = r.worktree else { continue };
+        if !wt.exists() {
+            continue;
+        }
+        herd_git::remove_worktree(&paths.repo, &wt, None)
+            .with_context(|| format!("cannot remove worktree {}", wt.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}

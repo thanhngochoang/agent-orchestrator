@@ -51,8 +51,9 @@ async fn capacity_is_enforced_without_side_effects() {
 
 #[tokio::test]
 async fn per_profile_capacity_is_enforced() {
+    // max_parallel is high enough that only the per-profile limit can trip.
     let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
-        "",
+        "[project]\nmax_parallel = 10\n",
         &[("e", "sleep 30"), ("f", "sleep 30")],
     ));
     env.herd(["task", "add", "One", "--agents", "e"])
@@ -62,7 +63,14 @@ async fn per_profile_capacity_is_enforced() {
         .assert()
         .failure()
         .code(1)
-        .stderr(contains("capacity exceeded").and(contains("e")));
+        .stderr(
+            contains("capacity exceeded")
+                .and(contains(
+                    "profile 'e' has 1 active run(s), max_concurrent 1",
+                ))
+                .and(contains("max_parallel").not())
+                .and(contains("profile 'f'").not()),
+        );
     assert_eq!(env.store().await.list_tasks().await.unwrap().len(), 1);
     env.kill_runs().await;
 }

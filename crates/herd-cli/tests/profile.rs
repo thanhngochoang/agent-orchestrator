@@ -154,15 +154,6 @@ fn outside_git_repo_fails_clearly() {
 }
 
 #[test]
-fn stubs_report_not_implemented() {
-    let env = TestEnv::new();
-    env.herd(["abort", "task-1"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("not implemented"));
-}
-
-#[test]
 fn relative_herd_home_is_rejected() {
     let env = TestEnv::new();
     env.herd(["profile", "list"])

@@ -16,6 +16,60 @@ pub struct TestEnv {
     _tmp: TempDir,
 }
 
+fn herd_exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_herd"))
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// Kills every supervisor and agent process group recorded in the DB.
+/// Runs on its own thread + runtime so it also works from `Drop` inside a tokio test.
+fn kill_all_recorded(db: PathBuf) {
+    if !db.exists() {
+        return;
+    }
+    let _ = std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        rt.block_on(async {
+            let Ok(store) = Store::open(&db).await else {
+                return;
+            };
+            let Ok(runs) = store.list_runs(None).await else {
+                return;
+            };
+            for r in runs {
+                // SAFETY: plain signal delivery to pids recorded by our own children.
+                unsafe {
+                    if let Some(p) = r.supervisor_pid {
+                        libc::kill(p, libc::SIGKILL);
+                    }
+                    if let Some(pg) = r.agent_pgid {
+                        libc::kill(-pg, libc::SIGKILL);
+                    }
+                }
+            }
+        });
+    })
+    .join();
+}
+
+/// Panic-safe cleanup: a failing assertion must not leak `sleep` processes.
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        kill_all_recorded(self.paths.db.clone());
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -174,20 +228,20 @@ impl TestEnv {
         }
     }
 
-    /// Kills every recorded agent process group and supervisor so tests leave no strays.
+    /// Kills every recorded agent process group and supervisor now (also done on drop).
     pub async fn kill_runs(&self) {
-        let store = self.store().await;
-        for r in store.list_runs(None).await.unwrap() {
-            // SAFETY: plain signal delivery to pids recorded by our own children.
-            unsafe {
-                if let Some(pg) = r.agent_pgid {
-                    libc::kill(-pg, libc::SIGKILL);
-                }
-                if let Some(p) = r.supervisor_pid {
-                    libc::kill(p, libc::SIGKILL);
-                }
-            }
-        }
+        kill_all_recorded(self.paths.db.clone());
+    }
+
+    /// `new_run` plus a detached supervisor from the cargo-built `herd` binary.
+    pub async fn start_run(&self, profile: &str) -> RunId {
+        let run = self.new_run(profile).await;
+        herd_cli::supervisor::spawn_supervisor_with_exe(herd_exe(), &self.paths, &run).unwrap();
+        run
+    }
+
+    pub async fn wait_state(&self, run: &RunId, state: herd_core::state::RunState) -> RunRecord {
+        self.wait_until(run, |r| r.state == state).await
     }
 
     pub async fn wait_terminal(&self, run: &RunId) -> RunRecord {
