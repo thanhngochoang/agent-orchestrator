@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use common::{TestEnv, pid};
 use herd_cli::check::{CheckStatus, check_profile};
 use herd_core::config::{ProfileConfig, ProfileKind};
+use predicates::prelude::*;
 use tempfile::TempDir;
 
 const CLAUDE_HELP_FULL: &str = include_str!("fixtures/fake-cli/claude-help.txt");
@@ -136,14 +137,18 @@ fn cli_exit_code_reflects_status() {
         good.path().display()
     );
     std::fs::write(&env.paths.config, toml).unwrap();
-    let out = env.herd(["profile", "check"]).assert().code(1);
+    let out = env
+        .herd(["profile", "check", "--no-probe"])
+        .assert()
+        .code(1);
     let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     assert!(
         stdout.contains("good") && stdout.contains("bad"),
         "{stdout}"
     );
-    assert!(stdout.contains("approval probe: not yet implemented (M1)"));
-    env.herd(["profile", "check", "good"]).assert().code(0);
+    env.herd(["profile", "check", "good", "--no-probe"])
+        .assert()
+        .code(0);
     env.herd(["profile", "check", "nope"]).assert().failure();
 }
 
@@ -163,4 +168,159 @@ fn probe_returns_when_grandchild_holds_pipe() {
         "took {:?}",
         started.elapsed()
     );
+}
+
+const RESULT_OK: &str =
+    r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s1"}"#;
+
+fn bash_request() -> String {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": "req-1",
+        "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                    "input": {"command": "python3 -c \"print(6*7)\""}}
+    })
+    .to_string()
+}
+
+async fn status_of(env: &TestEnv, p: &str) -> herd_core::request::ProfileStatus {
+    env.store()
+        .await
+        .get_profile_status(&pid(p))
+        .await
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn probe_verified() {
+    let env = TestEnv::with_fake_claude(
+        "p",
+        &format!(
+            "read\nread\nemit {}\nread\nemit {RESULT_OK}\n",
+            bash_request()
+        ),
+        "",
+    );
+    let out = env.herd(["profile", "check", "p"]).assert().code(0);
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("approval: verified"), "{stdout}");
+    let got = env.claude_received("p");
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(got[2]["response"]["response"]["behavior"], "deny");
+    assert_eq!(
+        got[2]["response"]["response"]["message"],
+        "herd profile check: denied on purpose"
+    );
+    assert_eq!(got[1]["message"]["content"], herd_cli::probe::PROBE_PROMPT);
+    assert_eq!(
+        status_of(&env, "p").await,
+        herd_core::request::ProfileStatus::Ok
+    );
+}
+
+#[tokio::test]
+async fn probe_unsafe() {
+    let env = TestEnv::with_fake_claude("p", &format!("read\nread\nemit {RESULT_OK}\n"), "");
+    let out = env.herd(["profile", "check", "p"]).assert().code(1);
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("unsafe-auto-approve"), "{stdout}");
+    assert_eq!(
+        status_of(&env, "p").await,
+        herd_core::request::ProfileStatus::UnsafeAutoApprove
+    );
+    env.herd(["task", "add", "x", "--agents", "p"])
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("unsafe-auto-approve")
+                .and(predicates::str::contains("herd profile check p")),
+        );
+    // `profile list` shows it.
+    env.herd(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("unsafe-auto-approve"));
+}
+
+#[tokio::test]
+async fn probe_needs_login() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/m1/fixtures/claude/auth_expired_result.json"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+    let env = TestEnv::with_fake_claude("p", &format!("read\nread\nemit {v}\n"), "");
+    let out = env.herd(["profile", "check", "p"]).assert().code(1);
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("approval: needs-login"), "{stdout}");
+    assert_eq!(
+        status_of(&env, "p").await,
+        herd_core::request::ProfileStatus::NeedsLogin
+    );
+    env.herd(["task", "add", "x", "--agents", "p"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("herd profile login p"));
+}
+
+#[tokio::test]
+async fn probe_timeout() {
+    let env = TestEnv::with_fake_claude("p", "read\nread\nsleep 30\n", "");
+    let started = std::time::Instant::now();
+    let out = env
+        .herd(["profile", "check", "p"])
+        .env("HERD_TEST_PROBE_TIMEOUT_MS", "500")
+        .assert()
+        .code(1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("approval: failed: timed out"), "{stdout}");
+    // A failed probe leaves the status alone.
+    assert_eq!(
+        status_of(&env, "p").await,
+        herd_core::request::ProfileStatus::Ok
+    );
+}
+
+#[test]
+fn no_probe_flag_skips() {
+    let env = TestEnv::with_fake_claude("p", &format!("read\nread\nemit {RESULT_OK}\n"), "");
+    let out = env
+        .herd(["profile", "check", "p", "--no-probe"])
+        .assert()
+        .code(0);
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("approval: skipped"), "{stdout}");
+    assert!(!env.claude_dir("p").join("received.jsonl").exists());
+}
+
+#[test]
+fn probe_runs_in_scratch_dir_and_removes_it() {
+    let env = TestEnv::with_fake_claude("p", &format!("read\nread\nemit {RESULT_OK}\n"), "");
+    env.herd(["profile", "check", "p"]).assert().code(1);
+    let cwd = std::fs::read_to_string(env.claude_dir("p").join("cwd.txt")).unwrap();
+    let cwd = std::path::Path::new(cwd.trim());
+    assert!(
+        cwd.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("herd-probe-"),
+        "{cwd:?}"
+    );
+    assert!(!cwd.exists(), "{cwd:?} was not removed");
+}
+
+#[tokio::test]
+async fn login_success_clears_needs_login() {
+    use herd_core::request::ProfileStatus;
+    let env = TestEnv::with_fake_claude("p", "", "");
+    env.store()
+        .await
+        .set_profile_status(&pid("p"), &ProfileStatus::NeedsLogin, "expired", 0)
+        .await
+        .unwrap();
+    env.herd(["profile", "login", "p"]).assert().success();
+    assert_eq!(status_of(&env, "p").await, ProfileStatus::Ok);
 }

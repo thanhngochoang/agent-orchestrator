@@ -290,6 +290,7 @@ case "$1" in
 {help}HERD_FAKE_HELP_EOF
     exit 0 ;;
 esac
+pwd > "$CLAUDE_CONFIG_DIR/cwd.txt"
 : > "$CLAUDE_CONFIG_DIR/argv.txt"
 for a in "$@"; do printf '%s\n' "$a" >> "$CLAUDE_CONFIG_DIR/argv.txt"; done
 exec 3< "$CLAUDE_CONFIG_DIR/scenario"

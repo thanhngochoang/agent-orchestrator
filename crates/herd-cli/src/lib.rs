@@ -4,6 +4,7 @@ mod claude_run;
 pub mod inbox;
 pub mod lifecycle;
 pub mod paths;
+pub mod probe;
 pub mod profile;
 pub mod supervisor;
 pub mod task;

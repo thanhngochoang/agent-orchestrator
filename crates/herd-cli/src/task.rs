@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use herd_core::config::HerdConfig;
 use herd_core::ids::{ProfileId, TaskId};
+use herd_core::request::ProfileStatus;
 use herd_core::state::{FailureKind, RunState, TaskState};
 use herd_store::{RunRecord, Store};
 
@@ -19,7 +20,7 @@ const FOLLOW_POLL: Duration = Duration::from_millis(200);
 
 const NO_STATE: &str = "no herd state in this repo";
 
-async fn open_store(paths: &HerdPaths) -> Result<Store> {
+pub(crate) async fn open_store(paths: &HerdPaths) -> Result<Store> {
     paths.ensure_dirs()?;
     Store::open(&paths.db)
         .await
@@ -97,6 +98,20 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
     warn_unignored_worktree_root(&cfg);
 
     let store = open_store(paths).await?;
+    let now = now_ms();
+    for p in &profiles {
+        let (status, reason) = store.get_profile_status(p).await?;
+        if !status.usable(now) {
+            let hint = match status {
+                ProfileStatus::UnsafeAutoApprove => {
+                    format!(" (run `herd profile check {p}` once the config is fixed)")
+                }
+                ProfileStatus::NeedsLogin => format!(" (run `herd profile login {p}`)"),
+                _ => String::new(),
+            };
+            bail!("profile \"{p}\" is {}: {reason}{hint}", status.as_str());
+        }
+    }
     let mut problems = Vec::new();
     let active = store.count_active_runs(None).await?;
     let n = profiles.len() as u32;

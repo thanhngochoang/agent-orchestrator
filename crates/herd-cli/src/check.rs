@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use herd_core::config::{HerdConfig, ProfileConfig, ProfileKind};
 use herd_core::ids::ProfileId;
+use herd_core::request::ProfileStatus;
 
 use crate::paths::HerdPaths;
+use crate::probe::{ProbeResult, probe_claude, probe_timeout};
 use crate::profile::{default_binary, kind_str};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -236,8 +238,17 @@ fn describe(s: &CheckStatus) -> (String, &'static str, String) {
     }
 }
 
-/// Run the check for one profile (or all); returns the table and whether every profile is Ok.
-pub fn check_command(paths: &HerdPaths, only: Option<&ProfileId>) -> Result<(String, bool)> {
+/// Run the check for one profile (or all); returns the table and whether every
+/// profile passed (static checks ok, and approval `verified` or `skipped`).
+///
+/// With `probe`, claude profiles that pass the static checks also run the
+/// approval probe and the outcome is recorded as the profile's status, which
+/// needs the DB (created if missing).
+pub async fn check_command(
+    paths: &HerdPaths,
+    only: Option<&ProfileId>,
+    probe: bool,
+) -> Result<(String, bool)> {
     let cfg = if paths.config.exists() {
         HerdConfig::load(&paths.config)
             .with_context(|| format!("cannot load {}", paths.config.display()))?
@@ -249,21 +260,63 @@ pub fn check_command(paths: &HerdPaths, only: Option<&ProfileId>) -> Result<(Str
     {
         bail!("unknown profile \"{id}\"");
     }
-    let mut out = String::from("ID  KIND  VERSION  STATUS  NOTE\n");
+    let mut out = String::from("ID  KIND  VERSION  STATUS  NOTE  APPROVAL\n");
     let mut all_ok = true;
+    let mut store = None;
     for (id, p) in &cfg.profiles {
         if only.is_some_and(|o| o.as_str() != id.as_str()) {
             continue;
         }
         let pid = ProfileId::parse(id.as_str())?;
         let s = check_profile(&pid, p);
-        all_ok &= s.is_ok();
+        let mut approval = "skipped".to_string();
+        let mut approval_ok = true;
+        if probe && p.kind == ProfileKind::Claude && s.is_ok() {
+            let binary = p.binary.clone().unwrap_or_else(|| "claude".into());
+            let result = probe_claude(&binary, p, probe_timeout()).await;
+            let (status, reason) = match &result {
+                ProbeResult::Verified => {
+                    approval = "verified".into();
+                    (Some(ProfileStatus::Ok), String::new())
+                }
+                ProbeResult::UnsafeAutoApprove => {
+                    approval = "unsafe-auto-approve".into();
+                    approval_ok = false;
+                    (
+                        Some(ProfileStatus::UnsafeAutoApprove),
+                        "claude ran the probe command without asking herd; check the profile's \
+                         permission mode, hooks and sandbox settings"
+                            .into(),
+                    )
+                }
+                ProbeResult::NeedsLogin => {
+                    approval = "needs-login".into();
+                    approval_ok = false;
+                    (Some(ProfileStatus::NeedsLogin), "login expired".into())
+                }
+                ProbeResult::Failed(why) => {
+                    approval = format!("failed: {why}");
+                    approval_ok = false;
+                    (None, String::new())
+                }
+            };
+            if let Some(status) = status {
+                if store.is_none() {
+                    store = Some(crate::task::open_store(paths).await?);
+                }
+                if let Some(store) = &store {
+                    store
+                        .set_profile_status(&pid, &status, &reason, crate::lifecycle::now_ms())
+                        .await?;
+                }
+            }
+        }
+        all_ok &= s.is_ok() && approval_ok;
         let (version, status, note) = describe(&s);
         out.push_str(&format!(
-            "{id}  {}  {version}  {status}  {note}\n",
+            "{id}  {}  {version}  {status}  {note}  approval: {approval}\n",
             kind_str(p.kind)
         ));
     }
-    out.push_str("approval probe: not yet implemented (M1)\n");
     Ok((out, all_ok))
 }

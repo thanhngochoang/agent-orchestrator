@@ -228,3 +228,51 @@ async fn read_only_commands_create_no_state() {
         .stdout(contains("removed 0 worktree"));
     assert!(!env.repo.join(".herd").exists());
 }
+
+#[tokio::test]
+async fn task_add_refuses_unusable_profiles_until_cooldown_expires() {
+    use herd_core::request::ProfileStatus;
+    let env = TestEnv::with_exec_profile("e", &["sh", "-c", "true"]);
+    let store = env.store().await;
+    let p = common::pid("e");
+    let future = common::now_ms() + 3_600_000;
+    store
+        .set_profile_status(
+            &p,
+            &ProfileStatus::Cooldown { until_ms: future },
+            "quota",
+            0,
+        )
+        .await
+        .unwrap();
+    env.herd(["task", "add", "x", "--agents", "e"])
+        .assert()
+        .failure()
+        .stderr(contains("profile \"e\" is cooldown: quota"));
+    assert!(store.list_tasks().await.unwrap().is_empty());
+
+    store
+        .set_profile_status(
+            &p,
+            &ProfileStatus::Cooldown {
+                until_ms: common::now_ms() - 1,
+            },
+            "quota",
+            0,
+        )
+        .await
+        .unwrap();
+    env.herd(["task", "add", "x", "--agents", "e"])
+        .assert()
+        .success();
+    env.wait_task_ready("task-1").await;
+
+    store
+        .set_profile_status(&p, &ProfileStatus::NeedsLogin, "expired", 0)
+        .await
+        .unwrap();
+    env.herd(["task", "add", "y", "--agents", "e"])
+        .assert()
+        .failure()
+        .stderr(contains("is needs-login: expired").and(contains("herd profile login e")));
+}

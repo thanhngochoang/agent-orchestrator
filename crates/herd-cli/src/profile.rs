@@ -7,6 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use herd_core::config::{HerdConfig, ProfileConfig, ProfileKind};
 use herd_core::ids::ProfileId;
+use herd_core::request::ProfileStatus;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::paths::HerdPaths;
@@ -129,17 +130,48 @@ pub fn add_profile(
     Ok(())
 }
 
-pub fn list_profiles(paths: &HerdPaths) -> Result<String> {
+/// Status column text for `profile list`.
+fn status_text(s: &ProfileStatus, now_ms: i64) -> String {
+    match s {
+        ProfileStatus::Cooldown { until_ms } if *until_ms > now_ms => {
+            let secs = until_ms / 1000;
+            format!(
+                "cooldown until {:02}:{:02} UTC",
+                secs / 3600 % 24,
+                secs / 60 % 60
+            )
+        }
+        ProfileStatus::Cooldown { .. } => "ok".to_string(),
+        other => other.as_str().to_string(),
+    }
+}
+
+/// Read-only: with no herd state in the repo every profile shows `ok`.
+pub async fn list_profiles(paths: &HerdPaths) -> Result<String> {
     let cfg = if paths.config.exists() {
         HerdConfig::load(&paths.config)?
     } else {
         HerdConfig::default()
     };
-    let mut out = String::from("ID  KIND  DIR\n");
+    let store = crate::task::open_existing_store(paths).await?;
+    let now = crate::lifecycle::now_ms();
+    let mut out = String::from("ID  KIND  STATUS  DIR\n");
     for (id, p) in &cfg.profiles {
         let dir: Option<&PathBuf> = p.config_dir.as_ref().or(p.home.as_ref());
         let dir = dir.map_or("-".to_string(), |d| d.display().to_string());
-        out.push_str(&format!("{id}  {}  {dir}\n", kind_str(p.kind)));
+        let status = match &store {
+            Some(s) => {
+                s.get_profile_status(&ProfileId::parse(id.as_str())?)
+                    .await?
+                    .0
+            }
+            None => ProfileStatus::Ok,
+        };
+        out.push_str(&format!(
+            "{id}  {}  {}  {dir}\n",
+            kind_str(p.kind),
+            status_text(&status, now)
+        ));
     }
     Ok(out)
 }
@@ -198,4 +230,17 @@ pub fn run_login(paths: &HerdPaths, id: &ProfileId) -> Result<i32> {
         .status()
         .with_context(|| format!("cannot run {:?}", cmd.get_program()))?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// After a successful `profile login`: a profile recorded as `needs-login` is `ok` again.
+pub async fn clear_needs_login(paths: &HerdPaths, id: &ProfileId) -> Result<()> {
+    let Some(store) = crate::task::open_existing_store(paths).await? else {
+        return Ok(());
+    };
+    if store.get_profile_status(id).await?.0 == ProfileStatus::NeedsLogin {
+        store
+            .set_profile_status(id, &ProfileStatus::Ok, "", crate::lifecycle::now_ms())
+            .await?;
+    }
+    Ok(())
 }

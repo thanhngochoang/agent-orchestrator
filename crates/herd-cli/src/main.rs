@@ -87,6 +87,9 @@ enum ProfileCmd {
     },
     Check {
         id: Option<String>,
+        /// Skip the approval probe (static checks only)
+        #[arg(long)]
+        no_probe: bool,
     },
 }
 
@@ -156,16 +159,25 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Profile(ProfileCmd::List) => {
-            print!("{}", profile::list_profiles(&paths()?)?);
+            print!("{}", block_on(profile::list_profiles(&paths()?))?);
             Ok(0)
         }
         Cmd::Profile(ProfileCmd::Login { id }) => {
             let id = ProfileId::parse(&id)?;
-            profile::run_login(&paths()?, &id)
+            let paths = paths()?;
+            let code = profile::run_login(&paths, &id)?;
+            if code == 0 {
+                block_on(profile::clear_needs_login(&paths, &id))?;
+            }
+            Ok(code)
         }
-        Cmd::Profile(ProfileCmd::Check { id }) => {
+        Cmd::Profile(ProfileCmd::Check { id, no_probe }) => {
             let id = id.as_deref().map(ProfileId::parse).transpose()?;
-            let (table, all_ok) = herd_cli::check::check_command(&paths()?, id.as_ref())?;
+            let (table, all_ok) = block_on(herd_cli::check::check_command(
+                &paths()?,
+                id.as_ref(),
+                !no_probe,
+            ))?;
             print!("{table}");
             Ok(i32::from(!all_ok))
         }
