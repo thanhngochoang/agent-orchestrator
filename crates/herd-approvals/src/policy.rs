@@ -45,9 +45,13 @@ fn is_herd(token: &str) -> bool {
 /// symlinks). What remains below it does not exist and may only consist of
 /// plain names.
 pub fn path_inside(root: &Path, path: &Path) -> bool {
-    let Ok(root) = root.canonicalize() else {
-        return false;
-    };
+    resolve_inside(root, path).is_some()
+}
+
+/// Like [`path_inside`], but returns the fully resolved path relative to the
+/// canonical `root` (`None` when outside or unresolvable).
+fn resolve_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
     let full = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -65,17 +69,15 @@ pub fn path_inside(root: &Path, path: &Path) -> bool {
         n -= 1;
     }
     if n == 0 {
-        return false;
+        return None;
     }
     if !comps[n..].iter().all(|c| matches!(c, Component::Normal(_))) {
-        return false;
+        return None;
     }
     let existing: PathBuf = comps[..n].iter().collect();
-    let Ok(mut resolved) = existing.canonicalize() else {
-        return false;
-    };
+    let mut resolved = existing.canonicalize().ok()?;
     resolved.extend(comps[n..].iter().map(|c| c.as_os_str()));
-    resolved.starts_with(&root)
+    resolved.strip_prefix(&root).ok().map(Path::to_path_buf)
 }
 
 /// Any `.git` component (ASCII case-insensitive: APFS) is never auto-approved:
@@ -92,6 +94,12 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// Inside the worktree after symlink resolution, and not touching `.git`
+    /// in the resolved location either (a symlink `g -> .git` must not help).
+    fn safe_inside(&self, path: &Path) -> bool {
+        resolve_inside(&self.worktree, path).is_some_and(|rel| !touches_git(&rel))
+    }
+
     /// Whether herd may approve `ask` without the user.
     pub fn auto_allows(&self, ask: &Ask) -> bool {
         match ask.kind {
@@ -104,7 +112,7 @@ impl Policy {
                     && ask
                         .paths
                         .iter()
-                        .all(|p| !touches_git(p) && path_inside(&self.worktree, p))
+                        .all(|p| !touches_git(p) && self.safe_inside(p))
             }
             _ => false,
         }
@@ -196,6 +204,11 @@ mod tests {
     #[test]
     fn policy_kinds() {
         let d = tempfile::tempdir().unwrap();
+        // A worktree as git makes it: `.git` is a file (gitdir pointer).
+        std::fs::write(d.path().join(".git"), "gitdir: /x\n").unwrap();
+        std::fs::create_dir_all(d.path().join("sub/.GIT")).unwrap();
+        std::fs::create_dir_all(d.path().join("sub/.github")).unwrap();
+        std::os::unix::fs::symlink(".git", d.path().join("g")).unwrap();
         let pol = Policy {
             worktree: d.path().to_path_buf(),
             auto_approve: s(&["cargo test"]),
@@ -217,6 +230,19 @@ mod tests {
             None,
             vec!["a.rs".into(), "/etc/x".into()]
         )));
+        let fc = |p: &str| ask(RequestKind::FileChange, None, vec![p.into()]);
+        for bad in [
+            ".git",
+            ".git/config",
+            "sub/.GIT/x",
+            "g",
+            "g/hooks/pre-commit",
+        ] {
+            assert!(!pol.auto_allows(&fc(bad)), "{bad}");
+        }
+        for ok in [".gitignore", "sub/.github/x"] {
+            assert!(pol.auto_allows(&fc(ok)), "{ok}");
+        }
         for k in [
             RequestKind::Question,
             RequestKind::Permission,
