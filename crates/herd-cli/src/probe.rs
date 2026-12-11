@@ -213,15 +213,26 @@ pub async fn probe_profile(id: &ProfileId, p: &ProfileConfig, timeout: Duration)
 
 /// What a finished drive means. `Verified` only when a `command` request
 /// reached the broker: any other request (permission, file change, a global
-/// MCP call) is denied but proves nothing about commands. A turn that ends
-/// without one (ok or failed) means the CLI's own config would have run the
-/// command, unless the failure is an expired login.
-fn server_verdict(outcome: &Outcome, saw_command: bool) -> ProbeResult {
+/// MCP call) is denied but proves nothing about commands. An ok turn that ends
+/// without one means the CLI's own config would have run the
+/// command, ; a failed turn is `Failed` (or `NeedsLogin` when the login expired).
+fn server_verdict(outcome: &Outcome, saw_command: bool, kind: &str) -> ProbeResult {
     if saw_command {
         return ProbeResult::Verified;
     }
     match outcome {
         Outcome::Turn(t) if t.failure == Some(FailureKind::AuthExpired) => ProbeResult::NeedsLogin,
+        Outcome::Turn(t) if !t.ok => ProbeResult::Failed(format!(
+            "{} reported an error: {}",
+            kind,
+            t.text
+                .clone()
+                .or_else(|| t.failure.as_ref().map(|f| format!("{f:?}")))
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        )),
         Outcome::Turn(_) => ProbeResult::UnsafeAutoApprove,
         Outcome::ProtocolError(msg) if classify::from_message(msg) == FailureKind::AuthExpired => {
             ProbeResult::NeedsLogin
@@ -326,6 +337,10 @@ pub async fn probe_server(id: &ProfileId, p: &ProfileConfig, timeout: Duration) 
 
     match outcome {
         Err(_) => ProbeResult::Failed(format!("timed out after {}s", timeout.as_secs().max(1))),
-        Ok(o) => server_verdict(&o, saw_command.load(Ordering::SeqCst)),
+        Ok(o) => server_verdict(
+            &o,
+            saw_command.load(Ordering::SeqCst),
+            crate::profile::kind_str(p.kind),
+        ),
     }
 }

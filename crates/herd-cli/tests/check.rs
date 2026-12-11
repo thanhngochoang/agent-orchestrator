@@ -439,6 +439,7 @@ mod server_probes {
             got[3]["result"]["outcome"]["outcome"], "selected",
             "{got:?}"
         );
+        assert_eq!(got[3]["result"]["outcome"]["optionId"], "deny", "{got:?}");
         assert_eq!(
             status_of(&env, "ag").await,
             herd_core::request::ProfileStatus::Ok
@@ -560,6 +561,28 @@ mod server_probes {
         assert_eq!(
             status_of(&env, "cx").await,
             herd_core::request::ProfileStatus::NeedsLogin
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_codex_failed_turn_is_failed() {
+        let err = json!({"message":"limit reached","codexErrorInfo":"usageLimitExceeded"});
+        let sc = format!(
+            "{}emit {}\nwait-eof\n",
+            codex_handshake(),
+            codex_completed("failed", err)
+        );
+        let env = TestEnv::with_fake_cli("cx", "codex", &sc, "");
+        let out = env.herd(["profile", "check", "cx"]).assert().code(1);
+        let so = stdout(&out);
+        assert!(
+            so.contains("approval: failed: codex reported an error"),
+            "{so}"
+        );
+        assert!(!so.contains("unsafe-auto-approve"), "{so}");
+        assert_eq!(
+            status_of(&env, "cx").await,
+            herd_core::request::ProfileStatus::Ok
         );
     }
 
