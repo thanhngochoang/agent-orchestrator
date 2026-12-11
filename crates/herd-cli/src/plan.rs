@@ -10,6 +10,7 @@ use herd_core::state::{PlanState, RunState, TaskKind};
 use herd_store::{NewTask, PlanRecord, PlannedTask, Store, StoreError, TaskRecord};
 
 use crate::dispatch::{dispatch, load_config, waiting_reasons};
+use crate::inbox::sanitise;
 use crate::lifecycle::now_ms;
 use crate::paths::HerdPaths;
 use crate::planner::{plan_path, planner_prompt, write_plan_file};
@@ -150,7 +151,7 @@ fn read_plan_file(
 fn invalid_text(errors: &[String]) -> String {
     let mut out = String::from("invalid:\n");
     for e in errors {
-        let _ = writeln!(out, "  {e}");
+        let _ = writeln!(out, "  {}", sanitise(e));
     }
     out
 }
@@ -165,13 +166,13 @@ fn validation_text(paths: &HerdPaths, plan: &PlanId, cfg: &HerdConfig) -> Result
                 let deps = if t.depends_on.is_empty() {
                     "-".to_string()
                 } else {
-                    t.depends_on.join(", ")
+                    sanitise(&t.depends_on.join(", "))
                 };
                 let _ = writeln!(
                     out,
                     "  {}  [{}]  depends on: {deps}",
-                    t.id,
-                    agents.join(", ")
+                    sanitise(&t.id),
+                    sanitise(&agents.join(", "))
                 );
             }
             (out, true)
@@ -185,7 +186,7 @@ fn plan_header(paths: &HerdPaths, p: &PlanRecord) -> String {
         "{}  {}  {}\nfile: {}\n",
         p.id,
         p.state.as_str(),
-        p.goal,
+        sanitise(&p.goal),
         plan_path(paths, &p.id).display()
     )
 }
@@ -211,7 +212,13 @@ pub async fn plan_show(paths: &HerdPaths, plan: &str) -> Result<String> {
                 if t.plan.as_ref() == Some(&rec.id)
                     && let Some(local) = &t.plan_task
                 {
-                    let _ = writeln!(out, "  {local} -> {}  {}", t.id, task_state_str(t.state));
+                    let _ = writeln!(
+                        out,
+                        "  {} -> {}  {}",
+                        sanitise(local),
+                        t.id,
+                        task_state_str(t.state)
+                    );
                 }
             }
         }
@@ -310,7 +317,7 @@ pub async fn plan_approve(paths: &HerdPaths, plan: &str, yes: bool) -> Result<St
     if !foreign.is_empty() {
         println!("Verify commands from the plan that are not in herd.toml:");
         for (task, cmd) in &foreign {
-            println!("  {task}: {cmd}");
+            println!("  {}: {}", sanitise(task), sanitise(cmd));
         }
         if !yes {
             if !stdin_is_tty() {
@@ -351,7 +358,7 @@ pub async fn plan_approve(paths: &HerdPaths, plan: &str, yes: bool) -> Result<St
     };
     let mut out = String::new();
     for (local, task) in &ids {
-        let _ = writeln!(out, "{local} -> {task}");
+        let _ = writeln!(out, "{} -> {task}", sanitise(local));
     }
     for r in dispatch(paths, &store).await? {
         out.push_str(&crate::dispatch::started_line(&r));

@@ -669,6 +669,13 @@ async fn approve_foreign_verify_needs_yes() {
 #[tokio::test]
 async fn approve_refused_inside_agent() {
     let env = exec_env();
+    env.herd(["plan", "approve", "plan-9", "--yes"])
+        .env("HERD_RUN_ID", "x")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "refusing to approve a plan from inside an agent run",
+        ));
     draft_plan(&env, &two_task_plan()).await;
     env.herd(["plan", "approve", "plan-1", "--yes"])
         .env("HERD_RUN_ID", "x")
@@ -785,4 +792,37 @@ async fn status_lists_plans_before_tasks() {
     draft_plan(&env, &two_task_plan()).await;
     let out = out_of(&env.herd(["status"]).assert().success());
     assert!(out.starts_with("plan-1  draft  Add CSV\n"), "{out}");
+}
+
+#[tokio::test]
+async fn approve_sanitises_foreign_verify_list() {
+    let env = exec_env();
+    draft_plan(
+        &env,
+        "[[task]]\nid=\"a\"\ntitle=\"A\"\nagents=[\"p\"]\nverify=[\"x\\n  b: safe\\u001b[2K\"]\n",
+    )
+    .await;
+    let out = out_of(
+        &env.herd(["plan", "approve", "plan-1", "--yes"])
+            .assert()
+            .success(),
+    );
+    assert!(!out.contains('\x1b'), "{out:?}");
+    let line = out.lines().find(|l| l.starts_with("  a: x")).expect(&out);
+    assert!(line.contains("b: safe"), "{line:?}");
+    assert!(!out.lines().any(|l| l.starts_with("  b:")), "{out:?}");
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn show_invalid_plan_prints_no_control_chars() {
+    let env = exec_env();
+    draft_plan(
+        &env,
+        "[[task]]\nid=\"a\\u001b[2Kb\"\ntitle=\"A\"\nagents=[\"p\"]\n",
+    )
+    .await;
+    let out = out_of(&env.herd(["plan", "show", "plan-1"]).assert().success());
+    assert!(out.contains("invalid:"), "{out:?}");
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
 }
