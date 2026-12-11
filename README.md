@@ -161,6 +161,7 @@ herd profile add agy-google --kind antigravity
 herd profile add local-qwen --kind local --endpoint http://localhost:11434/v1 --model qwen2.5-coder:32b
 
 herd profile check     # CLI có, đã đăng nhập, flag cần thiết có, endpoint sống
+                       # (M0 chỉ kiểm tra tĩnh; lượt thử duyệt trả deny có từ M1)
 herd profile login <id>   # đăng nhập lại khi profile ở trạng thái needs-login
 ```
 
@@ -171,7 +172,7 @@ herd profile login <id>   # đăng nhập lại khi profile ở trạng thái ne
 ```toml
 [project]
 main_branch      = "main"
-worktree_root    = ".herd/worktrees"   # nên có trong .gitignore
+worktree_root    = ".herd/worktrees"   # đường dẫn tương đối, không có ".."; herd tự git-ignore .herd/
 max_parallel     = 4                   # tổng số run cùng lúc
 approval_timeout = "30m"
 
@@ -185,13 +186,13 @@ delete_branch_after_merge = true
 
 [profiles.claude-max]
 kind           = "claude"
-config_dir     = "~/.herd/profiles/claude-max"
+config_dir     = "/Users/you/.herd/profiles/claude-max"   # đường dẫn tuyệt đối, không mở rộng ~; `herd profile add` tự điền
 max_concurrent = 2
 auto_approve   = ["cargo test", "cargo build", "git diff", "git status"]
 
 [profiles.codex-plus]
 kind           = "codex"
-home           = "~/.herd/profiles/codex-plus"
+home           = "/Users/you/.herd/profiles/codex-plus"   # đường dẫn tuyệt đối
 max_concurrent = 1
 auto_approve   = ["cargo test"]
 
@@ -317,8 +318,8 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [ ] Mẫu lỗi hết quota thật làm fixture cho `classify_failure` (đã có mẫu `AuthExpired` của Claude)
 
 **M0 — Nền**
-- [ ] `herd.toml`, profile + `profile check/login`
-- [ ] Worktree manager, SQLite store, supervisor tách rời + heartbeat
+- [x] `herd.toml`, profile + `profile check/login` (check tĩnh; lượt thử duyệt ở M1)
+- [x] Worktree manager, SQLite store, supervisor tách rời + heartbeat
 
 **M1 — Một agent mỗi task**
 - [ ] Adapter `claude` + hộp duyệt (`watch` / `approve` / `deny` / `answer`)
