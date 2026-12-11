@@ -245,7 +245,7 @@ async fn concurrent_dispatch_never_exceeds_limit() {
 }
 
 #[tokio::test]
-async fn task_verify_overrides_config() {
+async fn task_verify_adds_to_config() {
     let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
         "[verify]\ncommands = [\"true\"]\n",
         &[("e", "true")],
@@ -253,6 +253,30 @@ async fn task_verify_overrides_config() {
     let store = env.store().await;
     let mut nt = new_task("v", &["e"]);
     nt.verify = Some(vec!["false".into()]);
+    store.create_task_queued(&nt, None).await.unwrap();
+    env.herd(["dispatch"])
+        .assert()
+        .success()
+        .stdout(contains("started task-1-e (e)"));
+    let runs = wait_runs(&env, 1).await;
+    let run = env.wait_terminal(&runs[0].id).await;
+    assert_eq!(
+        run.state,
+        RunState::Done {
+            verify_passed: Some(false)
+        }
+    );
+}
+
+#[tokio::test]
+async fn empty_task_verify_keeps_config_gate() {
+    let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
+        "[verify]\ncommands = [\"false\"]\n",
+        &[("e", "true")],
+    ));
+    let store = env.store().await;
+    let mut nt = new_task("v", &["e"]);
+    nt.verify = Some(vec![]);
     store.create_task_queued(&nt, None).await.unwrap();
     env.herd(["dispatch"])
         .assert()

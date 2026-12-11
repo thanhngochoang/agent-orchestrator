@@ -419,11 +419,20 @@ async fn start_agent(
     }))
 }
 
-/// The task's own verify commands when it has them (`Some(vec![])` means
-/// none), else `[verify].commands`; the timeout is always `[verify].timeout`.
+/// `[verify].commands` in order, then the task's own commands not already
+/// present verbatim. A task can only add to the project gate, never replace
+/// it (`None` and `Some(vec![])` both mean just `[verify].commands`).
 pub(crate) fn task_verify(task: &TaskRecord, cfg: &VerifyConfig) -> VerifyConfig {
     VerifyConfig {
-        commands: task.verify.clone().unwrap_or_else(|| cfg.commands.clone()),
+        commands: {
+            let mut commands = cfg.commands.clone();
+            for c in task.verify.iter().flatten() {
+                if !commands.contains(c) {
+                    commands.push(c.clone());
+                }
+            }
+            commands
+        },
         timeout: cfg.timeout,
     }
 }
