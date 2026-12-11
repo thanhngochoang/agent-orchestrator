@@ -17,11 +17,45 @@ use crate::supervisor::spawn_supervisor;
 
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
 
+const NO_STATE: &str = "no herd state in this repo";
+
 async fn open_store(paths: &HerdPaths) -> Result<Store> {
     paths.ensure_dirs()?;
     Store::open(&paths.db)
         .await
         .with_context(|| format!("cannot open {}", paths.db.display()))
+}
+
+/// Opens the store only if herd has state here; read-only commands must not
+/// create `.herd/` in a repo that never used herd.
+async fn open_existing_store(paths: &HerdPaths) -> Result<Option<Store>> {
+    if !paths.has_state() {
+        return Ok(None);
+    }
+    open_store(paths).await.map(Some)
+}
+
+async fn require_store(paths: &HerdPaths) -> Result<Store> {
+    open_existing_store(paths)
+        .await?
+        .ok_or_else(|| anyhow!("{NO_STATE} (add a task first with `herd task add`)"))
+}
+
+/// Warns when worktrees would land outside `.herd/` (which herd git-ignores).
+fn warn_unignored_worktree_root(cfg: &HerdConfig) {
+    let normal: std::path::PathBuf = cfg
+        .project
+        .worktree_root
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    if !normal.starts_with(".herd") {
+        eprintln!(
+            "herd: warning: project.worktree_root \"{}\" is outside .herd/; \
+             git-ignore it so run worktrees are never committed",
+            cfg.project.worktree_root.display()
+        );
+    }
 }
 
 pub struct AddArgs {
@@ -59,6 +93,8 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
     herd_git::resolve_commit(&paths.repo, main).map_err(|e| {
         anyhow!("main_branch '{main}' does not resolve to a commit: {e} (set project.main_branch in herd.toml, or make an initial commit)")
     })?;
+
+    warn_unignored_worktree_root(&cfg);
 
     let store = open_store(paths).await?;
     let mut problems = Vec::new();
@@ -210,17 +246,21 @@ pub async fn abort_task(
     task: &TaskId,
     profile: Option<&ProfileId>,
 ) -> Result<Vec<herd_core::ids::RunId>> {
-    let store = open_store(paths).await?;
+    let store = require_store(paths).await?;
     crate::lifecycle::abort_runs(&store, task, profile).await
 }
 
 pub async fn clean_worktrees(paths: &HerdPaths) -> Result<usize> {
-    let store = open_store(paths).await?;
+    let Some(store) = open_existing_store(paths).await? else {
+        return Ok(0);
+    };
     crate::lifecycle::clean(paths, &store).await
 }
 
 pub async fn status(paths: &HerdPaths) -> Result<String> {
-    let store = open_store(paths).await?;
+    let Some(store) = open_existing_store(paths).await? else {
+        return Ok(format!("{NO_STATE}\n"));
+    };
     crate::lifecycle::reap_stale(&store, now_ms()).await?;
     let tasks = store.list_tasks().await?;
     let runs = store.list_runs(None).await?;
@@ -310,7 +350,7 @@ impl Tail {
 
 pub async fn logs(paths: &HerdPaths, task: &str, agent: Option<&str>, follow: bool) -> Result<()> {
     let task_id = TaskId::parse(task)?;
-    let store = open_store(paths).await?;
+    let store = require_store(paths).await?;
     if store.get_task(&task_id).await?.is_none() {
         bail!("unknown task '{task}'");
     }

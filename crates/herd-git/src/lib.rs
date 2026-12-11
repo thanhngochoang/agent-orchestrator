@@ -14,6 +14,8 @@ pub enum GitError {
     AlreadyExists(String),
     #[error("git {args} failed: {stderr}")]
     Command { args: String, stderr: String },
+    #[error("{0}")]
+    Unsupported(String),
     #[error("failed to run git: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -74,6 +76,69 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf, GitError> {
             stderr: o.stderr,
         })
     }
+}
+
+/// Root of the repository's **main** working tree, also when `cwd` is inside a
+/// linked worktree (where `--show-toplevel` would return the worktree itself).
+///
+/// Derived from `--git-common-dir`, whose parent is the main working tree when
+/// it is named `.git`. A main worktree with a separated git dir (common dir ==
+/// git dir) falls back to `--show-toplevel`. Bare repositories and linked
+/// worktrees of a repo with a separated git dir are rejected.
+pub fn main_repo_root(cwd: &Path) -> Result<PathBuf, GitError> {
+    let o = run(
+        cwd,
+        &[
+            "rev-parse",
+            "--is-bare-repository",
+            "--absolute-git-dir",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ],
+    )?;
+    if !o.ok {
+        return Err(if o.stderr.contains("not a git repository") {
+            GitError::NotARepo
+        } else {
+            GitError::Command {
+                args: o.args,
+                stderr: o.stderr,
+            }
+        });
+    }
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let mut lines = text.lines().map(str::trim);
+    let (Some(bare), Some(git_dir), Some(common)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(GitError::Command {
+            args: o.args,
+            stderr: format!("unexpected output: {text:?}"),
+        });
+    };
+    if bare == "true" {
+        return Err(GitError::Unsupported(
+            "bare repositories are not supported (run herd inside a working tree)".into(),
+        ));
+    }
+    let common = PathBuf::from(common);
+    if common.file_name().is_some_and(|n| n == ".git")
+        && let Some(parent) = common.parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if same(Path::new(git_dir), &common) {
+        // Main worktree whose git dir lives elsewhere (`--separate-git-dir`).
+        return repo_root(cwd);
+    }
+    Err(GitError::Unsupported(format!(
+        "cannot locate the main working tree: git common dir {} is not named .git \
+         (run herd from the main working tree)",
+        common.display()
+    )))
 }
 
 pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, GitError> {

@@ -115,14 +115,14 @@ async fn prompt_and_scope_are_stored() {
 #[tokio::test]
 async fn logs_errors_and_follow() {
     let env = TestEnv::with_exec_profile("e", &["sh", "-c", "echo a; sleep 1; echo b"]);
+    env.herd(["task", "add", "T", "--agents", "e"])
+        .assert()
+        .success();
     env.herd(["logs", "task-9"])
         .assert()
         .failure()
         .code(1)
         .stderr(contains("task-9"));
-    env.herd(["task", "add", "T", "--agents", "e"])
-        .assert()
-        .success();
     env.herd(["logs", "task-1", "--agent", "zzz"])
         .assert()
         .failure()
@@ -137,10 +137,91 @@ async fn logs_errors_and_follow() {
 }
 
 #[tokio::test]
-async fn status_with_nothing_succeeds() {
+async fn status_with_empty_state_succeeds() {
     let env = TestEnv::with_exec_profile("e", &["true"]);
+    env.store().await; // state exists but holds no task
     env.herd(["status"])
         .assert()
         .success()
         .stdout(contains("TASK"));
+}
+
+fn git_status_porcelain(dir: &std::path::Path) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn status_inside_a_run_worktree_uses_the_main_repo() {
+    let env = TestEnv::with_exec_profile("e", &["echo", "hi"]);
+    env.herd(["task", "add", "T", "--agents", "e"])
+        .assert()
+        .success();
+    env.wait_task_ready("task-1").await;
+    let store = env.store().await;
+    let wt = store.list_runs(None).await.unwrap()[0]
+        .worktree
+        .clone()
+        .unwrap();
+    env.herd(["status"])
+        .current_dir(&wt)
+        .assert()
+        .success()
+        .stdout(contains("task-1-e").and(contains("Ready")));
+    assert!(!wt.join(".herd").exists(), "stray .herd/ inside the worktree");
+}
+
+#[tokio::test]
+async fn herd_state_is_git_ignored() {
+    let env = TestEnv::with_exec_profile("e", &["echo", "hi"]);
+    env.herd(["task", "add", "T", "--agents", "e"])
+        .assert()
+        .success()
+        .stderr(contains("worktree_root").not());
+    env.wait_task_ready("task-1").await;
+    let st = git_status_porcelain(&env.repo);
+    assert!(!st.contains(".herd"), "{st}");
+}
+
+#[tokio::test]
+async fn worktree_root_outside_herd_dir_warns() {
+    let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
+        "[project]\nworktree_root = \"wt\"\n",
+        &[("e", "echo hi")],
+    ));
+    env.herd(["task", "add", "T", "--agents", "e"])
+        .assert()
+        .success()
+        .stderr(contains("worktree_root").and(contains("git-ignore")));
+    env.wait_task_ready("task-1").await;
+}
+
+#[tokio::test]
+async fn read_only_commands_create_no_state() {
+    let env = TestEnv::with_exec_profile("e", &["echo", "hi"]);
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains("no herd state in this repo"));
+    env.herd(["logs", "task-1"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(contains("no herd state in this repo"));
+    env.herd(["abort", "task-1"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(contains("no herd state in this repo"));
+    env.herd(["clean"])
+        .assert()
+        .success()
+        .stdout(contains("removed 0 worktree"));
+    assert!(!env.repo.join(".herd").exists());
 }

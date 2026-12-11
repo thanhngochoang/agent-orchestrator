@@ -180,3 +180,26 @@ fn diff_preserves_non_utf8_bytes() {
     let d = worktree_diff(&wt.path, &wt.base_commit).unwrap();
     assert!(d.windows(4).any(|w| w == b"caf\xe9"));
 }
+
+#[test]
+fn main_repo_root_from_main_tree_linked_worktree_and_bare() {
+    let d = init_repo();
+    let repo = std::fs::canonicalize(d.path()).unwrap();
+    let sub = repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    assert_eq!(main_repo_root(&sub).unwrap(), repo);
+    let wt = create_worktree(&repo, Path::new(".herd/worktrees"), &tid(1), &pid("a"), "main")
+        .unwrap();
+    assert_eq!(repo_root(&wt.path).unwrap(), wt.path);
+    assert_eq!(main_repo_root(&wt.path).unwrap(), repo);
+    assert!(matches!(
+        main_repo_root(tempfile::tempdir().unwrap().path()),
+        Err(GitError::NotARepo)
+    ));
+    let bare = tempfile::tempdir().unwrap();
+    git(bare.path(), &["init", "-q", "--bare"]);
+    match main_repo_root(bare.path()) {
+        Err(GitError::Unsupported(m)) => assert!(m.contains("bare"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}

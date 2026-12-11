@@ -15,9 +15,10 @@ pub struct HerdPaths {
 }
 
 impl HerdPaths {
-    /// Resolve paths for the repo containing `cwd`. Creates nothing.
+    /// Resolve paths for the repo containing `cwd` (its main working tree, also
+    /// from inside a linked worktree such as a run's). Creates nothing.
     pub fn discover(cwd: &Path) -> Result<Self> {
-        let repo = herd_git::repo_root(cwd).map_err(|e| match e {
+        let repo = herd_git::main_repo_root(cwd).map_err(|e| match e {
             herd_git::GitError::NotARepo => anyhow!(
                 "not a git repository: {} (run herd inside a git repository)",
                 cwd.display()
@@ -53,9 +54,21 @@ impl HerdPaths {
         }
     }
 
-    /// Create `.herd/` and `.herd/runs/` (needed before writing state).
+    /// Whether herd has ever stored state for this repo.
+    pub fn has_state(&self) -> bool {
+        self.db.exists()
+    }
+
+    /// Create `.herd/` and `.herd/runs/` (needed before writing state), plus a
+    /// `.herd/.gitignore` holding `*` so git never picks up herd's state.
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(&self.runs)
-            .with_context(|| format!("cannot create {}", self.runs.display()))
+            .with_context(|| format!("cannot create {}", self.runs.display()))?;
+        let ignore = self.herd_dir.join(".gitignore");
+        if !ignore.exists() {
+            std::fs::write(&ignore, "*\n")
+                .with_context(|| format!("cannot write {}", ignore.display()))?;
+        }
+        Ok(())
     }
 }

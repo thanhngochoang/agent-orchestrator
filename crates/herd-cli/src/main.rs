@@ -47,6 +47,9 @@ enum Cmd {
         agent: Option<String>,
     },
     /// Remove worktrees of aborted runs (branches are kept)
+    ///
+    /// Uncommitted changes in those worktrees are discarded: the diff remains in
+    /// .herd/runs/<run>/diff.patch and the branch keeps only commits.
     Clean,
     #[command(name = "__supervise", hide = true)]
     Supervise { run_id: String },

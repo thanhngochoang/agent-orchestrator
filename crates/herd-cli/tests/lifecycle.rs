@@ -61,14 +61,14 @@ async fn abort_stops_agent_and_keeps_worktree() {
 #[tokio::test]
 async fn abort_with_agent_filter_and_errors() {
     let env = TestEnv::with_exec_profiles(&[("a", "sleep 60"), ("b", "sleep 60")]);
+    env.herd(["task", "add", "T", "--agents", "a,b"])
+        .assert()
+        .success();
     env.herd(["abort", "task-9"])
         .assert()
         .failure()
         .code(1)
         .stderr(contains("task-9"));
-    env.herd(["task", "add", "T", "--agents", "a,b"])
-        .assert()
-        .success();
     env.herd(["abort", "task-1", "--agent", "zzz"])
         .assert()
         .failure()
