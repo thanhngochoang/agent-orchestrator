@@ -2,7 +2,7 @@
 
 > Orchestrator viết bằng Rust, cho nhiều AI coding agent cùng làm việc trên **một repo** — mỗi agent đăng nhập bằng **CLI chính chủ** của nó: **Claude Code**, **Codex**, **Antigravity CLI**, và **local model** (qua một CLI agent có sẵn trỏ vào Ollama, llama.cpp, vLLM, LM Studio).
 
-**Trạng thái:** đã có M0 (nền) và M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — khi README và tài liệu đó lệch nhau, tài liệu thiết kế là chuẩn.
+**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) và M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`); adapter `codex` / `antigravity` / `local` có ở M3; xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — khi README và tài liệu đó lệch nhau, tài liệu thiết kế là chuẩn.
 
 ### Ý tưởng
 
@@ -130,8 +130,8 @@ Nhãn loại request: `COMMAND`, `FILE`, `PERMISSION`, `QUESTION`, `NOTICE`. Vă
 
 - **Tự duyệt:** sửa file trong worktree của run, **trừ** mọi đường dẫn có thành phần `.git` hoặc `.claude` (so không phân biệt hoa thường, cả đường dẫn gốc lẫn sau khi resolve symlink) — những file đó luôn hỏi bạn; lệnh khớp `auto_approve` (argv-prefix, không bao giờ khi lệnh chứa `;` `&&` `||` `|` `` ` `` `$(` `>` `<`, không bao giờ khi gọi `herd`). Quy tắc đường dẫn chỉ áp cho **yêu cầu sửa file**; code chạy bởi một lệnh đã được duyệt (hoặc khớp `auto_approve`) có thể ghi bất kỳ đâu nó có quyền.
 - **Hết hạn:** request chờ quá `approval_timeout` (mặc định 30 phút) → tự từ chối.
-- **Câu trả lời** chỉ gửi cho agent đã hỏi; `--all` gửi thêm như ghi chú cho mọi run đang chạy cùng plan (M2, cần plan).
-- Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). Nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool, run vào `Waiting` và `herd` resume phiên khi bạn trả lời (M2/M3; M1 chưa có resume).
+- **Câu trả lời** chỉ gửi cho agent đã hỏi; `herd answer <id> "..." --all` gửi thêm, như một ghi chú (kèm câu hỏi và câu trả lời), cho mọi run `claude` chưa kết thúc (`Starting`, `Running`, `Waiting`) của cùng plan, trừ run đã hỏi. Request không thuộc plan nào → lỗi trước khi quyết định gì (request vẫn `pending`). Run không nhận được ghi chú (ví dụ `exec`) được đếm riêng: `noted for N run(s); skipped M run(s) that cannot receive notes`. Ghi chú chỉ được giao **giữa các lượt**: đến giữa lượt thì được giữ lại, gộp thành một message `user` và gửi khi lượt hiện tại kết thúc (agent làm thêm một lượt để xử lý nó); nếu run đang chờ trả lời câu hỏi cuối lượt thì gửi ngay.
+- Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). **Câu hỏi cuối lượt (M2, `claude`):** nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool (dòng không rỗng cuối cùng của kết quả, sau khi bỏ khoảng trắng và các ký tự `*` `_` `"` `` ` `` `)` ở cuối, kết thúc bằng `?` hoặc `？`), herd tạo request `question` (đoạn cuối, tối đa 2000 ký tự), run vào `Waiting`, và `herd answer` gửi câu trả lời như message `user` kế tiếp **trong cùng process** (không dùng `--resume`). Mỗi lúc chỉ một câu hỏi như vậy đang chờ. Bạn `deny` hoặc request hết hạn → run kết thúc với kết quả cuối cùng, không treo. `herd profile check` không bao giờ chờ cơ chế này.
 
 ## Cài đặt
 
@@ -219,18 +219,23 @@ planner = "claude-max"     # agent lập plan
 ## Sử dụng
 
 ```bash
-# Lập plan (Claude), sửa, duyệt → chia việc
-herd plan "Thêm endpoint export CSV cho contacts, kèm test và docs"
-herd plan edit plan-7
-herd plan approve plan-7
+# Lập plan: planner (routing.planner, hoặc --agent) soạn, bạn xem / sửa / duyệt
+herd plan "Thêm endpoint export CSV cho contacts, kèm test và docs"   # [--agent <profile>]
+herd watch                    # trả lời nếu planner hỏi
+herd plan show plan-7         # in plan và cho biết file có hợp lệ không
+herd plan edit plan-7         # mở $VISUAL / $EDITOR, rồi kiểm tra lại
+herd plan approve plan-7      # [--yes]: tạo task, chạy task đủ điều kiện
+herd plan reject plan-7
+herd status                   # task đang xếp hàng hiện lý do chờ
+herd dispatch                 # khởi chạy mọi task trong hàng đợi có thể chạy ngay
 
-# Hoặc thêm task lẻ; --agents để nhiều agent cùng làm một task
-herd task add "Viết unit test cho ContactExporter" --agents codex-plus,local-qwen --scope src/export/
+# Hoặc thêm task lẻ (nhiều agent cùng làm một task qua --agents; M2 chỉ có profile claude/exec)
+herd task add "Viết unit test cho ContactExporter" --agents claude-max,claude-alt --scope src/export/ [--allow-overlap]
 
 # Trả lời agent đang chạy
 herd watch
 herd approvals
-herd approve 31 | herd deny 32 "lý do" | herd answer 33 "..."   # --all: M2
+herd approve 31 | herd deny 32 "lý do" | herd answer 33 "..."   # answer --all: báo cho cả plan
 
 # Theo dõi
 herd status
@@ -246,6 +251,31 @@ herd merge task-12 [--yes]    # rebase lên main, verify lại, xác nhận, fas
 herd abort task-13 [--agent x]   # dừng run, giữ branch
 herd clean                       # xoá worktree của run bị abort và run không được chọn, giữ branch
 ```
+
+### Plan, phụ thuộc và hàng đợi
+
+`herd plan "<mục tiêu>"` tạo plan (`Drafting`) và một task `planner`. Planner chạy trong **worktree riêng** (không bao giờ trong working tree chính), chỉ đọc repo và ghi `HERD_PLAN.toml` ở gốc worktree; herd chép nó (không đi theo symlink, tối đa 1 MiB, phải là UTF-8) sang `.herd/plans/<plan>.toml`, rồi xoá worktree và branch của planner. Plan sang `Draft`. Nếu planner không ghi file, ghi sai, thất bại, bị huỷ hoặc supervisor mất, plan **vẫn sang `Draft`** với một bộ khung có chú thích nêu lý do — bạn `edit` hoặc `reject`. Văn bản plan do herd in ra được làm sạch như văn bản agent. Task `planner` không dùng với `compare` / `diff` / `pick` / `merge`.
+
+Định dạng plan là TOML (trường lạ bị từ chối), mỗi task là một bảng `[[task]]`:
+
+| Trường | Ý nghĩa |
+|---|---|
+| `id` | bắt buộc; khớp `^[a-z0-9][a-z0-9-]{0,39}$`, duy nhất trong plan |
+| `title` | bắt buộc, không rỗng |
+| `prompt` | hướng dẫn cho agent; mặc định = `title` |
+| `agents` | bắt buộc, ≥ 1 profile có trong `herd.toml`, không trùng; profile phải có adapter (M2: `claude`, `exec`) và task không được cần nhiều agent hơn `max_parallel` |
+| `depends_on` | mặc định `[]`; id các task cùng plan phải **merged** trước |
+| `scope` | mặc định `[]`; file / thư mục task sẽ sửa |
+| `verify` | tuỳ chọn; vắng thì dùng `[verify].commands` |
+| `allow_overlap` | mặc định `false`; `true` thì bỏ qua kiểm tra scope |
+
+Plan phải có ≥ 1 task, không có chu trình, không task nào phụ thuộc chính nó. Plan hỏng (id trùng, phụ thuộc id không có, profile lạ, ...) → `plan show` / `plan approve` liệt kê **mọi** lỗi, `plan approve` thoát ≠ 0, không tạo task nào và plan vẫn `Draft`.
+
+`plan approve` tạo task (id `task-N`), rồi khởi chạy những task đủ điều kiện. Task có `depends_on` chỉ chạy khi **mọi** task cha đã `Merged` (`herd merge` cha xong thì tự mở khoá con; herd không tự merge), và worktree được tạo từ `main` lúc đó. Task cha bị `Discarded` hoặc không bao giờ merge → task con chờ mãi, `herd status` hiện lý do; M2 chưa có lệnh huỷ hay sửa task đang chờ.
+
+**Scope:** `--scope` rỗng nghĩa là **cả repo** (chồng lấn mọi scope), nên hai `task add` không có `--scope` sẽ đợi nhau (khác M1); dùng `--scope` hoặc `--allow-overlap` (một trong hai task có `allow_overlap` là bỏ qua kiểm tra). Scope so theo thành phần đường dẫn: `src/export` chồng `src/export/csv.rs`, không chồng `src/exporter`.
+
+**Hàng đợi FIFO** theo số thứ tự task. Task đợi vì `max_parallel` thì task sau cũng đợi (không chen hàng); đợi vì phụ thuộc, scope, profile bận hoặc profile không dùng được thì không chặn task sau. Task nhiều agent chỉ chạy khi đủ chỗ cho **mọi** agent của nó. `task add` không báo lỗi khi hết chỗ mà xếp hàng; nhưng profile `unsafe-auto-approve` / `needs-login` bị từ chối ngay (cần bạn sửa), còn profile `cooldown` thì xếp hàng tới khi hết cooldown. Hàng đợi được đẩy bởi `task add`, `plan`, `plan approve`, `merge` (sau khi merged), supervisor (ngay trước khi thoát) và `herd dispatch`; `herd status` chỉ hiện lý do chờ, không bao giờ khởi chạy run. Run do hàng đợi khởi chạy kế thừa môi trường (qua env allow-list) của tiến trình đẩy nó (supervisor của run khác, hoặc `merge`), không phải shell đã chạy `task add`.
 
 Ví dụ `herd compare task-12`:
 
@@ -284,7 +314,10 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 - **Profile chưa từng probe được coi là dùng được.** Chạy `herd profile check` trước khi giao việc. Lượt probe chạy trong một thư mục rỗng tạm thời, nên quy tắc trong `.claude/settings*.json` của **project** không được probe kiểm tra.
 - herd tự gọi git trên worktree của run với git dir lấy từ repo chính (không tin file `.git` trong worktree, agent có thể sửa nó), tắt hook và `core.fsmonitor`, và chỉ commit khi HEAD của worktree đúng là branch `herd/<task>/<profile>`.
 - **Cấu hình của người dùng có thể âm thầm duyệt thay herd** (M-1 đã gặp: Claude `defaultMode = auto`, hook `PreToolUse` trả allow, sandbox tự duyệt Bash; agy nạp MCP toàn cục). herd cô lập cấu hình của từng CLI, và `herd profile check` chạy một lượt thử có trả **deny**: không nhận được yêu cầu duyệt → profile bị đánh dấu `unsafe-auto-approve` và không được dùng.
-- Lệnh verify do planner viết vào plan mà không có trong `herd.toml` phải được xác nhận riêng khi duyệt plan.
+- Lệnh verify do planner viết vào plan mà không có trong `herd.toml` được liệt kê và phải xác nhận riêng khi `herd plan approve` (`[y/N]` trên TTY, hoặc `--yes`; không TTY mà thiếu `--yes` → từ chối).
+- Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID`. herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
+- Với hàng đợi (M2), run có thể khởi chạy khi bạn không ngồi trước máy: chạy `herd profile check` **trước** `herd plan approve`.
+- **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver); không có timeout cho lệnh git của herd.
 - Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
 
 ## Chính sách nhà cung cấp
@@ -341,8 +374,9 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [x] Verify, `compare` / `diff` / `pick` / `merge` (`merge.strategy = "rebase"`)
 
 **M2 — Plan**
-- [ ] `herd plan` / `edit` / `approve`, phụ thuộc giữa task, kiểm tra scope
-- [ ] `herd answer --all`; resume phiên khi agent kết thúc lượt bằng câu hỏi (M2/M3)
+- [x] `herd plan` / `show` / `edit` / `approve` / `reject`, phụ thuộc giữa task, kiểm tra scope, hàng đợi FIFO, `herd dispatch`
+- [x] `herd answer --all`; câu hỏi cuối lượt của `claude` (tiếp tục trong cùng process, không `--resume`)
+- [ ] Chưa có: huỷ / sửa task đang chờ, sửa plan đã duyệt; nghiệm thu thủ công với Claude thật (ghi chú giữa lượt) — xem `docs/PLAN.md`
 
 **M3 — Nhiều agent**
 - [ ] Adapter `codex` (app-server), `antigravity`, `local`
