@@ -1,0 +1,38 @@
+{
+ "jsonrpc": "2.0",
+ "method": "session/request_permission",
+ "params": {
+  "sessionId": "0b894bc6-8989-44cc-89ce-a83f9328f1a8",
+  "toolCall": {
+   "sessionUpdate": "tool_call",
+   "toolCallId": "call_17128969463621782935",
+   "name": "run_command",
+   "args": {
+    "CommandLine": "echo herd-probe > probe.txt",
+    "WaitMsBeforeAsync": 5000,
+    "toolSummary": "Write herd-probe to probe.txt"
+   },
+   "status": "pending",
+   "kind": "execute",
+   "title": "echo herd-probe > probe.txt",
+   "rawInput": {
+    "CommandLine": "echo herd-probe > probe.txt",
+    "WaitMsBeforeAsync": 5000,
+    "toolSummary": "Write herd-probe to probe.txt"
+   }
+  },
+  "options": [
+   {
+    "optionId": "allow",
+    "name": "Allow",
+    "kind": "allow_once"
+   },
+   {
+    "optionId": "deny",
+    "name": "Deny",
+    "kind": "reject_once"
+   }
+  ]
+ },
+ "id": "1"
+}

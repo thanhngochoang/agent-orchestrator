@@ -1,0 +1,35 @@
+{
+ "jsonrpc": "2.0",
+ "method": "session/update",
+ "params": {
+  "sessionId": "67c55b23-dd6a-4289-9e87-1e524fb95a60",
+  "update": {
+   "sessionUpdate": "tool_call_update",
+   "toolCallId": "call_10212309273302103876",
+   "name": "run_command",
+   "args": {
+    "CommandLine": "echo herd-probe > probe.txt",
+    "WaitMsBeforeAsync": 5000,
+    "toolSummary": "Write probe file"
+   },
+   "status": "failed",
+   "kind": "execute",
+   "title": "echo herd-probe > probe.txt",
+   "rawInput": {
+    "CommandLine": "echo herd-probe > probe.txt",
+    "WaitMsBeforeAsync": 5000,
+    "toolSummary": "Write probe file"
+   },
+   "rawOutput": "permission check failed for unsandboxed \"echo herd-probe > probe.txt\": user denied permission to run command:\necho herd-probe > probe.txt\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action.",
+   "content": [
+    {
+     "type": "content",
+     "content": {
+      "type": "text",
+      "text": "permission check failed for unsandboxed \"echo herd-probe > probe.txt\": user denied permission to run command:\necho herd-probe > probe.txt\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action."
+     }
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,64 @@
+[
+ {
+  "type": "control_request",
+  "request_id": "813f7fa2-2dfe-406b-b0a1-514f81d99779",
+  "request": {
+   "subtype": "can_use_tool",
+   "tool_name": "AskUserQuestion",
+   "display_name": "AskUserQuestion",
+   "input": {
+    "questions": [
+     {
+      "question": "Which separator should export.csv use for the header columns id, name, email?",
+      "header": "Separator",
+      "options": [
+       {
+        "label": "comma",
+        "description": "id,name,email"
+       },
+       {
+        "label": "semicolon",
+        "description": "id;name;email"
+       }
+      ],
+      "multiSelect": false
+     }
+    ]
+   },
+   "tool_use_id": "toolu_01YHYAXfacAni5yM2RpHdoDe",
+   "requires_user_interaction": true
+  }
+ },
+ {
+  "type": "control_response",
+  "response": {
+   "subtype": "success",
+   "request_id": "813f7fa2-2dfe-406b-b0a1-514f81d99779",
+   "response": {
+    "behavior": "allow",
+    "updatedInput": {
+     "questions": [
+      {
+       "question": "Which separator should export.csv use for the header columns id, name, email?",
+       "header": "Separator",
+       "options": [
+        {
+         "label": "comma",
+         "description": "id,name,email"
+        },
+        {
+         "label": "semicolon",
+         "description": "id;name;email"
+        }
+       ],
+       "multiSelect": false
+      }
+     ],
+     "answers": {
+      "Which separator should export.csv use for the header columns id, name, email?": "Semicolon ;"
+     }
+    }
+   }
+  }
+ }
+]

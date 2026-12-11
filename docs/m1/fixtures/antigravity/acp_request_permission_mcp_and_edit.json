@@ -1,0 +1,138 @@
+[
+ {
+  "jsonrpc": "2.0",
+  "method": "session/request_permission",
+  "params": {
+   "sessionId": "a4f9c2f0-1533-472c-ac42-7a7a5395b12f",
+   "toolCall": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_6385006244047920940",
+    "name": "call_mcp_tool",
+    "args": {
+     "Arguments": {
+      "cwd": "/work/repo",
+      "query": "export.csv CSV separator"
+     },
+     "ServerName": "agentmemory",
+     "ToolName": "memory_recall"
+    },
+    "status": "pending",
+    "kind": "execute",
+    "title": "MCP Tool memory_recall",
+    "rawInput": {
+     "Arguments": {
+      "cwd": "/work/repo",
+      "query": "export.csv CSV separator"
+     },
+     "ServerName": "agentmemory",
+     "ToolName": "memory_recall"
+    }
+   },
+   "options": [
+    {
+     "optionId": "allow",
+     "name": "Allow",
+     "kind": "allow_once"
+    },
+    {
+     "optionId": "deny",
+     "name": "Deny",
+     "kind": "reject_once"
+    }
+   ]
+  },
+  "id": "1"
+ },
+ {
+  "jsonrpc": "2.0",
+  "method": "session/request_permission",
+  "params": {
+   "sessionId": "a4f9c2f0-1533-472c-ac42-7a7a5395b12f",
+   "toolCall": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_6385006244047920241",
+    "name": "call_mcp_tool",
+    "args": {
+     "Arguments": {
+      "question": "Which CSV separator would you like to use for export.csv (e.g., comma ',', semicolon ';', tab '\\t', etc.)?"
+     },
+     "ServerName": "herd",
+     "ToolName": "ask_user"
+    },
+    "status": "pending",
+    "kind": "execute",
+    "title": "MCP Tool ask_user",
+    "rawInput": {
+     "Arguments": {
+      "question": "Which CSV separator would you like to use for export.csv (e.g., comma ',', semicolon ';', tab '\\t', etc.)?"
+     },
+     "ServerName": "herd",
+     "ToolName": "ask_user"
+    }
+   },
+   "options": [
+    {
+     "optionId": "allow",
+     "name": "Allow",
+     "kind": "allow_once"
+    },
+    {
+     "optionId": "deny",
+     "name": "Deny",
+     "kind": "reject_once"
+    }
+   ]
+  },
+  "id": "2"
+ },
+ {
+  "jsonrpc": "2.0",
+  "method": "session/request_permission",
+  "params": {
+   "sessionId": "a4f9c2f0-1533-472c-ac42-7a7a5395b12f",
+   "toolCall": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_7574707433631494376",
+    "name": "write_file",
+    "args": {
+     "Content": "id;name;email\n",
+     "Overwrite": true,
+     "Path": "/work/repo/export.csv"
+    },
+    "status": "pending",
+    "kind": "edit",
+    "title": "File export.csv",
+    "locations": [
+     {
+      "path": "/work/repo/export.csv"
+     }
+    ],
+    "rawInput": {
+     "Content": "id;name;email\n",
+     "Overwrite": true,
+     "Path": "/work/repo/export.csv"
+    },
+    "content": [
+     {
+      "type": "diff",
+      "path": "/work/repo/export.csv",
+      "newText": "id;name;email\n"
+     }
+    ]
+   },
+   "options": [
+    {
+     "optionId": "allow",
+     "name": "Allow",
+     "kind": "allow_once"
+    },
+    {
+     "optionId": "deny",
+     "name": "Deny",
+     "kind": "reject_once"
+    }
+   ]
+  },
+  "id": "3"
+ }
+]
