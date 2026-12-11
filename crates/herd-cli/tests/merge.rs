@@ -231,3 +231,33 @@ async fn other_strategies_refused() {
     assert_eq!(main_snapshot(&env), before);
     assert_eq!(task(&env).await.state, TaskState::Picked);
 }
+
+#[tokio::test]
+async fn merge_lists_files_left_by_verify() {
+    let head = "[verify]\ncommands = [\"echo out > verify-out.txt\"]\n";
+    let env = picked(head, "echo hi > a.txt").await;
+    env.herd(["merge", "task-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(
+            contains("1 manually changed file(s)")
+                .and(contains("  verify-out.txt\n"))
+                .and(contains("merged task-1")),
+        );
+}
+
+#[tokio::test]
+async fn merge_ignores_redirected_dot_git() {
+    let env = picked(VERIFY_TRUE, "echo hi > a.txt").await;
+    std::fs::write(worktree(&env).join("manual.txt"), "by hand\n").unwrap();
+    // The worktree's `.git` pointer now names the main repository.
+    std::fs::write(
+        worktree(&env).join(".git"),
+        format!("gitdir: {}\n", env.repo.join(".git").display()),
+    )
+    .unwrap();
+    env.herd(["merge", "task-1", "--yes"]).assert().success();
+    assert_eq!(env.git_stdout(&["show", "main:manual.txt"]), "by hand");
+    assert_eq!(env.git_stdout(&["show", "main:a.txt"]), "hi");
+    assert_eq!(env.git_stdout(&["status", "--porcelain", "-uno"]), "");
+}

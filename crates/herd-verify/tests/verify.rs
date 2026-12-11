@@ -162,3 +162,21 @@ fn report_round_trip() {
     assert_eq!(read_report(&p), Some(r));
     assert_eq!(read_report(&d.path().join("nope.json")), None);
 }
+
+#[tokio::test]
+async fn background_processes_are_killed_after_each_command() {
+    let d = tempfile::tempdir().unwrap();
+    let late = d.path().join("late.txt");
+    let r = run_verify(
+        d.path(),
+        &cmds(&["(sleep 1; echo late > late.txt) >/dev/null 2>&1 & true"]),
+        Duration::from_secs(10),
+        &path_env(),
+        d.path(),
+        || false,
+    )
+    .await;
+    assert_eq!(r.passed, Some(true));
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(!late.exists(), "a verify background process kept writing");
+}

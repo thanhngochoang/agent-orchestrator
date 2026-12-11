@@ -62,7 +62,7 @@ fn create_diff_remove() {
     assert!(wt.path.ends_with(".herd/worktrees/task-3-codex-plus"));
     std::fs::write(wt.path.join("new.txt"), "hi\n").unwrap();
     let d =
-        String::from_utf8_lossy(&worktree_diff(&wt.path, &wt.base_commit).unwrap()).into_owned();
+        String::from_utf8_lossy(&worktree_diff(&wt.tree(), &wt.base_commit).unwrap()).into_owned();
     assert!(d.contains("new.txt") && d.contains("+hi"));
     assert!(!repo.path().join("new.txt").exists());
     remove_worktree(repo.path(), &wt.path, Some(&wt.branch)).unwrap();
@@ -177,7 +177,7 @@ fn diff_preserves_non_utf8_bytes() {
     )
     .unwrap();
     std::fs::write(wt.path.join("l1.txt"), b"caf\xe9\n").unwrap();
-    let d = worktree_diff(&wt.path, &wt.base_commit).unwrap();
+    let d = worktree_diff(&wt.tree(), &wt.base_commit).unwrap();
     assert!(d.windows(4).any(|w| w == b"caf\xe9"));
 }
 
@@ -241,17 +241,17 @@ fn commit_all_commits_only_when_something_changed() {
         "main",
     )
     .unwrap();
-    assert!(!commit_all(&wt.path, "nothing").unwrap());
+    assert!(!commit_all(&wt.tree(), "nothing").unwrap());
     assert_eq!(git_out(&wt.path, &["rev-parse", "HEAD"]), wt.base_commit);
 
     std::fs::write(wt.path.join("new.txt"), "hi\n").unwrap();
-    assert!(commit_all(&wt.path, "herd: t (task-1, p)").unwrap());
+    assert!(commit_all(&wt.tree(), "herd: t (task-1, p)").unwrap());
     assert_eq!(
         git_out(&wt.path, &["log", "-1", "--format=%s", &wt.branch]),
         "herd: t (task-1, p)"
     );
     assert_eq!(git_out(&wt.path, &["status", "--porcelain"]), "");
-    assert!(!commit_all(&wt.path, "again").unwrap());
+    assert!(!commit_all(&wt.tree(), "again").unwrap());
 }
 
 /// A repo with a local identity (herd's own git commands use the repo's).
@@ -286,7 +286,7 @@ fn rebase_onto_moved_main_and_count() {
     commit_file(&wt.path, "b.txt", "b\n", "branch");
     commit_file(repo.path(), "c.txt", "c\n", "main moved");
     assert!(matches!(
-        rebase(&wt.path, "main").unwrap(),
+        rebase(&wt.tree(), "main").unwrap(),
         RebaseOutcome::Done
     ));
     let main = branch_head(repo.path(), "main").unwrap();
@@ -314,7 +314,7 @@ fn rebase_conflict_aborts() {
     commit_file(&wt.path, "z.txt", "z\n", "branch edit 2");
     commit_file(repo.path(), "a.txt", "main\n", "main edit");
     let before = branch_head(repo.path(), &wt.branch).unwrap();
-    match rebase(&wt.path, "main").unwrap() {
+    match rebase(&wt.tree(), "main").unwrap() {
         RebaseOutcome::Conflict(files) => assert_eq!(files, "a.txt"),
         RebaseOutcome::Done => panic!("expected a conflict"),
     }
@@ -347,7 +347,13 @@ fn fast_forward_checked_out_and_not() {
     )
     .unwrap();
     commit_file(&wt.path, "b.txt", "b\n", "branch");
-    fast_forward(repo.path(), "main", &wt.branch).unwrap();
+    fast_forward(
+        repo.path(),
+        "main",
+        &wt.branch,
+        &branch_head(repo.path(), &wt.branch).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         branch_head(repo.path(), "main").unwrap(),
         branch_head(repo.path(), &wt.branch).unwrap()
@@ -367,7 +373,13 @@ fn fast_forward_checked_out_and_not() {
     )
     .unwrap();
     commit_file(&wt.path, "b.txt", "b\n", "branch");
-    fast_forward(repo.path(), "main", &wt.branch).unwrap();
+    fast_forward(
+        repo.path(),
+        "main",
+        &wt.branch,
+        &branch_head(repo.path(), &wt.branch).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         branch_head(repo.path(), "main").unwrap(),
         branch_head(repo.path(), &wt.branch).unwrap()
@@ -398,7 +410,13 @@ fn fast_forward_refuses_non_ff() {
         }
         let main_before = branch_head(repo.path(), "main").unwrap();
         assert!(
-            fast_forward(repo.path(), "main", &wt.branch).is_err(),
+            fast_forward(
+                repo.path(),
+                "main",
+                &wt.branch,
+                &branch_head(repo.path(), &wt.branch).unwrap()
+            )
+            .is_err(),
             "checked_out={checked_out}"
         );
         assert_eq!(branch_head(repo.path(), "main").unwrap(), main_before);
@@ -420,7 +438,13 @@ fn fast_forward_refuses_dirty_main_tree() {
     commit_file(&wt.path, "b.txt", "b\n", "branch");
     std::fs::write(repo.path().join("a.txt"), "local edit\n").unwrap();
     let main_before = branch_head(repo.path(), "main").unwrap();
-    let err = fast_forward(repo.path(), "main", &wt.branch).unwrap_err();
+    let err = fast_forward(
+        repo.path(),
+        "main",
+        &wt.branch,
+        &branch_head(repo.path(), &wt.branch).unwrap(),
+    )
+    .unwrap_err();
     assert!(
         err.to_string()
             .contains("main working tree has uncommitted changes"),
@@ -447,4 +471,154 @@ fn delete_branch_removes_it() {
     remove_worktree(repo.path(), &wt.path, None).unwrap();
     delete_branch(repo.path(), &wt.branch).unwrap();
     assert!(branch_head(repo.path(), &wt.branch).is_err());
+}
+
+#[test]
+fn redirected_dot_git_does_not_touch_main() {
+    let repo = init_repo_with_identity();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("p"),
+        "main",
+    )
+    .unwrap();
+    std::fs::write(wt.path.join("new.txt"), "hi\n").unwrap();
+    // The agent points the worktree's `.git` file at the main repository.
+    std::fs::write(
+        wt.path.join(".git"),
+        format!("gitdir: {}\n", repo.path().join(".git").display()),
+    )
+    .unwrap();
+    let main_before = branch_head(repo.path(), "main").unwrap();
+    let index_before = std::fs::read(repo.path().join(".git/index")).unwrap();
+    // Looked up from the main repo, not from the rewritten pointer.
+    let t = run_tree(repo.path(), &wt.path, &wt.branch).unwrap();
+    assert_eq!(t, wt.tree());
+    assert!(commit_all(&t, "herd: x").unwrap());
+    let diff = String::from_utf8(worktree_diff(&t, &wt.base_commit).unwrap()).unwrap();
+    assert!(diff.contains("new.txt"), "{diff}");
+    assert_eq!(branch_head(repo.path(), "main").unwrap(), main_before);
+    assert_eq!(
+        std::fs::read(repo.path().join(".git/index")).unwrap(),
+        index_before
+    );
+    assert_ne!(branch_head(repo.path(), &wt.branch).unwrap(), main_before);
+}
+
+#[test]
+fn commit_refused_when_head_is_not_the_run_branch() {
+    let repo = init_repo_with_identity();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("p"),
+        "main",
+    )
+    .unwrap();
+    git(&wt.path, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(wt.path.join("new.txt"), "hi\n").unwrap();
+    let err = commit_all(&wt.tree(), "herd: x").unwrap_err();
+    assert!(err.to_string().contains("refs/heads/other"), "{err}");
+    assert_eq!(git_out(&wt.path, &["rev-parse", "HEAD"]), wt.base_commit);
+    assert_eq!(git_out(&wt.path, &["status", "--porcelain"]), "?? new.txt");
+    // Detached HEAD is refused too.
+    git(&wt.path, &["checkout", "-q", "--detach"]);
+    assert!(commit_all(&wt.tree(), "herd: x").is_err());
+}
+
+#[test]
+fn changed_paths_lists_tracked_and_untracked() {
+    let repo = init_repo_with_identity();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("p"),
+        "main",
+    )
+    .unwrap();
+    assert!(changed_paths(&wt.tree()).unwrap().is_empty());
+    std::fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    std::fs::create_dir(wt.path.join("d")).unwrap();
+    std::fs::write(wt.path.join("d/new\nline.txt"), "x").unwrap();
+    let mut got = changed_paths(&wt.tree()).unwrap();
+    got.sort();
+    assert_eq!(
+        got,
+        vec!["a.txt".to_string(), "d/new\nline.txt".to_string()]
+    );
+}
+
+#[test]
+fn fast_forward_refuses_when_branch_moved_since_confirmation() {
+    let repo = init_repo_with_identity();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("p"),
+        "main",
+    )
+    .unwrap();
+    commit_file(&wt.path, "b.txt", "b\n", "b");
+    let confirmed = branch_head(repo.path(), &wt.branch).unwrap();
+    commit_file(&wt.path, "c.txt", "c\n", "c");
+    let main_before = branch_head(repo.path(), "main").unwrap();
+    let err = fast_forward(repo.path(), "main", &wt.branch, &confirmed).unwrap_err();
+    assert!(
+        err.to_string().contains("moved since confirmation"),
+        "{err}"
+    );
+    assert_eq!(branch_head(repo.path(), "main").unwrap(), main_before);
+    // Not checked out in the main tree either: still refused.
+    git(repo.path(), &["checkout", "-q", "--detach"]);
+    assert!(fast_forward(repo.path(), "main", &wt.branch, &confirmed).is_err());
+    assert_eq!(branch_head(repo.path(), "main").unwrap(), main_before);
+}
+
+#[test]
+fn rebase_conflict_names_are_quoted_even_with_quotepath_off() {
+    let repo = init_repo_with_identity();
+    git(repo.path(), &["config", "core.quotePath", "false"]);
+    // U+202E (right-to-left override) would reorder the rest of the line.
+    let name = "e\u{202e}txt.exe";
+    commit_file(repo.path(), name, "base\n", "base");
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("p"),
+        "main",
+    )
+    .unwrap();
+    commit_file(&wt.path, name, "branch\n", "branch edit");
+    commit_file(repo.path(), name, "main\n", "main edit");
+    match rebase(&wt.tree(), "main").unwrap() {
+        RebaseOutcome::Conflict(files) => {
+            assert!(!files.contains('\u{202e}'), "{files:?}");
+            assert!(files.contains("\\342\\200\\256"), "{files:?}");
+        }
+        RebaseOutcome::Done => panic!("expected a conflict"),
+    }
+}
+
+#[test]
+fn count_commits_uses_branches_not_same_named_tags() {
+    let repo = init_repo_with_identity();
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("p"),
+        "main",
+    )
+    .unwrap();
+    commit_file(&wt.path, "b.txt", "b\n", "b");
+    commit_file(&wt.path, "c.txt", "c\n", "c");
+    // A tag named `main` at the branch tip would win over refs/heads/main.
+    git(repo.path(), &["tag", "main", &wt.branch]);
+    assert_eq!(count_commits(repo.path(), "main", &wt.branch).unwrap(), 2);
 }

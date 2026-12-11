@@ -291,7 +291,8 @@ async fn detached_leftover_is_killed_before_diff() {
 
 #[tokio::test]
 async fn diff_failure_leaves_marker() {
-    let env = TestEnv::with_exec_profile("e", &["sh", "-c", "rm .git"]);
+    // The worktree itself disappears: nothing to diff.
+    let env = TestEnv::with_exec_profile("e", &["sh", "-c", "d=$PWD; cd / && rm -rf \"$d\""]);
     let run = env.new_run("e").await;
     spawn(&env, &run);
     let r = env.wait_terminal(&run).await;
@@ -307,6 +308,25 @@ async fn diff_failure_leaves_marker() {
     let marker = std::fs::read_to_string(dir.join(herd_cli::supervisor::DIFF_ERROR)).unwrap();
     assert!(!marker.trim().is_empty());
     assert!(!dir.join("diff.patch").exists());
+}
+
+#[tokio::test]
+async fn removed_dot_git_pointer_does_not_break_commit_or_diff() {
+    // herd addresses the worktree through the git dir it recorded, not `.git`.
+    let env = TestEnv::with_exec_profile("e", &["sh", "-c", "rm .git && echo x > new.txt"]);
+    let run = env.new_run("e").await;
+    spawn(&env, &run);
+    env.wait_terminal(&run).await;
+    assert!(
+        env.diff(&run).contains("new.txt"),
+        "{}",
+        env.supervisor_log(&run)
+    );
+    assert!(
+        !env.run_dir(&run)
+            .join(herd_cli::supervisor::DIFF_ERROR)
+            .exists()
+    );
 }
 
 #[tokio::test]

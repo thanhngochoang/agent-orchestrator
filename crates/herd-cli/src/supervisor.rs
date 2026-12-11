@@ -676,9 +676,9 @@ async fn expire_requests(store: &Store, run: &RunId, log: &SupLog) {
 /// A failing commit (e.g. no git identity) is only logged; a failing diff is
 /// logged and leaves [`DIFF_ERROR`].
 async fn commit_and_diff(worktree: &Worktree, message: &str, dir: &Path, log: &SupLog) {
-    let wt_path = worktree.path.clone();
+    let tree = worktree.tree();
     let msg = message.to_string();
-    match tokio::task::spawn_blocking(move || herd_git::commit_all(&wt_path, &msg)).await {
+    match tokio::task::spawn_blocking(move || herd_git::commit_all(&tree, &msg)).await {
         Ok(Ok(true)) => log.line(format_args!("committed the agent's work: {message}")),
         Ok(Ok(false)) => log.line("nothing to commit"),
         Ok(Err(e)) => log.line(format_args!("cannot commit the agent's work: {e}")),
@@ -686,10 +686,10 @@ async fn commit_and_diff(worktree: &Worktree, message: &str, dir: &Path, log: &S
     }
 
     let diff_path = dir.join(DIFF);
-    let wt_path = worktree.path.clone();
+    let tree = worktree.tree();
     let base = worktree.base_commit.clone();
     let diff_error =
-        match tokio::task::spawn_blocking(move || herd_git::worktree_diff(&wt_path, &base)).await {
+        match tokio::task::spawn_blocking(move || herd_git::worktree_diff(&tree, &base)).await {
             Ok(Ok(bytes)) => std::fs::write(&diff_path, bytes)
                 .err()
                 .map(|e| format!("cannot write {}: {e}", diff_path.display())),

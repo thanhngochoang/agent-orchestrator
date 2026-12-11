@@ -43,13 +43,19 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// SIGKILL the whole process group, then reap the child.
-async fn kill_group(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
+/// SIGKILL process group `pgid` (the command's own group).
+fn killpg(pgid: Option<u32>) {
+    if let Some(pid) = pgid {
+        // SAFETY: plain syscall; the group was created for this command only.
         unsafe {
             libc::killpg(pid as i32, libc::SIGKILL);
         }
     }
+}
+
+/// SIGKILL the whole process group, then reap the child.
+async fn kill_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    killpg(pgid);
     let _ = child.wait().await;
 }
 
@@ -143,11 +149,16 @@ async fn run_one(
         }
     };
 
+    // The group id (== the shell's pid): kept, since `child.id()` is gone once reaped.
+    let pgid = child.id();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let timeout_at = tokio::time::Instant::from_std(deadline);
     loop {
         tokio::select! {
             r = child.wait() => {
+                // Whatever the command left running in its group (success too)
+                // must not keep writing into the worktree.
+                killpg(pgid);
                 return match r {
                     Ok(s) if s.success() => (CommandStatus::Ok, s.code()),
                     Ok(s) => (CommandStatus::Fail, s.code()),
@@ -155,12 +166,12 @@ async fn run_one(
                 };
             }
             _ = tokio::time::sleep_until(timeout_at) => {
-                kill_group(&mut child).await;
+                kill_group(&mut child, pgid).await;
                 return (CommandStatus::Timeout, None);
             }
             _ = tick.tick() => {
                 if cancel() {
-                    kill_group(&mut child).await;
+                    kill_group(&mut child, pgid).await;
                     return (CommandStatus::Fail, None);
                 }
             }

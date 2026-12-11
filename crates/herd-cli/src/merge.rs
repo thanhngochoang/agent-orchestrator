@@ -13,6 +13,7 @@ use herd_core::ids::TaskId;
 use herd_core::state::TaskState;
 use herd_git::RebaseOutcome;
 
+use crate::inbox::sanitise;
 use crate::paths::HerdPaths;
 use crate::supervisor::base_env;
 use crate::task::open_existing_store;
@@ -110,24 +111,44 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     let (Some(wt), Some(branch)) = (run.worktree.clone(), run.branch.clone()) else {
         bail!("run {run_id} has no worktree");
     };
-    if !wt.join(".git").exists() {
-        bail!("worktree of {run_id} is gone ({})", wt.display());
-    }
+    // herd's git calls use the worktree's git dir as found from the main
+    // repo, never the agent-writable `.git` pointer inside the worktree.
+    let tree = herd_git::run_tree(&paths.repo, &wt, &branch)
+        .map_err(|e| anyhow!("worktree of {run_id} is gone ({}): {e}", wt.display()))?;
     let main = cfg.project.main_branch.as_str();
     let main_ref = format!("refs/heads/{main}");
 
-    // 2. Changes made in the worktree after the run ended.
+    // 2. Changes made in the worktree after the run ended (by the user, or
+    //    left behind by verify): listed, then committed.
+    let manual = herd_git::changed_paths(&tree).context("cannot list changes in the worktree")?;
+    if !manual.is_empty() {
+        let mut list = format!(
+            "{} manually changed file(s) in {} will be committed:\n",
+            manual.len(),
+            sanitise(&wt.display().to_string())
+        );
+        for p in &manual {
+            list.push_str(&format!("  {}\n", sanitise(p)));
+        }
+        print!("{list}");
+        std::io::stdout().flush()?;
+    }
     let msg = format!(
         "herd: {} ({task}, {}) — manual changes",
         rec.title, run.profile
     );
-    herd_git::commit_all(&wt, &msg).context("cannot commit manual changes in the worktree")?;
+    herd_git::commit_all(&tree, &msg).context("cannot commit manual changes in the worktree")?;
 
     // 3. Rebase herd's branch (never main) onto main.
-    match herd_git::rebase(&wt, &main_ref).with_context(|| format!("cannot rebase onto {main}"))? {
+    match herd_git::rebase(&tree, &main_ref)
+        .with_context(|| format!("cannot rebase onto {main}"))?
+    {
         RebaseOutcome::Conflict(files) => {
             store.set_task_conflict(&id, true).await?;
-            bail!("rebase onto {main} conflicts in: {files}; task stays Picked");
+            bail!(
+                "rebase onto {main} conflicts in: {}; task stays Picked",
+                sanitise(&files)
+            );
         }
         RebaseOutcome::Done => store.set_task_conflict(&id, false).await?,
     }
@@ -157,17 +178,25 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     // 5. Confirm.
     let head = herd_git::branch_head(&paths.repo, &branch)?;
     let sha7 = &head[..head.len().min(7)];
-    let n = herd_git::count_commits(&paths.repo, &main_ref, &branch)?;
+    let n = herd_git::count_commits(&paths.repo, main, &branch)?;
     if confirm == Confirm::Ask {
-        let question =
-            format!("Fast-forward {main} to {sha7} ({n} commit(s) from {branch})? [y/N] ");
+        let k = manual.len();
+        let question = if k > 0 {
+            format!(
+                "Fast-forward {main} to {sha7} ({n} commit(s) from {branch}, including {k} \
+                 manually changed file(s) listed above)? [y/N] "
+            )
+        } else {
+            format!("Fast-forward {main} to {sha7} ({n} commit(s) from {branch})? [y/N] ")
+        };
         if !ask_on_terminal(&question)? {
             return Ok(format!("not merged; {task} stays Picked\n"));
         }
     }
 
     // 6. Move main.
-    herd_git::fast_forward(&paths.repo, main, &branch)
+    // Exactly the commit the user confirmed (the branch must not have moved).
+    herd_git::fast_forward(&paths.repo, main, &branch, &head)
         .with_context(|| format!("cannot fast-forward {main}; task stays Picked"))?;
     store.set_task_merged(&id).await?;
     store.set_task_conflict(&id, false).await?;

@@ -1,4 +1,8 @@
 //! Worktree manager: shells out to `git` (always `git -C <dir>`, never prompting).
+//!
+//! Every git call on a run's worktree goes through a [`RunTree`]: an explicit
+//! `GIT_DIR`/`GIT_WORK_TREE` derived from the **main** repository, so herd never
+//! trusts the worktree's agent-writable `.git` pointer file.
 
 use herd_core::ids::{ProfileId, TaskId};
 use std::path::{Path, PathBuf};
@@ -28,6 +32,31 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
     pub base_commit: String,
+    /// The worktree's git dir (`<common-dir>/worktrees/<name>`), as found from
+    /// the main repository right after `git worktree add`.
+    pub git_dir: PathBuf,
+}
+
+impl Worktree {
+    /// The handle herd's own git operations on this worktree use.
+    pub fn tree(&self) -> RunTree {
+        RunTree {
+            path: self.path.clone(),
+            git_dir: self.git_dir.clone(),
+            branch: self.branch.clone(),
+        }
+    }
+}
+
+/// A run's linked worktree as herd addresses it: git runs with an explicit
+/// git dir and work tree, never discovering them through the worktree's
+/// `.git` file (which the agent can rewrite).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTree {
+    pub path: PathBuf,
+    pub git_dir: PathBuf,
+    /// The run's branch (without `refs/heads/`), which must be checked out.
+    pub branch: String,
 }
 
 struct Out {
@@ -38,17 +67,51 @@ struct Out {
     args: String,
 }
 
+/// Inherited variables that would redirect git away from the repository herd
+/// means (herd sets `GIT_DIR`/`GIT_WORK_TREE` itself for a [`RunTree`]).
+const SCRUBBED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+];
+
 fn run(dir: &Path, args: &[&str]) -> Result<Out, GitError> {
-    let out = Command::new("git")
-        .arg("-C")
+    git_cmd(dir, None, args)
+}
+
+/// Runs git on a run's worktree with its explicit git dir and work tree.
+fn run_in(t: &RunTree, args: &[&str]) -> Result<Out, GitError> {
+    git_cmd(&t.path, Some(t), args)
+}
+
+fn run_in_ok(t: &RunTree, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    ok_or_err(run_in(t, args)?)
+}
+
+fn git_cmd(dir: &Path, tree: Option<&RunTree>, args: &[&str]) -> Result<Out, GitError> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
+        // An fsmonitor hook from repo config would be run by status/add/diff.
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
-        .env("LC_ALL", "C")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .output()?;
+        .env("LC_ALL", "C");
+    for v in SCRUBBED_ENV {
+        cmd.env_remove(v);
+    }
+    if let Some(t) = tree {
+        cmd.env("GIT_DIR", &t.git_dir).env("GIT_WORK_TREE", &t.path);
+    }
+    let out = cmd.output()?;
     Ok(Out {
         ok: out.status.success(),
         code: out.status.code(),
@@ -59,7 +122,10 @@ fn run(dir: &Path, args: &[&str]) -> Result<Out, GitError> {
 }
 
 fn run_ok(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
-    let o = run(dir, args)?;
+    ok_or_err(run(dir, args)?)
+}
+
+fn ok_or_err(o: Out) -> Result<Vec<u8>, GitError> {
     if o.ok {
         Ok(o.stdout)
     } else {
@@ -189,11 +255,87 @@ pub fn create_worktree(
         repo,
         &["worktree", "add", "-b", &branch, &path_s, &base_commit],
     )?;
+    let git_dir = worktree_git_dir(repo, &path)?;
     Ok(Worktree {
         path,
         branch,
         base_commit,
+        git_dir,
     })
+}
+
+/// Absolute common git dir of the main repository at `repo`.
+fn common_dir(repo: &Path) -> Result<PathBuf, GitError> {
+    let out = run_ok(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(PathBuf::from(stdout_line(&out)))
+}
+
+/// The git dir git created for the linked worktree at `path`, found from the
+/// main repository: the entry of `<common-dir>/worktrees/` whose `gitdir`
+/// file names `<path>/.git`. Never reads the worktree's own `.git` file.
+fn worktree_git_dir(repo: &Path, path: &Path) -> Result<PathBuf, GitError> {
+    let gone = || GitError::Refused(format!("no git worktree registered at {}", path.display()));
+    let want = path.canonicalize().map_err(|_| gone())?;
+    let admin = common_dir(repo)?.join("worktrees");
+    // `git worktree add` names it after the directory unless that is taken.
+    let mut candidates: Vec<PathBuf> = path
+        .file_name()
+        .map(|n| admin.join(n))
+        .into_iter()
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(&admin) {
+        candidates.extend(entries.filter_map(|e| e.ok().map(|e| e.path())));
+    }
+    for cand in candidates {
+        let Ok(text) = std::fs::read_to_string(cand.join("gitdir")) else {
+            continue;
+        };
+        let pointer = PathBuf::from(text.trim());
+        let matches = pointer.file_name().is_some_and(|n| n == ".git")
+            && pointer
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| p == want);
+        if matches {
+            return Ok(cand);
+        }
+    }
+    Err(gone())
+}
+
+/// Opens the run worktree at `path` (branch `branch`) of the main repository
+/// `repo`, with its git dir derived from `repo`.
+pub fn run_tree(repo: &Path, path: &Path, branch: &str) -> Result<RunTree, GitError> {
+    Ok(RunTree {
+        path: path.to_path_buf(),
+        git_dir: worktree_git_dir(repo, path)?,
+        branch: branch.to_string(),
+    })
+}
+
+/// Refuses unless the worktree's HEAD is the run's own branch.
+fn check_head(t: &RunTree) -> Result<(), GitError> {
+    if !t.path.is_dir() || !t.git_dir.is_dir() {
+        return Err(GitError::NotARepo);
+    }
+    let want = format!("refs/heads/{}", t.branch);
+    let head = run_in(t, &["symbolic-ref", "-q", "HEAD"])?;
+    let got = stdout_line(&head.stdout);
+    if !head.ok || got != want {
+        let got = if got.is_empty() {
+            "detached".into()
+        } else {
+            got
+        };
+        return Err(GitError::Refused(format!(
+            "worktree {} has {got} checked out, not {want}; refusing to commit",
+            t.path.display()
+        )));
+    }
+    Ok(())
 }
 
 pub fn remove_worktree(
@@ -216,14 +358,13 @@ pub fn remove_worktree(
 
 /// Stages everything inside the worktree (never the main tree) and returns the
 /// binary-safe diff (raw bytes, may be non-UTF-8) against `base_commit`.
-pub fn worktree_diff(worktree: &Path, base_commit: &str) -> Result<Vec<u8>, GitError> {
-    // Without its own `.git`, git would walk up and stage the *enclosing* repo.
-    if !worktree.join(".git").exists() {
+pub fn worktree_diff(t: &RunTree, base_commit: &str) -> Result<Vec<u8>, GitError> {
+    if !t.path.is_dir() || !t.git_dir.is_dir() {
         return Err(GitError::NotARepo);
     }
-    run_ok(worktree, &["add", "-A"])?;
-    run_ok(
-        worktree,
+    run_in_ok(t, &["add", "-A"])?;
+    run_in_ok(
+        t,
         &[
             "diff",
             "--cached",
@@ -238,17 +379,39 @@ pub fn worktree_diff(worktree: &Path, base_commit: &str) -> Result<Vec<u8>, GitE
     )
 }
 
+/// Paths with uncommitted changes in the worktree (tracked and untracked, as
+/// `git status --porcelain -z` names them), raw from git: sanitise before
+/// printing.
+pub fn changed_paths(t: &RunTree) -> Result<Vec<String>, GitError> {
+    if !t.path.is_dir() || !t.git_dir.is_dir() {
+        return Err(GitError::NotARepo);
+    }
+    let out = run_in_ok(t, &["status", "--porcelain", "-z", "--untracked-files=all"])?;
+    let mut paths = Vec::new();
+    let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
+    while let Some(f) = fields.next() {
+        if f.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&f[..2], &f[3..]);
+        paths.push(String::from_utf8_lossy(path).into_owned());
+        // A rename/copy is followed by its source path.
+        if xy.contains(&b'R') || xy.contains(&b'C') {
+            fields.next();
+        }
+    }
+    Ok(paths)
+}
+
 /// Stages everything in the worktree and commits it with `message`, bypassing
 /// every hook (`core.hooksPath=/dev/null`, `--no-verify`): the agent may have
 /// changed the repo's hooks or config, and herd must not run that code.
-/// Uses the user's git identity. Returns `false` when there was nothing to commit.
-pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
-    // Without its own `.git`, git would walk up and commit to the *enclosing* repo.
-    if !worktree.join(".git").exists() {
-        return Err(GitError::NotARepo);
-    }
-    run_ok(worktree, &["add", "-A"])?;
-    let staged = run(worktree, &["diff", "--cached", "--quiet"])?;
+/// Refuses unless the run's branch is checked out. Uses the user's git
+/// identity. Returns `false` when there was nothing to commit.
+pub fn commit_all(t: &RunTree, message: &str) -> Result<bool, GitError> {
+    check_head(t)?;
+    run_in_ok(t, &["add", "-A"])?;
+    let staged = run_in(t, &["diff", "--cached", "--quiet"])?;
     match staged.code {
         Some(0) => return Ok(false),
         Some(1) => {}
@@ -259,8 +422,8 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
             });
         }
     }
-    run_ok(
-        worktree,
+    run_in_ok(
+        t,
         &[
             "-c",
             "core.hooksPath=/dev/null",
@@ -306,26 +469,28 @@ pub enum RebaseOutcome {
     Conflict(String),
 }
 
-/// Whether a rebase is in progress in `worktree` (its own git dir).
-fn rebase_in_progress(worktree: &Path) -> Result<bool, GitError> {
-    for name in ["rebase-merge", "rebase-apply"] {
-        let p = stdout_line(&run_ok(worktree, &["rev-parse", "--git-path", name])?);
-        if worktree.join(p).exists() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Whether a rebase is in progress in the worktree's own git dir.
+fn rebase_in_progress(t: &RunTree) -> bool {
+    ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|name| t.git_dir.join(name).exists())
 }
 
-/// Rebases the branch checked out in `worktree` onto `onto`, non-interactively
-/// and without hooks. On a conflict the rebase is aborted (the branch is back
-/// where it was) and the conflicting files are returned.
-pub fn rebase(worktree: &Path, onto: &str) -> Result<RebaseOutcome, GitError> {
-    if !worktree.join(".git").exists() {
-        return Err(GitError::NotARepo);
-    }
-    let o = run_nohooks(
-        worktree,
+/// `run_in` with hooks disabled.
+fn run_in_nohooks(t: &RunTree, args: &[&str]) -> Result<Out, GitError> {
+    let mut all = vec!["-c", "core.hooksPath=/dev/null"];
+    all.extend_from_slice(args);
+    run_in(t, &all)
+}
+
+/// Rebases the run's branch (checked out in the worktree) onto `onto`,
+/// non-interactively and without hooks. On a conflict the rebase is aborted
+/// (the branch is back where it was) and the conflicting files are returned
+/// (quoted by git where unusual; sanitise before printing).
+pub fn rebase(t: &RunTree, onto: &str) -> Result<RebaseOutcome, GitError> {
+    check_head(t)?;
+    let o = run_in_nohooks(
+        t,
         &[
             // Config, not `--no-update-refs` (git >= 2.38): older git ignores it.
             "-c",
@@ -339,14 +504,23 @@ pub fn rebase(worktree: &Path, onto: &str) -> Result<RebaseOutcome, GitError> {
     if o.ok {
         return Ok(RebaseOutcome::Done);
     }
-    if !rebase_in_progress(worktree)? {
+    if !rebase_in_progress(t) {
         return Err(GitError::Command {
             args: o.args,
             stderr: o.stderr,
         });
     }
-    let files = run_ok(worktree, &["diff", "--name-only", "--diff-filter=U"]);
-    run_nohooks_ok(worktree, &["rebase", "--abort"])?;
+    let files = run_in_ok(
+        t,
+        &[
+            "-c",
+            "core.quotePath=true",
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+        ],
+    );
+    ok_or_err(run_in_nohooks(t, &["rebase", "--abort"])?)?;
     let files = String::from_utf8_lossy(&files?)
         .lines()
         .map(str::trim)
@@ -368,9 +542,9 @@ pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
     resolve_commit(repo, &format!("refs/heads/{branch}"))
 }
 
-/// Number of commits reachable from `to` but not from `from`.
+/// Number of commits on local branch `to` that are not on local branch `from`.
 pub fn count_commits(repo: &Path, from: &str, to: &str) -> Result<u32, GitError> {
-    let range = format!("{from}..{to}");
+    let range = format!("refs/heads/{from}..refs/heads/{to}");
     let out = stdout_line(&run_ok(repo, &["rev-list", "--count", &range, "--"])?);
     out.parse().map_err(|_| GitError::Command {
         args: format!("rev-list --count {range}"),
@@ -378,13 +552,24 @@ pub fn count_commits(repo: &Path, from: &str, to: &str) -> Result<u32, GitError>
     })
 }
 
-/// Moves `main` to `branch`, fast-forward only, without hooks. When the main
-/// working tree has `main` checked out, the merge happens there and is refused
-/// while tracked files have uncommitted changes; otherwise only the ref moves
-/// (`git fetch . <branch>:<main>`, which refuses a non-fast-forward).
-pub fn fast_forward(repo: &Path, main: &str, branch: &str) -> Result<(), GitError> {
+/// Moves `main` to commit `expected_sha`, fast-forward only, without hooks,
+/// after checking that local branch `branch` still points at `expected_sha`
+/// (what the user confirmed). When the main working tree has `main` checked
+/// out, the merge happens there and is refused while tracked files have
+/// uncommitted changes; otherwise only the ref moves (`git fetch . <sha>:<main>`,
+/// which refuses a non-fast-forward).
+pub fn fast_forward(
+    repo: &Path,
+    main: &str,
+    branch: &str,
+    expected_sha: &str,
+) -> Result<(), GitError> {
     let main_ref = format!("refs/heads/{main}");
-    let branch_ref = format!("refs/heads/{branch}");
+    if branch_head(repo, branch)? != expected_sha {
+        return Err(GitError::Refused(format!(
+            "branch {branch} moved since confirmation; task stays Picked"
+        )));
+    }
     let head = run(repo, &["symbolic-ref", "-q", "HEAD"])?;
     if head.ok && stdout_line(&head.stdout) == main_ref {
         let status = run_ok(repo, &["status", "--porcelain", "--untracked-files=no"])?;
@@ -395,10 +580,10 @@ pub fn fast_forward(repo: &Path, main: &str, branch: &str) -> Result<(), GitErro
         }
         run_nohooks_ok(
             repo,
-            &["merge", "--ff-only", "--no-edit", "--quiet", &branch_ref],
+            &["merge", "--ff-only", "--no-edit", "--quiet", expected_sha],
         )?;
     } else {
-        let refspec = format!("{branch_ref}:{main_ref}");
+        let refspec = format!("{expected_sha}:{main_ref}");
         run_nohooks_ok(
             repo,
             &[
