@@ -38,10 +38,35 @@ fn truncate(s: &str, limit: usize) -> String {
     out
 }
 
+/// Keeps the last `limit` bytes of `s`, starting at the first line boundary
+/// inside that window (a char boundary when one line is longer than `limit`);
+/// a cut text starts with a `[truncated]` line. The newest lines matter most.
+fn truncate_tail(s: &str, limit: usize) -> String {
+    if s.len() <= limit {
+        return s.to_string();
+    }
+    let mut start = s.len() - limit;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    let window = &s[start..];
+    // A newline just before the window means it already starts a line.
+    let at_line_start = s.as_bytes()[start - 1] == b'\n';
+    let kept = if at_line_start {
+        window
+    } else {
+        match window.find('\n') {
+            Some(i) if i + 1 < window.len() => &window[i + 1..],
+            _ => window,
+        }
+    };
+    format!("[truncated]\n{kept}")
+}
+
 /// The `reassign` prompt template (verbatim from the M3 plan).
 fn build_prompt(original: &str, from: &ProfileId, state: &str, diff: &str, tail: &str) -> String {
     let diff = truncate(diff.trim_end_matches('\n'), DIFF_LIMIT);
-    let tail = truncate(tail, TAIL_LIMIT);
+    let tail = truncate_tail(tail, TAIL_LIMIT);
     format!(
         "{original}\n\n[herd] An earlier attempt at this task by the agent \"{from}\" ended as {state}. \
          Continue its work rather than starting over. Its uncommitted and committed changes, \
@@ -257,9 +282,33 @@ mod tests {
 
     #[test]
     fn long_tail_is_cut() {
-        let tail = "y".repeat(TAIL_LIMIT + 10);
+        // Many long lines: the newest ones (the result line last) survive.
+        let mut lines: Vec<String> = (0..40)
+            .map(|i| format!("line-{i:02} {}", "y".repeat(500)))
+            .collect();
+        lines.push("final result: quota exceeded".into());
+        let tail = lines.join("\n");
         let p = build_prompt("p", &ProfileId::parse("a").unwrap(), "aborted", "d", &tail);
-        assert!(p.ends_with("\n[truncated]"));
-        assert!(p.len() < TAIL_LIMIT + 1024);
+        let (_, t) = p
+            .split_once("The last lines of its transcript:\n\n")
+            .unwrap();
+        assert!(t.starts_with("[truncated]\nline-"), "{t}");
+        assert!(t.ends_with("\nfinal result: quota exceeded"));
+        assert!(!t.contains("line-00 "));
+        assert!(t.len() <= TAIL_LIMIT + "[truncated]\n".len());
+    }
+
+    #[test]
+    fn tail_cut_keeps_the_end() {
+        assert_eq!(truncate_tail("abc", 3), "abc");
+        // Starts at the first line boundary inside the window.
+        assert_eq!(truncate_tail("aaaa\nbb\ncc", 4), "[truncated]\ncc");
+        assert_eq!(truncate_tail("aaaa\nbb\ncc", 6), "[truncated]\nbb\ncc");
+        // The window already starts a line.
+        assert_eq!(truncate_tail("aaaa\nbb\ncc", 5), "[truncated]\nbb\ncc");
+        assert_eq!(truncate_tail("aa\nbbbb", 4), "[truncated]\nbbbb");
+        // One line longer than the limit: char boundary ("é" is two bytes).
+        assert_eq!(truncate_tail("xxéyz", 3), "[truncated]\nyz");
+        assert_eq!(truncate_tail("xxxyé", 3), "[truncated]\nyé");
     }
 }

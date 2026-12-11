@@ -304,3 +304,31 @@ async fn status_suggests_reassign_on_quota() {
         .success()
         .stdout(contains("herd reassign task-1 --to <profile>").and(contains("--to e").not()));
 }
+
+#[tokio::test]
+async fn refused_target_in_cooldown() {
+    let env = env_with("", "exit 1");
+    add_and_finish(&env, "e").await;
+    let store = env.store().await;
+    let until = common::now_ms() + 3_600_000;
+    store
+        .set_profile_status(
+            &pid("f"),
+            &herd_core::request::ProfileStatus::Cooldown { until_ms: until },
+            "quota",
+            common::now_ms(),
+        )
+        .await
+        .unwrap();
+    env.herd(["reassign", "task-1", "--to", "f"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "cannot start now: profile f unusable; try again later",
+        ));
+    assert_eq!(store.list_runs(Some(&tid(1))).await.unwrap().len(), 1);
+    assert_eq!(
+        store.get_task(&tid(1)).await.unwrap().unwrap().state,
+        TaskState::Ready
+    );
+}
