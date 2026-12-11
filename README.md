@@ -2,7 +2,7 @@
 
 > Orchestrator viết bằng Rust, cho nhiều AI coding agent cùng làm việc trên **một repo** — mỗi agent đăng nhập bằng **CLI chính chủ** của nó: **Claude Code**, **Codex**, **Antigravity CLI**, và **local model** (qua một CLI agent có sẵn trỏ vào Ollama, llama.cpp, vLLM, LM Studio).
 
-**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) và M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`); adapter `codex` / `antigravity` / `local` có ở M3; xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — khi README và tài liệu đó lệch nhau, tài liệu thiết kế là chuẩn.
+**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) và M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`); adapter `codex` / `antigravity` / `local` có ở M3; xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
 
 ### Ý tưởng
 
@@ -254,7 +254,7 @@ herd clean                       # xoá worktree của run bị abort và run kh
 
 ### Plan, phụ thuộc và hàng đợi
 
-`herd plan "<mục tiêu>"` tạo plan (`Drafting`) và một task `planner`. Planner chạy trong **worktree riêng** (không bao giờ trong working tree chính), chỉ đọc repo và ghi `HERD_PLAN.toml` ở gốc worktree; herd chép nó (không đi theo symlink, tối đa 1 MiB, phải là UTF-8) sang `.herd/plans/<plan>.toml`, rồi xoá worktree và branch của planner. Plan sang `Draft`. Nếu planner không ghi file, ghi sai, thất bại, bị huỷ hoặc supervisor mất, plan **vẫn sang `Draft`** với một bộ khung có chú thích nêu lý do — bạn `edit` hoặc `reject`. Văn bản plan do herd in ra được làm sạch như văn bản agent. Task `planner` không dùng với `compare` / `diff` / `pick` / `merge`.
+`herd plan "<mục tiêu>"` tạo plan (`Drafting`) và một task `planner`. Planner chạy trong **worktree riêng** (không bao giờ trong working tree chính), được dặn chỉ đọc repo (qua prompt, không cưỡng chế; ranh giới thật là worktree riêng) và ghi `HERD_PLAN.toml` ở gốc worktree; herd chép nó (không đi theo symlink, tối đa 1 MiB, phải là UTF-8) sang `.herd/plans/<plan>.toml`, rồi xoá worktree và branch của planner. Plan sang `Draft`. Nếu planner không ghi file, ghi sai, thất bại, bị huỷ hoặc supervisor mất, plan **vẫn sang `Draft`** với một bộ khung có chú thích nêu lý do — bạn `edit` hoặc `reject`. Văn bản plan do herd in ra được làm sạch như văn bản agent. Task `planner` không dùng với `compare` / `diff` / `pick` / `merge`.
 
 Định dạng plan là TOML (trường lạ bị từ chối), mỗi task là một bảng `[[task]]`:
 
@@ -266,7 +266,7 @@ herd clean                       # xoá worktree của run bị abort và run kh
 | `agents` | bắt buộc, ≥ 1 profile có trong `herd.toml`, không trùng; profile phải có adapter (M2: `claude`, `exec`) và task không được cần nhiều agent hơn `max_parallel` |
 | `depends_on` | mặc định `[]`; id các task cùng plan phải **merged** trước |
 | `scope` | mặc định `[]`; file / thư mục task sẽ sửa |
-| `verify` | tuỳ chọn; vắng thì dùng `[verify].commands` |
+| `verify` | tuỳ chọn; lệnh **cộng thêm** vào `[verify].commands` (chạy sau các lệnh của `herd.toml`, bỏ lệnh trùng nguyên văn); `[]` hoặc vắng = chỉ `[verify].commands`. Plan không thể thay thế hay tắt cổng verify của dự án. Áp dụng cho cả verify cuối run và verify lại khi `merge` |
 | `allow_overlap` | mặc định `false`; `true` thì bỏ qua kiểm tra scope |
 
 Plan phải có ≥ 1 task, không có chu trình, không task nào phụ thuộc chính nó. Plan hỏng (id trùng, phụ thuộc id không có, profile lạ, ...) → `plan show` / `plan approve` liệt kê **mọi** lỗi, `plan approve` thoát ≠ 0, không tạo task nào và plan vẫn `Draft`.
@@ -275,7 +275,7 @@ Plan phải có ≥ 1 task, không có chu trình, không task nào phụ thuộ
 
 **Scope:** `--scope` rỗng nghĩa là **cả repo** (chồng lấn mọi scope), nên hai `task add` không có `--scope` sẽ đợi nhau (khác M1); dùng `--scope` hoặc `--allow-overlap` (một trong hai task có `allow_overlap` là bỏ qua kiểm tra). Scope so theo thành phần đường dẫn: `src/export` chồng `src/export/csv.rs`, không chồng `src/exporter`.
 
-**Hàng đợi FIFO** theo số thứ tự task. Task đợi vì `max_parallel` thì task sau cũng đợi (không chen hàng); đợi vì phụ thuộc, scope, profile bận hoặc profile không dùng được thì không chặn task sau. Task nhiều agent chỉ chạy khi đủ chỗ cho **mọi** agent của nó. `task add` không báo lỗi khi hết chỗ mà xếp hàng; nhưng profile `unsafe-auto-approve` / `needs-login` bị từ chối ngay (cần bạn sửa), còn profile `cooldown` thì xếp hàng tới khi hết cooldown. Hàng đợi được đẩy bởi `task add`, `plan`, `plan approve`, `merge` (sau khi merged), supervisor (ngay trước khi thoát) và `herd dispatch`; `herd status` chỉ hiện lý do chờ, không bao giờ khởi chạy run. Run do hàng đợi khởi chạy kế thừa môi trường (qua env allow-list) của tiến trình đẩy nó (supervisor của run khác, hoặc `merge`), không phải shell đã chạy `task add`.
+**Hàng đợi FIFO** theo số thứ tự task. Task đợi vì `max_parallel` thì task sau cũng đợi (không chen hàng); đợi vì phụ thuộc, scope, profile bận hoặc profile không dùng được thì không chặn task sau. Task nhiều agent chỉ chạy khi đủ chỗ cho **mọi** agent của nó. `task add` không báo lỗi khi hết chỗ mà xếp hàng; nhưng profile `unsafe-auto-approve` / `needs-login` bị từ chối ngay (cần bạn sửa), còn profile `cooldown` thì xếp hàng tới khi hết cooldown (hết cooldown không có sự kiện nào tự đánh thức hàng đợi: task chỉ chạy ở lần đẩy kế tiếp — chạy `herd dispatch`). Hàng đợi được đẩy bởi `task add`, `plan`, `plan approve`, `merge` (sau khi merged), supervisor (ngay trước khi thoát) và `herd dispatch`; `herd status` chỉ hiện lý do chờ, không bao giờ khởi chạy run. Run do hàng đợi khởi chạy kế thừa môi trường (qua env allow-list) của tiến trình đẩy nó (supervisor của run khác, hoặc `merge`), không phải shell đã chạy `task add`.
 
 Ví dụ `herd compare task-12`:
 
@@ -315,7 +315,7 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 - herd tự gọi git trên worktree của run với git dir lấy từ repo chính (không tin file `.git` trong worktree, agent có thể sửa nó), tắt hook và `core.fsmonitor`, và chỉ commit khi HEAD của worktree đúng là branch `herd/<task>/<profile>`.
 - **Cấu hình của người dùng có thể âm thầm duyệt thay herd** (M-1 đã gặp: Claude `defaultMode = auto`, hook `PreToolUse` trả allow, sandbox tự duyệt Bash; agy nạp MCP toàn cục). herd cô lập cấu hình của từng CLI, và `herd profile check` chạy một lượt thử có trả **deny**: không nhận được yêu cầu duyệt → profile bị đánh dấu `unsafe-auto-approve` và không được dùng.
 - Lệnh verify do planner viết vào plan mà không có trong `herd.toml` được liệt kê và phải xác nhận riêng khi `herd plan approve` (`[y/N]` trên TTY, hoặc `--yes`; không TTY mà thiếu `--yes` → từ chối).
-- Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID`. herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
+- Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID` (chặn này có giới hạn đã nêu ở trên: agent có pty vượt được bằng `env -u HERD_RUN_ID`, nên chỉ ngăn lỗi vô tình). herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
 - Với hàng đợi (M2), run có thể khởi chạy khi bạn không ngồi trước máy: chạy `herd profile check` **trước** `herd plan approve`.
 - **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver); không có timeout cho lệnh git của herd.
 - Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
