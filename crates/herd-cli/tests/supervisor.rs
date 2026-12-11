@@ -206,9 +206,15 @@ async fn spawn_error_fails_cleanly() {
 async fn background_grandchild_holding_output_does_not_hang_run() {
     // `sleep` inherits stdout and outlives `sh`; the supervisor must kill the
     // leftover process group after the drain grace period instead of hanging.
+    // Runs in the foreground with a short (test-only) drain grace so the test
+    // does not depend on the 10 s default fitting inside the wait timeout.
     let env = TestEnv::with_exec_profile("e", &["sh", "-c", "sleep 60 & echo started"]);
     let run = env.new_run("e").await;
-    spawn(&env, &run);
+    env.herd(["__supervise", run.as_str()])
+        .env("HERD_TEST_DRAIN_GRACE_MS", "300")
+        .timeout(Duration::from_secs(20))
+        .assert()
+        .success();
     let r = env.wait_terminal(&run).await;
     assert_eq!(
         r.state,
@@ -221,4 +227,63 @@ async fn background_grandchild_holding_output_does_not_hang_run() {
         env.supervisor_log(&run)
             .contains("killing its process group")
     );
+}
+
+#[tokio::test]
+async fn abort_requested_while_running_ends_aborted() {
+    let env = TestEnv::with_exec_profile("e", &["sleep", "30"]);
+    let run = env.new_run("e").await;
+    spawn(&env, &run);
+    let r = env
+        .wait_until(&run, |r| {
+            r.state == RunState::Running && r.agent_pgid.is_some()
+        })
+        .await;
+    let store = env.store().await;
+    store.request_abort(&run).await.unwrap();
+    // SAFETY: plain syscall on the agent's own process group.
+    unsafe {
+        libc::killpg(r.agent_pgid.unwrap(), libc::SIGTERM);
+    }
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, RunState::Aborted, "{}", env.supervisor_log(&run));
+    assert_eq!(r.exit_code, None);
+}
+
+#[tokio::test]
+async fn abort_requested_before_spawn_never_starts_agent() {
+    let env = TestEnv::with_exec_profile("e", &["sh", "-c", "echo ran"]);
+    let run = env.new_run("e").await;
+    env.store().await.request_abort(&run).await.unwrap();
+    spawn(&env, &run);
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, RunState::Aborted, "{}", env.supervisor_log(&run));
+    assert_eq!(r.agent_pgid, None);
+    assert!(!env.run_dir(&run).join("transcript.jsonl").exists());
+}
+
+#[tokio::test]
+async fn detached_leftover_is_killed_before_diff() {
+    // A grandchild with its stdio detached would otherwise keep writing to the
+    // worktree after diff.patch is captured.
+    let env = TestEnv::with_exec_profile(
+        "e",
+        &[
+            "sh",
+            "-c",
+            "(sleep 1; echo late > late.txt) </dev/null >/dev/null 2>&1 & echo now > now.txt",
+        ],
+    );
+    let run = env.new_run("e").await;
+    spawn(&env, &run);
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(
+        r.state,
+        RunState::Done {
+            verify_passed: None
+        }
+    );
+    assert!(env.diff(&run).contains("now.txt"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!r.worktree.unwrap().join("late.txt").exists());
 }

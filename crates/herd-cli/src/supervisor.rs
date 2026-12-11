@@ -13,6 +13,11 @@
 //!   (the signal is only logged, not encoded into the exit code).
 //! - A failing `worktree_diff` is logged and leaves no `diff.patch`; it does not
 //!   change the run's final state (the agent's own outcome is kept).
+//! - `abort_requested` already set when the agent is about to be spawned →
+//!   `Aborted` without spawning it.
+//! - Once the agent's pipes are closed (or the drain grace ran out) its whole
+//!   process group is SIGKILLed before the diff is taken, so a detached
+//!   grandchild cannot keep changing the worktree after `diff.patch` exists.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -43,6 +48,8 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 /// before killing whatever is left of its process group (e.g. a background
 /// grandchild still holding stdout).
 const DRAIN_GRACE: Duration = Duration::from_secs(10);
+/// Test-only override of [`DRAIN_GRACE`] in milliseconds; read only by `supervise`.
+const DRAIN_GRACE_ENV: &str = "HERD_TEST_DRAIN_GRACE_MS";
 
 const SUPERVISOR_LOG: &str = "supervisor.log";
 const TRANSCRIPT: &str = "transcript.jsonl";
@@ -127,11 +134,26 @@ pub async fn supervise(paths: &HerdPaths, run: &RunId) -> Result<()> {
         bail!("run {run} is {:?}, expected Starting", rec.state);
     }
     let my_pid = std::process::id() as i32;
-    store.set_processes(run, my_pid, None).await?;
     log.line(format_args!("supervisor {my_pid} started for run {run}"));
+    let drain_grace = std::env::var(DRAIN_GRACE_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(DRAIN_GRACE, Duration::from_millis);
 
-    let started = match start_agent(paths, &store, &rec, &dir).await {
-        Ok(s) => s,
+    let started = async {
+        store.set_processes(run, my_pid, None).await?;
+        start_agent(paths, &store, &rec, &dir).await
+    };
+    let started = match started.await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            log.line("abort requested before the agent started; not starting it");
+            store
+                .set_run_state(run, &RunState::Aborted)
+                .await
+                .with_context(|| format!("cannot mark run {run} as Aborted"))?;
+            return Ok(());
+        }
         Err(e) => {
             log.line(format_args!("run failed before the agent started: {e:#}"));
             if let Err(e2) = store
@@ -148,13 +170,14 @@ pub async fn supervise(paths: &HerdPaths, run: &RunId) -> Result<()> {
         started.pgid,
         started.worktree.path.display()
     ));
-    monitor(&store, run, started, &dir, &log).await
+    monitor(&store, run, started, &dir, &log, drain_grace).await
 }
 
 struct Started {
     child: Child,
     pgid: i32,
     worktree: Worktree,
+    transcript: File,
 }
 
 fn kill_group(pgid: i32) {
@@ -169,7 +192,7 @@ async fn start_agent(
     store: &Store,
     rec: &RunRecord,
     dir: &Path,
-) -> Result<Started> {
+) -> Result<Option<Started>> {
     let cfg = HerdConfig::load(&paths.config)
         .with_context(|| format!("cannot load {}", paths.config.display()))?;
     let id = &rec.profile;
@@ -219,9 +242,17 @@ async fn start_agent(
             ("HERD_PROMPT".into(), task.prompt),
         ],
     );
-    // Create the transcript up front so it exists even for silent agents.
-    File::create(dir.join(TRANSCRIPT))
-        .with_context(|| format!("cannot create {}", dir.join(TRANSCRIPT).display()))?;
+    let current = store
+        .get_run(&rec.id)
+        .await?
+        .ok_or_else(|| anyhow!("no such run: {}", rec.id))?;
+    if current.abort_requested {
+        return Ok(None);
+    }
+    // Opened before spawning: once the agent runs, nothing may fail early.
+    let transcript_path = dir.join(TRANSCRIPT);
+    let transcript = File::create(&transcript_path)
+        .with_context(|| format!("cannot create {}", transcript_path.display()))?;
 
     let child = Command::new(program)
         .args(args)
@@ -248,11 +279,12 @@ async fn start_agent(
         kill_group(pgid);
         return Err(anyhow::Error::new(e).context("cannot record the running agent"));
     }
-    Ok(Started {
+    Ok(Some(Started {
         child,
         pgid,
         worktree,
-    })
+        transcript,
+    }))
 }
 
 #[derive(Serialize)]
@@ -299,19 +331,15 @@ async fn monitor(
     started: Started,
     dir: &Path,
     log: &SupLog,
+    drain_grace: Duration,
 ) -> Result<()> {
     let Started {
         mut child,
         pgid,
         worktree,
+        transcript,
     } = started;
-    let transcript_path = dir.join(TRANSCRIPT);
-    let transcript = Arc::new(Mutex::new(
-        OpenOptions::new()
-            .append(true)
-            .open(&transcript_path)
-            .with_context(|| format!("cannot open {}", transcript_path.display()))?,
-    ));
+    let transcript = Arc::new(Mutex::new(transcript));
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     let out_task = tokio::spawn(pump(stdout, "stdout", transcript.clone()));
@@ -331,32 +359,33 @@ async fn monitor(
     let mut tick = tokio::time::interval(HEARTBEAT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut status: Option<io::Result<ExitStatus>> = None;
-    let mut exited_at = None;
+    let mut drain_deadline = None;
     let mut readers_done = false;
     let mut killed_leftovers = false;
     while status.is_none() || !readers_done {
         tokio::select! {
             s = child.wait(), if status.is_none() => {
                 status = Some(s);
-                exited_at = Some(tokio::time::Instant::now());
+                drain_deadline = Some(tokio::time::Instant::now() + drain_grace);
             }
             () = &mut readers, if !readers_done => readers_done = true,
+            () = tokio::time::sleep_until(drain_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if drain_deadline.is_some() && !readers_done && !killed_leftovers =>
+            {
+                log.line("agent exited but its output is still open; killing its process group");
+                kill_group(pgid);
+                killed_leftovers = true;
+            }
             _ = tick.tick() => {
                 if let Err(e) = store.heartbeat(run, now_ms()).await {
                     log.line(format_args!("heartbeat failed: {e}"));
                 }
-                if let Some(t) = exited_at
-                    && !readers_done
-                    && !killed_leftovers
-                    && t.elapsed() >= DRAIN_GRACE
-                {
-                    log.line("agent exited but its output is still open; killing its process group");
-                    kill_group(pgid);
-                    killed_leftovers = true;
-                }
             }
         }
     }
+    // Stdio-detached leftovers (e.g. `nohup x >/dev/null &`) must not touch the
+    // worktree after the diff is taken. ESRCH (group already gone) is ignored.
+    kill_group(pgid);
 
     let status = status.expect("loop ends only after the agent exited");
     let exit_code = status.as_ref().ok().and_then(|s| s.code());
