@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use herd_cli::inbox::{self, Verdict};
 use herd_cli::paths::HerdPaths;
 use herd_cli::profile;
+use herd_cli::review;
 use herd_cli::task;
 use herd_core::config::ProfileKind;
 use herd_core::ids::{ProfileId, RunId, TaskId};
@@ -52,6 +53,23 @@ enum Cmd {
     /// Uncommitted changes in those worktrees are discarded: the diff remains in
     /// .herd/runs/<run>/diff.patch and the branch keeps only commits.
     Clean,
+    /// Compare a task's runs: state, verify results, diff size and time
+    Compare { task: String },
+    /// Print a run's diff.patch byte for byte
+    Diff {
+        task: String,
+        /// Which run (needed when the task has several)
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Choose the run to merge
+    Pick {
+        task: String,
+        agent: String,
+        /// Pick even though verify failed
+        #[arg(long)]
+        force: bool,
+    },
     /// List pending approval requests
     Approvals,
     /// Approve a pending command, file change or permission request
@@ -222,6 +240,25 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Clean => {
             let n = block_on(task::clean_worktrees(&paths()?))?;
             println!("removed {n} worktree(s)");
+            Ok(0)
+        }
+        Cmd::Compare { task } => {
+            print!("{}", block_on(review::compare(&paths()?, &task))?);
+            Ok(0)
+        }
+        Cmd::Diff { task, agent } => {
+            use std::io::Write as _;
+            let bytes = block_on(review::diff(&paths()?, &task, agent.as_deref()))?;
+            match std::io::stdout().lock().write_all(&bytes) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+                _ => Ok(0),
+            }
+        }
+        Cmd::Pick { task, agent, force } => {
+            print!(
+                "{}",
+                block_on(review::pick(&paths()?, &task, &agent, force))?
+            );
             Ok(0)
         }
         Cmd::Approvals => {

@@ -6,5 +6,6 @@ pub mod lifecycle;
 pub mod paths;
 pub mod probe;
 pub mod profile;
+pub mod review;
 pub mod supervisor;
 pub mod task;
