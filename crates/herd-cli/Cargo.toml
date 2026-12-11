@@ -1,0 +1,25 @@
+[package]
+name = "herd-cli"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "herd_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "herd"
+path = "src/main.rs"
+
+[dependencies]
+herd-core = { path = "../herd-core" }
+herd-git = { path = "../herd-git" }
+herd-store = { path = "../herd-store" }
+clap.workspace = true
+anyhow.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true

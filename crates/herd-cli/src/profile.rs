@@ -1,0 +1,177 @@
+//! `herd profile add | list | login`.
+
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use herd_core::config::{HerdConfig, ProfileConfig, ProfileKind};
+use herd_core::ids::ProfileId;
+use toml_edit::{DocumentMut, Item, Table, value};
+
+use crate::paths::HerdPaths;
+
+fn kind_str(k: ProfileKind) -> &'static str {
+    match k {
+        ProfileKind::Claude => "claude",
+        ProfileKind::Codex => "codex",
+        ProfileKind::Antigravity => "antigravity",
+        ProfileKind::Local => "local",
+        ProfileKind::Exec => "exec",
+    }
+}
+
+fn mkdir_0700(path: &Path) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    // `recursive` + umask/pre-existing dirs: make sure the mode is exact.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("cannot chmod {}", path.display()))
+}
+
+pub fn add_profile(
+    paths: &HerdPaths,
+    id: &ProfileId,
+    kind: ProfileKind,
+    endpoint: Option<&str>,
+    model: Option<&str>,
+) -> Result<()> {
+    match kind {
+        ProfileKind::Exec => {
+            bail!("profiles of kind \"exec\" must be written in herd.toml by hand")
+        }
+        ProfileKind::Local if endpoint.is_none() || model.is_none() => {
+            bail!("--kind local requires both --endpoint and --model")
+        }
+        ProfileKind::Local => {}
+        _ if endpoint.is_some() || model.is_some() => {
+            bail!("--endpoint and --model are only valid with --kind local")
+        }
+        _ => {}
+    }
+
+    let text = match std::fs::read_to_string(&paths.config) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", paths.config.display())),
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .with_context(|| format!("cannot parse {}", paths.config.display()))?;
+
+    let profiles = doc
+        .entry("profiles")
+        .or_insert_with(|| {
+            let mut t = Table::new();
+            t.set_implicit(true);
+            Item::Table(t)
+        })
+        .as_table_mut()
+        .context("`profiles` in herd.toml is not a table")?;
+    if profiles.contains_key(id.as_str()) {
+        bail!("profile \"{id}\" already exists");
+    }
+    if kind == ProfileKind::Antigravity {
+        let existing = profiles
+            .iter()
+            .find(|(_, v)| v.get("kind").and_then(Item::as_str) == Some("antigravity"));
+        if let Some((other, _)) = existing {
+            bail!("antigravity supports one profile per OS user; \"{other}\" already exists");
+        }
+    }
+
+    let mut entry = Table::new();
+    entry.insert("kind", value(kind_str(kind)));
+    let profile_dir = paths.herd_home.join("profiles").join(id.as_str());
+    match kind {
+        ProfileKind::Claude => {
+            entry.insert("config_dir", value(profile_dir.to_string_lossy().as_ref()));
+        }
+        ProfileKind::Codex | ProfileKind::Local => {
+            entry.insert("home", value(profile_dir.to_string_lossy().as_ref()));
+        }
+        _ => {}
+    }
+    if let Some(e) = endpoint {
+        entry.insert("endpoint", value(e));
+    }
+    if let Some(m) = model {
+        entry.insert("model", value(m));
+    }
+    profiles.insert(id.as_str(), Item::Table(entry));
+
+    // Validate the resulting file before touching the filesystem.
+    HerdConfig::from_toml_str(&doc.to_string()).context("resulting herd.toml would be invalid")?;
+
+    if matches!(
+        kind,
+        ProfileKind::Claude | ProfileKind::Codex | ProfileKind::Local
+    ) {
+        mkdir_0700(&paths.herd_home)?;
+        mkdir_0700(&paths.herd_home.join("profiles"))?;
+        mkdir_0700(&profile_dir)?;
+    }
+    std::fs::write(&paths.config, doc.to_string())
+        .with_context(|| format!("cannot write {}", paths.config.display()))?;
+    Ok(())
+}
+
+pub fn list_profiles(paths: &HerdPaths) -> Result<String> {
+    let cfg = if paths.config.exists() {
+        HerdConfig::load(&paths.config)?
+    } else {
+        HerdConfig::default()
+    };
+    let mut out = String::from("ID  KIND  DIR\n");
+    for (id, p) in &cfg.profiles {
+        let dir: Option<&PathBuf> = p.config_dir.as_ref().or(p.home.as_ref());
+        let dir = dir.map_or("-".to_string(), |d| d.display().to_string());
+        out.push_str(&format!("{id}  {}  {dir}\n", kind_str(p.kind)));
+    }
+    Ok(out)
+}
+
+/// The interactive login command for a profile, with isolation env set.
+pub fn login_command(_id: &ProfileId, p: &ProfileConfig) -> Option<Command> {
+    let bin = |default: &str| -> PathBuf { p.binary.clone().unwrap_or_else(|| default.into()) };
+    match p.kind {
+        ProfileKind::Claude => {
+            let mut c = Command::new(bin("claude"));
+            c.args(["auth", "login"]);
+            if let Some(d) = &p.config_dir {
+                c.env("CLAUDE_CONFIG_DIR", d);
+            }
+            Some(c)
+        }
+        ProfileKind::Codex | ProfileKind::Local => {
+            let mut c = Command::new(bin("codex"));
+            c.arg("login");
+            if let Some(h) = &p.home {
+                c.env("CODEX_HOME", h);
+            }
+            Some(c)
+        }
+        ProfileKind::Antigravity => Some(Command::new(bin("agy"))),
+        ProfileKind::Exec => None,
+    }
+}
+
+/// Run the login command with inherited stdio; returns the CLI's exit code.
+pub fn run_login(paths: &HerdPaths, id: &ProfileId) -> Result<i32> {
+    let cfg = HerdConfig::load(&paths.config)
+        .with_context(|| format!("cannot load {}", paths.config.display()))?;
+    let Some(p) = cfg.profiles.get(id.as_str()) else {
+        bail!("unknown profile \"{id}\"");
+    };
+    let Some(mut cmd) = login_command(id, p) else {
+        bail!("profile \"{id}\" (kind exec) has no login");
+    };
+    let status = cmd
+        .status()
+        .with_context(|| format!("cannot run {:?}", cmd.get_program()))?;
+    Ok(status.code().unwrap_or(1))
+}
