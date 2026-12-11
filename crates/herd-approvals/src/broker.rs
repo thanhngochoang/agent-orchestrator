@@ -58,9 +58,28 @@ impl StoreBroker {
         self
     }
 
-    async fn wait_for_user(&self, ask: &Ask) -> Result<Decision, herd_store::StoreError> {
+    async fn wait_for_user(
+        &self,
+        ask: &Ask,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Decision, herd_store::StoreError> {
         let id = self.store.create_request(&self.run, ask, now_ms()).await?;
-        match self.wait_for_request(id, ask).await {
+        // `cancel` is only raced once the request exists, so a cancelled ask
+        // never leaves a pending request behind.
+        let waited = tokio::select! {
+            biased;
+            () = cancel => {
+                // If the user won the race this is a no-op.
+                self.store
+                    .decide_request(id, RequestState::Expired, None, now_ms())
+                    .await?;
+                return Ok(Decision::Deny {
+                    message: EXPIRED_MESSAGE.into(),
+                });
+            }
+            r = self.wait_for_request(id, ask) => r,
+        };
+        match waited {
             Ok(d) => Ok(d),
             Err(e) => {
                 // Do not leave an orphaned pending request behind.
@@ -122,8 +141,11 @@ impl StoreBroker {
     }
 }
 
-impl Broker for StoreBroker {
-    async fn decide(&self, ask: Ask) -> Decision {
+impl StoreBroker {
+    /// [`Broker::decide`], but when `cancel` resolves before a decision the
+    /// request is decided `Expired` (and the run's waiting state re-synced),
+    /// and the decision is a deny with [`EXPIRED_MESSAGE`].
+    pub async fn decide_or_cancel(&self, ask: Ask, cancel: impl Future<Output = ()>) -> Decision {
         if self.policy.auto_allows(&ask) {
             (self.note)(&format!(
                 "auto-approved {}: {}",
@@ -132,7 +154,7 @@ impl Broker for StoreBroker {
             ));
             return Decision::Allow;
         }
-        let decision = match self.wait_for_user(&ask).await {
+        let decision = match self.wait_for_user(&ask, cancel).await {
             Ok(d) => d,
             Err(e) => internal(e),
         };
@@ -144,5 +166,11 @@ impl Broker for StoreBroker {
             return internal(e);
         }
         decision
+    }
+}
+
+impl Broker for StoreBroker {
+    async fn decide(&self, ask: Ask) -> Decision {
+        self.decide_or_cancel(ask, std::future::pending()).await
     }
 }

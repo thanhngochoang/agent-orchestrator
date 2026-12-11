@@ -330,3 +330,56 @@ async fn refuses_to_start_without_state() {
         .stderr(predicates::str::contains("no herd state"));
     assert!(!env.paths.herd_dir.exists());
 }
+
+#[tokio::test]
+async fn cancelled_call_expires_request_without_reply() {
+    let env = env();
+    let run = running_run(&env, "agy", TOKEN).await;
+    let mut s = Server::start(&env, &run, Some(TOKEN));
+    s.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call",
+                  "params":{"name":"ask_user","arguments":{"question":"Which db?"}}}))
+        .await;
+    let id = wait_pending(&env).await;
+    env.wait_state(&run, RunState::Waiting).await;
+    s.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                  "params":{"requestId":4,"reason":"user stopped"}}))
+        .await;
+    let store = env.store().await;
+    let mut state = RequestState::Pending;
+    for _ in 0..200 {
+        state = store.get_request(id).await.unwrap().unwrap().state;
+        if state != RequestState::Pending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, RequestState::Expired);
+    env.wait_state(&run, RunState::Running).await;
+    // The next reply is for the next call: nothing was sent for id 4.
+    let reply = s.call(5, "ping", json!({})).await;
+    assert_eq!(reply["result"], json!({}));
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn eof_expires_pending_requests() {
+    let env = env();
+    let run = running_run(&env, "agy", TOKEN).await;
+    let mut s = Server::start(&env, &run, Some(TOKEN));
+    s.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call",
+                  "params":{"name":"ask_user","arguments":{"question":"Which db?"}}}))
+        .await;
+    let id = wait_pending(&env).await;
+    env.wait_state(&run, RunState::Waiting).await;
+    // Exits 0 once stdin closes; by then the request is no longer pending.
+    s.finish().await;
+    let store = env.store().await;
+    assert_eq!(
+        store.get_request(id).await.unwrap().unwrap().state,
+        RequestState::Expired
+    );
+    assert_eq!(
+        store.get_run(&run).await.unwrap().unwrap().state,
+        RunState::Running
+    );
+}

@@ -3,6 +3,7 @@
 //! requests for its own run and read their answers, and every call must carry
 //! the run's token (`HERD_MCP_TOKEN`), checked against the store each time.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,11 +12,11 @@ use anyhow::{Context, Result, bail};
 use herd_approvals::{Policy, StoreBroker};
 use herd_core::config::HerdConfig;
 use herd_core::ids::RunId;
-use herd_core::request::{Ask, Broker, Decision, EXPIRED_MESSAGE, RequestKind};
+use herd_core::request::{Ask, Decision, EXPIRED_MESSAGE, RequestKind};
 use herd_store::Store;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::paths::HerdPaths;
 
@@ -83,8 +84,9 @@ impl Ctx {
         }
     }
 
-    /// Result of a `tools/call` for `ask_user`.
-    async fn ask_user(&self, args: &Value) -> Value {
+    /// Result of a `tools/call` for `ask_user`. When `cancel` resolves first,
+    /// the request is decided `Expired` (see [`StoreBroker::decide_or_cancel`]).
+    async fn ask_user(&self, args: &Value, cancel: impl Future<Output = ()>) -> Value {
         if !self.authorized().await {
             return tool_text(NOT_AUTHORIZED, Some(true));
         }
@@ -99,7 +101,7 @@ impl Ctx {
             command: None,
             paths: vec![],
         };
-        match self.broker.decide(ask).await {
+        match self.broker.decide_or_cancel(ask, cancel).await {
             Decision::Answer { text } => tool_text(&text, None),
             other => tool_text(&not_answered(&other), Some(false)),
         }
@@ -114,8 +116,15 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// In-flight `ask_user` calls: JSON-RPC id (as JSON text) → cancel signal.
+/// A call whose entry is gone when it finishes was cancelled: no reply.
+type InFlight = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>;
+
 /// Serves MCP (JSON-RPC 2.0, one message per line) until `stdin` ends.
 /// `tools/call` requests run concurrently: a question may wait a long time.
+/// `notifications/cancelled` for an in-flight `ask_user` call, and the end of
+/// `stdin` for every one, decide its pending request `Expired`; a cancelled
+/// call gets no reply.
 pub async fn serve<R, W>(
     repo: &Path,
     run: &RunId,
@@ -172,6 +181,13 @@ where
 
     let mut lines = BufReader::new(stdin).lines();
     let mut calls = tokio::task::JoinSet::new();
+    let in_flight: InFlight = Arc::default();
+    let cancel_all = |in_flight: &InFlight| {
+        let all: Vec<_> = in_flight.lock().expect("in-flight lock").drain().collect();
+        for (_, tx) in all {
+            let _ = tx.send(());
+        }
+    };
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -183,14 +199,26 @@ where
                 continue;
             }
         };
+        let method = msg.get("method").and_then(Value::as_str);
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
         // Notifications (and responses) carry no id and get no reply.
         let Some(id) = msg.get("id").filter(|i| !i.is_null()).cloned() else {
+            if method == Some("notifications/cancelled")
+                && let Some(rid) = params.get("requestId")
+            {
+                let tx = in_flight
+                    .lock()
+                    .expect("in-flight lock")
+                    .remove(&rid.to_string());
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+            }
             continue;
         };
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        let Some(method) = method else {
             continue;
         };
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
         match method {
             "initialize" => {
                 let version = params
@@ -226,9 +254,27 @@ where
             "tools/call" if params.get("name").and_then(Value::as_str) == Some(TOOL_NAME) => {
                 let ctx = Arc::clone(&ctx);
                 let tx = tx.clone();
+                let key = id.to_string();
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                in_flight
+                    .lock()
+                    .expect("in-flight lock")
+                    .insert(key.clone(), cancel_tx);
+                let in_flight = Arc::clone(&in_flight);
                 calls.spawn(async move {
                     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-                    let _ = tx.send(reply(id, ctx.ask_user(&args).await));
+                    let cancel = async {
+                        let _ = cancel_rx.await;
+                    };
+                    let result = ctx.ask_user(&args, cancel).await;
+                    let live = in_flight
+                        .lock()
+                        .expect("in-flight lock")
+                        .remove(&key)
+                        .is_some();
+                    if live {
+                        let _ = tx.send(reply(id, result));
+                    }
                 });
             }
             "tools/call" => {
@@ -239,8 +285,10 @@ where
             }
         }
     }
-    // The client is gone: nobody can read the answers of pending calls.
-    calls.shutdown().await;
+    // The client is gone: nobody can read the answers of pending calls, so
+    // their requests expire (each call cleans up its own before it ends).
+    cancel_all(&in_flight);
+    while calls.join_next().await.is_some() {}
     drop(tx);
     writer.await??;
     Ok(())
