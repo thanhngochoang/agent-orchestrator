@@ -218,6 +218,7 @@ async fn abort_while_waiting() {
         .success();
     let r = env.wait_terminal(&run).await;
     assert_eq!(r.state, RunState::Aborted, "{}", env.supervisor_log(&run));
+    assert_eq!(r.agent_pgid, None);
     let reqs = env.wait_requests(&run, 1).await;
     assert_eq!(reqs[0].state, RequestState::Expired);
     assert!(group_gone(pgid));
@@ -434,7 +435,9 @@ async fn herd_commit_skips_repo_hooks() {
 async fn abort_during_verify() {
     let env = verify_env("true", &["sleep 30"]);
     let run = env.start_run("p").await;
-    env.wait_state(&run, RunState::Verifying).await;
+    let r = env.wait_state(&run, RunState::Verifying).await;
+    // Cleared before verify: abort works through abort_requested only.
+    assert_eq!(r.agent_pgid, None);
     let t0 = Instant::now();
     env.herd(["abort", "task-1"])
         .timeout(Duration::from_secs(30))

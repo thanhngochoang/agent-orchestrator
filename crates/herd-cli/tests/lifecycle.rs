@@ -45,17 +45,22 @@ async fn abort_stops_agent_and_keeps_worktree() {
     // Ignores SIGTERM, so abort must escalate to SIGKILL.
     let env = TestEnv::with_exec_profile("e", &["sh", "-c", "trap '' TERM; sleep 60"]);
     let run = env.start_run("e").await;
-    env.wait_until(&run, |r| {
-        r.state == RunState::Running && r.agent_pgid.is_some()
-    })
-    .await;
+    let pgid = env
+        .wait_until(&run, |r| {
+            r.state == RunState::Running && r.agent_pgid.is_some()
+        })
+        .await
+        .agent_pgid
+        .unwrap();
     let t0 = Instant::now();
     env.herd(["abort", "task-1"]).assert().success();
     let r = env.wait_terminal(&run).await;
     assert_eq!(r.state, RunState::Aborted, "{}", env.supervisor_log(&run));
     assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
     assert!(r.worktree.unwrap().exists());
-    wait_group_gone(r.agent_pgid.unwrap()).await;
+    // The supervisor forgets the pgid once the group is dead.
+    assert_eq!(r.agent_pgid, None);
+    wait_group_gone(pgid).await;
 }
 
 #[tokio::test]

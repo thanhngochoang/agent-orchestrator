@@ -562,6 +562,20 @@ async fn monitor(
     // Stdio-detached leftovers (e.g. `nohup x >/dev/null &`) must not touch the
     // worktree after the diff is taken. ESRCH (group already gone) is ignored.
     kill_group(pgid);
+    // The group is dead: forget its pgid so `abort`/reap never signal it once
+    // the number may be reused (verify can run for a long time). Abort during
+    // verify goes through `abort_requested`.
+    if let Err(e) = store
+        .set_processes(
+            run,
+            std::process::id() as i32,
+            None,
+            crate::boot::current_boot_id(),
+        )
+        .await
+    {
+        log.line(format_args!("cannot clear the agent pgid: {e}"));
+    }
     // stdout is closed, so drive sees the end of its input and returns after
     // handling every line (a final `result` included). Bounded anyway: a
     // response write blocked on a full pipe ends once the group is dead.

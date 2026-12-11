@@ -34,7 +34,8 @@ async fn exec_run_produces_transcript_diff_and_done() {
         env.supervisor_log(&run)
     );
     assert_eq!(r.exit_code, Some(0));
-    assert!(r.supervisor_pid.is_some() && r.agent_pgid.is_some());
+    // The agent group is dead and its pgid cleared, so nothing can signal a reused pgid.
+    assert!(r.supervisor_pid.is_some() && r.agent_pgid.is_none());
     let wt = r.worktree.clone().unwrap();
     assert!(wt.ends_with(".herd/worktrees/task-1-e"), "{wt:?}");
     assert_eq!(r.branch.as_deref(), Some("herd/task-1/e"));
