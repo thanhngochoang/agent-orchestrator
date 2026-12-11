@@ -4,6 +4,7 @@ pub mod check;
 pub mod dispatch;
 pub mod inbox;
 pub mod lifecycle;
+pub mod mcp;
 pub mod merge;
 pub mod paths;
 pub mod plan;

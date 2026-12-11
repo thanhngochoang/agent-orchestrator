@@ -827,3 +827,118 @@ async fn create_task_queued_rejects_duplicate_agents() {
     assert!(matches!(r, Err(StoreError::InvalidTask(_))), "{r:?}");
     assert!(s.list_tasks().await.unwrap().is_empty());
 }
+
+const TOKEN_A: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+const TOKEN_B: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+
+#[tokio::test]
+async fn mcp_token_roundtrip() {
+    let (_d, s) = open_tmp().await;
+    let (_t, r1) = running_run(&s, "agy").await;
+    let (_t, r2) = running_run(&s, "agy2").await;
+    // No token stored yet: nothing matches.
+    assert!(!s.check_mcp_token(&r1, TOKEN_A).await.unwrap());
+    assert!(!s.check_mcp_token(&r1, "").await.unwrap());
+    s.set_mcp_token(&r1, TOKEN_A).await.unwrap();
+    s.set_mcp_token(&r2, TOKEN_B).await.unwrap();
+    assert!(s.check_mcp_token(&r1, TOKEN_A).await.unwrap());
+    assert!(s.check_mcp_token(&r2, TOKEN_B).await.unwrap());
+    // Another run's token, a prefix, a longer string, an unknown run.
+    assert!(!s.check_mcp_token(&r1, TOKEN_B).await.unwrap());
+    assert!(!s.check_mcp_token(&r1, &TOKEN_A[..63]).await.unwrap());
+    assert!(
+        !s.check_mcp_token(&r1, &format!("{TOKEN_A}0"))
+            .await
+            .unwrap()
+    );
+    assert!(!s.check_mcp_token(&r1, "").await.unwrap());
+    let ghost = RunId::parse("task-99-agy").unwrap();
+    assert!(!s.check_mcp_token(&ghost, TOKEN_A).await.unwrap());
+    assert!(matches!(
+        s.set_mcp_token(&ghost, TOKEN_A).await,
+        Err(StoreError::NotFound(_))
+    ));
+    // A new run has no per-run prompt.
+    assert_eq!(s.get_run(&r1).await.unwrap().unwrap().prompt, None);
+}
+
+#[tokio::test]
+async fn token_rejected_for_finished_run() {
+    for end in [
+        RunState::Done {
+            verify_passed: Some(true),
+        },
+        RunState::Failed(FailureKind::TaskFailed),
+        RunState::Aborted,
+    ] {
+        let (_d, s) = open_tmp().await;
+        let (_t, r) = running_run(&s, "agy").await;
+        s.set_mcp_token(&r, TOKEN_A).await.unwrap();
+        assert!(s.check_mcp_token(&r, TOKEN_A).await.unwrap());
+        if matches!(end, RunState::Done { .. }) {
+            s.set_run_state(&r, &RunState::Verifying).await.unwrap();
+        }
+        s.set_run_state(&r, &end).await.unwrap();
+        assert!(!s.check_mcp_token(&r, TOKEN_A).await.unwrap(), "{end:?}");
+    }
+}
+
+#[tokio::test]
+async fn migration_upgrades_m2_database() {
+    let d = tempfile::tempdir().unwrap();
+    let mdir = d.path().join("m2");
+    std::fs::create_dir(&mdir).unwrap();
+    for (name, sql) in [
+        ("0001_init.sql", include_str!("../migrations/0001_init.sql")),
+        (
+            "0002_boot_id.sql",
+            include_str!("../migrations/0002_boot_id.sql"),
+        ),
+        (
+            "0003_requests.sql",
+            include_str!("../migrations/0003_requests.sql"),
+        ),
+        (
+            "0004_plans.sql",
+            include_str!("../migrations/0004_plans.sql"),
+        ),
+    ] {
+        std::fs::write(mdir.join(name), sql).unwrap();
+    }
+    let db = d.path().join("herd.db");
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::migrate::Migrator::new(mdir.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks (seq, title, prompt, scope, state, created_ms) \
+             VALUES (1, 'old', 'p', '[]', 'running', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, task_seq, profile, state, started_ms) \
+             VALUES ('task-1-c', 1, 'c', 'running', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    let s = Store::open(&db).await.unwrap();
+    let r = RunId::parse("task-1-c").unwrap();
+    let rec = s.get_run(&r).await.unwrap().unwrap();
+    assert_eq!(rec.prompt, None);
+    assert_eq!(rec.state, RunState::Running);
+    assert!(!s.check_mcp_token(&r, TOKEN_A).await.unwrap());
+    s.set_mcp_token(&r, TOKEN_A).await.unwrap();
+    assert!(s.check_mcp_token(&r, TOKEN_A).await.unwrap());
+}

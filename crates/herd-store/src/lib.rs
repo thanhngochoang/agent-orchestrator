@@ -65,6 +65,10 @@ pub struct RunRecord {
     pub exit_code: Option<i32>,
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
+    /// The run's own prompt (set by reassign); `None` = the task's prompt.
+    /// (`mcp_token` is deliberately not loaded: code that prints runs must
+    /// never be able to reach it.)
+    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,7 +283,16 @@ fn run_from_row(row: &SqliteRow) -> Result<RunRecord> {
         exit_code: row.try_get("exit_code")?,
         started_ms: row.try_get("started_ms")?,
         ended_ms: row.try_get("ended_ms")?,
+        prompt: row.try_get("prompt")?,
     })
+}
+
+/// Equality that takes the same time wherever the first difference is.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn plan_id_from_seq(seq: i64) -> Result<PlanId> {
@@ -763,6 +776,32 @@ impl Store {
             .bind(code)
             .bind(id.as_str().to_owned());
         self.update_run(id, q).await
+    }
+
+    /// Stores the run's MCP token (`herd __mcp` checks calls against it).
+    pub async fn set_mcp_token(&self, id: &RunId, token: &str) -> Result<()> {
+        let q = sqlx::query("UPDATE runs SET mcp_token = ? WHERE id = ?")
+            .bind(token.to_owned())
+            .bind(id.as_str().to_owned());
+        self.update_run(id, q).await
+    }
+
+    /// Whether `token` is the MCP token of `id` and the run has not finished.
+    /// An unknown run, a finished run or a run without a token is `false`.
+    pub async fn check_mcp_token(&self, id: &RunId, token: &str) -> Result<bool> {
+        let row = sqlx::query("SELECT * FROM runs WHERE id = ?")
+            .bind(id.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if run_from_row(&row)?.state.is_terminal() {
+            return Ok(false);
+        }
+        let stored: Option<String> = row.try_get("mcp_token")?;
+        Ok(stored
+            .is_some_and(|s| !s.is_empty() && constant_time_eq(s.as_bytes(), token.as_bytes())))
     }
 
     /// Number of runs that have not ended, optionally for one profile.

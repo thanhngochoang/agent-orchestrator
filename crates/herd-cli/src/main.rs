@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -106,6 +107,14 @@ enum Cmd {
     },
     #[command(name = "__supervise", hide = true)]
     Supervise { run_id: String },
+    /// stdio MCP server exposing `ask_user` to one run (token in HERD_MCP_TOKEN)
+    #[command(name = "__mcp", hide = true)]
+    Mcp {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        repo: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -411,6 +420,18 @@ fn run(cli: Cli) -> Result<i32> {
                 .enable_all()
                 .build()?
                 .block_on(herd_cli::supervisor::supervise(&paths, &run))?;
+            Ok(0)
+        }
+        Cmd::Mcp { run, repo } => {
+            let run = RunId::parse(&run)?;
+            let token = std::env::var("HERD_MCP_TOKEN").ok();
+            block_on(herd_cli::mcp::serve(
+                &repo,
+                &run,
+                token,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+            ))?;
             Ok(0)
         }
     }
