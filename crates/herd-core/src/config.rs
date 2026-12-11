@@ -1,0 +1,250 @@
+//! `herd.toml` configuration: typed model, defaults and validation.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("cannot parse config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HerdConfig {
+    pub project: ProjectConfig,
+    pub verify: VerifyConfig,
+    pub merge: MergeConfig,
+    pub profiles: BTreeMap<String, ProfileConfig>,
+    pub routing: RoutingConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub main_branch: String,
+    pub worktree_root: PathBuf,
+    pub max_parallel: u32,
+    #[serde(with = "humantime_serde")]
+    pub approval_timeout: Duration,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            main_branch: "main".into(),
+            worktree_root: PathBuf::from(".herd/worktrees"),
+            max_parallel: 4,
+            approval_timeout: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VerifyConfig {
+    pub commands: Vec<String>,
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            commands: Vec::new(),
+            timeout: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeStrategy {
+    #[default]
+    Rebase,
+    Merge,
+    Squash,
+    Pr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MergeConfig {
+    pub strategy: MergeStrategy,
+    pub delete_branch_after_merge: bool,
+}
+
+impl Default for MergeConfig {
+    fn default() -> Self {
+        Self {
+            strategy: MergeStrategy::default(),
+            delete_branch_after_merge: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileKind {
+    Claude,
+    Codex,
+    Antigravity,
+    Local,
+    Exec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    pub kind: ProfileKind,
+    #[serde(default)]
+    pub config_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub home: Option<PathBuf>,
+    /// Overrides the CLI binary path (used by tests).
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Argv of the program to run; only for `exec` profiles.
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: u32,
+    #[serde(default)]
+    pub auto_approve: Vec<String>,
+}
+
+fn default_max_concurrent() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    pub planner: Option<String>,
+}
+
+impl HerdConfig {
+    pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(s)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::from_toml_str(&std::fs::read_to_string(path)?)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        if self.project.max_parallel == 0 {
+            return invalid("project.max_parallel must be at least 1".into());
+        }
+        for (id, p) in &self.profiles {
+            if p.max_concurrent == 0 {
+                return invalid(format!("profiles.{id}.max_concurrent must be at least 1"));
+            }
+            match p.kind {
+                ProfileKind::Local => {
+                    if p.endpoint.is_none() {
+                        return invalid(format!(
+                            "profiles.{id}.endpoint is required for kind \"local\""
+                        ));
+                    }
+                    if p.model.is_none() {
+                        return invalid(format!(
+                            "profiles.{id}.model is required for kind \"local\""
+                        ));
+                    }
+                }
+                ProfileKind::Exec if p.command.is_empty() => {
+                    return invalid(format!(
+                        "profiles.{id}.command is required for kind \"exec\""
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(planner) = &self.routing.planner
+            && !self.profiles.contains_key(planner)
+        {
+            return invalid(format!(
+                "routing.planner \"{planner}\" is not a defined profile"
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn empty_file_gives_spec_defaults() {
+        let c = HerdConfig::from_toml_str("").unwrap();
+        assert_eq!(c.project.main_branch, "main");
+        assert_eq!(c.project.worktree_root, PathBuf::from(".herd/worktrees"));
+        assert_eq!(c.project.max_parallel, 4);
+        assert_eq!(c.project.approval_timeout, Duration::from_secs(30 * 60));
+        assert_eq!(c.verify.timeout, Duration::from_secs(15 * 60));
+        assert_eq!(c.merge.strategy, MergeStrategy::Rebase);
+        assert!(c.profiles.is_empty());
+    }
+
+    #[test]
+    fn profile_defaults_and_kind() {
+        let c = HerdConfig::from_toml_str("[profiles.claude-max]\nkind = \"claude\"\n").unwrap();
+        let p = &c.profiles["claude-max"];
+        assert_eq!(p.kind, ProfileKind::Claude);
+        assert_eq!(p.max_concurrent, 1);
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(matches!(
+            HerdConfig::from_toml_str("[project]\nmax_paralel = 3\n"),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_values() {
+        for bad in [
+            "[project]\nmax_parallel = 0\n",
+            "[profiles.a]\nkind = \"claude\"\nmax_concurrent = 0\n",
+            "[routing]\nplanner = \"nope\"\n",
+            "[profiles.l]\nkind = \"local\"\n",
+            "[profiles.e]\nkind = \"exec\"\n",
+        ] {
+            assert!(
+                matches!(HerdConfig::from_toml_str(bad), Err(ConfigError::Invalid(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_reads_file_and_reports_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("herd.toml");
+        std::fs::write(&path, "[project]\nmax_parallel = 2\n").unwrap();
+        assert_eq!(HerdConfig::load(&path).unwrap().project.max_parallel, 2);
+        assert!(matches!(
+            HerdConfig::load(&dir.path().join("missing.toml")),
+            Err(ConfigError::Io(_))
+        ));
+    }
+}
