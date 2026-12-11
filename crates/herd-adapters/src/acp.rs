@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::classify;
 use crate::session::{Event, Protocol, TurnEnd};
+use crate::worktree::cwd_outside;
 
 pub const PROMPT_SUFFIX: &str =
     "\n\nIf you need information you do not have, call the ask_user tool instead of guessing.";
@@ -94,14 +95,17 @@ fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 ///   `ServerName`/`ToolName`) is [`Mapped::OwnAskUser`] only when every source
 ///   that names them says `ServerName == own_server` and `ToolName == "ask_user"`;
 ///   any other MCP call is a `Permission` (never auto-approved by the policy);
+/// - `name == "run_command"` (checked before `kind`) with a `CommandLine` →
+///   `Command`, unless `args`/`rawInput` has a `cwd` key (any case) that is
+///   not a string inside `worktree` ([`cwd_outside`]): then `Permission` with
+///   no command and summary `<command> (in <cwd>)`;
 /// - `kind == "edit"` → `FileChange` with `locations[].path` (plus
 ///   `rawInput.Path` when present, so the policy sees the real target);
-/// - `name == "run_command"` with a `CommandLine` → `Command`;
 /// - anything else → `Permission`.
 ///
 /// `summary` is the tool call's `title` (the command line for `Command`, which
 /// is what the policy and the user approve); `detail` is its `rawInput`.
-pub fn map_tool_call(tc: &Value, own_server: &str) -> Mapped {
+pub fn map_tool_call(tc: &Value, own_server: &str, worktree: &Path) -> Mapped {
     let name = str_at(tc, "name").unwrap_or_default();
     let sources: Vec<&Value> = ["args", "rawInput"]
         .iter()
@@ -139,6 +143,30 @@ pub fn map_tool_call(tc: &Value, own_server: &str) -> Mapped {
             Mapped::Ask(ask)
         };
     }
+    if name == "run_command" {
+        let cmd = tc
+            .get("args")
+            .and_then(|a| str_at(a, "CommandLine"))
+            .or_else(|| str_at(&raw, "CommandLine"));
+        // A command run outside the worktree is never auto-approved: the
+        // policy only matches the argv prefix.
+        let outside = sources
+            .iter()
+            .filter_map(|v| v.as_object())
+            .flat_map(|o| o.iter())
+            .filter(|(k, _)| k.eq_ignore_ascii_case("cwd"))
+            .find_map(|(_, c)| cwd_outside(worktree, c));
+        match (cmd, outside) {
+            (Some(cmd), Some(cwd)) => ask.summary = format!("{cmd} (in {cwd})"),
+            (Some(cmd), None) => {
+                ask.kind = RequestKind::Command;
+                ask.summary = cmd.to_string();
+                ask.command = Some(cmd.to_string());
+            }
+            (None, _) => {}
+        }
+        return Mapped::Ask(ask);
+    }
     if str_at(tc, "kind") == Some("edit") {
         ask.kind = RequestKind::FileChange;
         let mut paths: Vec<PathBuf> = tc
@@ -156,17 +184,6 @@ pub fn map_tool_call(tc: &Value, own_server: &str) -> Mapped {
         }
         ask.paths = paths;
         return Mapped::Ask(ask);
-    }
-    if name == "run_command" {
-        let cmd = tc
-            .get("args")
-            .and_then(|a| str_at(a, "CommandLine"))
-            .or_else(|| str_at(&raw, "CommandLine"));
-        if let Some(cmd) = cmd {
-            ask.kind = RequestKind::Command;
-            ask.summary = cmd.to_string();
-            ask.command = Some(cmd.to_string());
-        }
     }
     Mapped::Ask(ask)
 }
@@ -253,7 +270,7 @@ impl AcpProtocol {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        match map_tool_call(tc, &self.own_server) {
+        match map_tool_call(tc, &self.own_server, &self.cwd) {
             Mapped::OwnAskUser => vec![Event::Send(response(
                 &id,
                 permission_outcome(&options, "allow_once"),
@@ -604,6 +621,116 @@ mod tests {
         assert_eq!(ask.detail["ToolName"], "memory_recall");
         assert!(ask.command.is_none() && ask.paths.is_empty());
         assert_eq!(key, "\"1\"");
+    }
+
+    /// A protocol past the handshake whose worktree is `dir`.
+    fn started_in(dir: &Path) -> AcpProtocol {
+        let mut p = AcpProtocol::new(dir.to_path_buf(), server(), OWN.into());
+        p.open("go");
+        p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        p.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        p
+    }
+
+    /// The execute fixture running `echo hi`, with `key: cwd` set in `args`
+    /// or `rawInput`.
+    fn execute_with(source: &str, key: &str, cwd: Value) -> String {
+        let mut v = fixture("acp_request_permission_execute.json").remove(0);
+        v["params"]["toolCall"]["args"]["CommandLine"] = json!("echo hi");
+        v["params"]["toolCall"]["rawInput"]["CommandLine"] = json!("echo hi");
+        v["params"]["toolCall"][source][key] = cwd;
+        v.to_string()
+    }
+
+    fn echo_policy(worktree: &Path) -> herd_approvals::Policy {
+        herd_approvals::Policy {
+            worktree: worktree.to_path_buf(),
+            auto_approve: vec!["echo".into()],
+        }
+    }
+
+    #[test]
+    fn run_command_cwd_outside_worktree_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        let wt = repo.join(".herd/worktrees/task-1-ag");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::os::unix::fs::symlink("/etc", wt.join("etc-link")).unwrap();
+        let policy = echo_policy(&wt);
+        let outside = [
+            (json!(repo.to_str().unwrap()), repo.to_str().unwrap().to_string()),
+            (json!("/etc"), "/etc".into()),
+            (json!(".."), "..".into()),
+            (json!("etc-link"), "etc-link".into()),
+            (json!(7), "7".into()),
+            (json!(["/etc"]), "[\"/etc\"]".into()),
+        ];
+        for source in ["args", "rawInput"] {
+            for key in ["Cwd", "cwd", "CWD"] {
+                for (cwd, shown) in &outside {
+                    let mut p = started_in(&wt);
+                    let (key2, ask) = ask_of(p.on_line(&execute_with(source, key, cwd.clone())));
+                    let what = format!("{source}.{key}={cwd}");
+                    assert_eq!(ask.kind, RequestKind::Permission, "{what}");
+                    assert!(ask.command.is_none(), "{what}");
+                    assert_eq!(
+                        ask.summary,
+                        format!("echo hi (in {shown})"),
+                        "{what}"
+                    );
+                    assert!(!policy.auto_allows(&ask), "{what}");
+                    // The answer still goes back as a permission outcome.
+                    assert_eq!(
+                        parse(&p.answer(&key2, &Decision::Allow)[0])["result"]["outcome"]["optionId"],
+                        "allow"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_command_cwd_inside_worktree_is_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap().join("wt");
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        let policy = echo_policy(&wt);
+        for cwd in [
+            json!(wt.to_str().unwrap()),
+            json!("sub"),
+            json!("."),
+            json!(null),
+        ] {
+            for source in ["args", "rawInput"] {
+                let mut p = started_in(&wt);
+                let (_, ask) = ask_of(p.on_line(&execute_with(source, "Cwd", cwd.clone())));
+                assert_eq!(ask.kind, RequestKind::Command, "{source} {cwd}");
+                assert_eq!(ask.command.as_deref(), Some("echo hi"));
+                assert!(policy.auto_allows(&ask), "{source} {cwd}");
+            }
+        }
+        // Without a cwd at all the agent's (the worktree) applies.
+        let line = fixture("acp_request_permission_execute.json").remove(0).to_string();
+        let (_, ask) = ask_of(started_in(&wt).on_line(&line));
+        assert_eq!(ask.kind, RequestKind::Command);
+    }
+
+    #[test]
+    fn run_command_checked_before_edit_kind() {
+        // A run_command reported with kind "edit" is still a command, so its
+        // cwd and command line are what the policy sees.
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap();
+        let mut v: Value = serde_json::from_str(&execute_with("args", "x", json!(0))).unwrap();
+        v["params"]["toolCall"]["kind"] = json!("edit");
+        v["params"]["toolCall"]["locations"] = json!([{"path": wt.join("a.txt")}]);
+        let (_, ask) = ask_of(started_in(&wt).on_line(&v.to_string()));
+        assert_eq!(ask.kind, RequestKind::Command);
+        assert!(ask.paths.is_empty());
+        v["params"]["toolCall"]["args"]["Cwd"] = json!("/etc");
+        let (_, ask) = ask_of(started_in(&wt).on_line(&v.to_string()));
+        assert_eq!(ask.kind, RequestKind::Permission);
+        assert!(!echo_policy(&wt).auto_allows(&ask));
     }
 
     #[test]

@@ -12,15 +12,15 @@
 //! or `sandbox: "danger-full-access"`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use herd_approvals::policy::path_inside;
 use herd_core::request::{Ask, Decision, RequestKind};
 use herd_core::state::FailureKind;
 use serde_json::{Value, json};
 
 use crate::classify;
 use crate::session::{Event, Protocol, TurnEnd};
+use crate::worktree::cwd_outside;
 
 pub const PROMPT_SUFFIX: &str = "\n\nIf you need information you do not have, end your turn with one question to the user instead of guessing.";
 
@@ -215,9 +215,9 @@ impl CodexProtocol {
                 let reason = str_at(params, "reason").map(String::from);
                 // A command run outside the worktree is never auto-approved:
                 // the policy only matches the argv prefix.
-                let outside = str_at(params, "cwd")
-                    .filter(|c| !path_inside(&self.cwd, Path::new(c)))
-                    .map(String::from);
+                let outside = params
+                    .get("cwd")
+                    .and_then(|c| cwd_outside(&self.cwd, c));
                 let ask = match (command, outside) {
                     (Some(cmd), Some(cwd)) => Ask {
                         kind: RequestKind::Permission,
@@ -246,6 +246,23 @@ impl CodexProtocol {
             "item/fileChange/requestApproval" => {
                 let item = str_at(params, "itemId").unwrap_or_default();
                 let reason = str_at(params, "reason").map(String::from);
+                // A grant of write access beyond the change itself (for the
+                // rest of the session) is never auto-approved.
+                let grant = ["grantRoot", "grant_root"]
+                    .iter()
+                    .find_map(|k| params.get(*k).filter(|g| !g.is_null()));
+                if let Some(g) = grant {
+                    let shown = g.as_str().map_or_else(|| g.to_string(), String::from);
+                    let what = reason.unwrap_or_else(|| "apply a file change".into());
+                    let ask = Ask {
+                        kind: RequestKind::Permission,
+                        summary: format!("{what} (grant write access to {shown})"),
+                        detail: params.clone(),
+                        command: None,
+                        paths: vec![],
+                    };
+                    return self.ask(id.clone(), ask, Pending::Approval(id));
+                }
                 let ask = match self.file_changes.get(item) {
                     Some(paths) => Ask {
                         kind: RequestKind::FileChange,
@@ -730,6 +747,29 @@ mod tests {
     }
 
     #[test]
+    fn non_string_cwd_is_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap();
+        let policy = cargo_policy(&wt);
+        for cwd in [json!(1), json!(["."]), json!({"path": "."}), json!(false)] {
+            let mut v = fixture("command_approval.json").remove(0);
+            v["params"]["cwd"] = cwd.clone();
+            v["params"]["command"] = json!("cargo build");
+            let (_, ask) = ask_of(started_in(&wt).on_line(&v.to_string()));
+            assert_eq!(ask.kind, RequestKind::Permission, "{cwd}");
+            assert!(ask.command.is_none(), "{cwd}");
+            assert_eq!(ask.summary, format!("cargo build (in {cwd})"));
+            assert!(!policy.auto_allows(&ask), "{cwd}");
+        }
+        // `null` is no cwd: the thread's (the worktree) applies.
+        let mut v = fixture("command_approval.json").remove(0);
+        v["params"]["cwd"] = json!(null);
+        v["params"]["command"] = json!("cargo build");
+        let (_, ask) = ask_of(started_in(&wt).on_line(&v.to_string()));
+        assert_eq!(ask.kind, RequestKind::Command);
+    }
+
+    #[test]
     fn command_inside_worktree_is_command() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path().canonicalize().unwrap().join("wt");
@@ -854,6 +894,49 @@ mod tests {
         p.on_line(&v.to_string());
         let (_, ask) = ask_of(p.on_line(&line("file_change_approval.json")));
         assert_eq!(ask.kind, RequestKind::Permission);
+    }
+
+    #[test]
+    fn file_change_with_grant_root_asks_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap();
+        let policy = herd_approvals::Policy {
+            worktree: wt.clone(),
+            auto_approve: vec!["".into(), "echo".into()],
+        };
+        let mut started_item = fixture("file_change_started.json").remove(0);
+        started_item["params"]["item"]["changes"] =
+            json!([{"path": wt.join("a.txt"), "kind": {"type": "add"}, "diff": "+a\n"}]);
+        // Without grantRoot the edit inside the worktree is auto-approved.
+        let mut p = started_in(&wt);
+        p.on_line(&started_item.to_string());
+        let (_, ask) = ask_of(p.on_line(&line("file_change_approval.json")));
+        assert_eq!(ask.kind, RequestKind::FileChange);
+        assert!(policy.auto_allows(&ask));
+        for key in ["grantRoot", "grant_root"] {
+            for root in [json!(wt.to_str().unwrap()), json!("/"), json!(1), json!({})] {
+                let mut p = started_in(&wt);
+                p.on_line(&started_item.to_string());
+                let mut v = fixture("file_change_approval.json").remove(0);
+                v["params"][key] = root.clone();
+                let (k, ask) = ask_of(p.on_line(&v.to_string()));
+                assert_eq!(ask.kind, RequestKind::Permission, "{key}={root}");
+                assert!(ask.command.is_none() && ask.paths.is_empty());
+                assert!(ask.summary.starts_with("Apply the edit"), "{}", ask.summary);
+                assert!(!policy.auto_allows(&ask), "{key}={root}");
+                assert_eq!(
+                    sent_one(p.answer(&k, &Decision::Allow)),
+                    json!({"id":1,"result":{"decision":"accept"}})
+                );
+            }
+            // A null grantRoot is no grant.
+            let mut p = started_in(&wt);
+            p.on_line(&started_item.to_string());
+            let mut v = fixture("file_change_approval.json").remove(0);
+            v["params"][key] = json!(null);
+            let (_, ask) = ask_of(p.on_line(&v.to_string()));
+            assert_eq!(ask.kind, RequestKind::FileChange, "{key}=null");
+        }
     }
 
     #[test]
