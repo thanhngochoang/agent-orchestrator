@@ -207,11 +207,11 @@ fn task_from_row(row: &SqliteRow) -> Result<TaskRecord> {
     })
 }
 
-fn task_seq(id: &TaskId) -> i64 {
+fn task_seq(id: &TaskId) -> Result<i64> {
     id.as_str()
         .strip_prefix("task-")
         .and_then(|n| n.parse().ok())
-        .expect("TaskId is validated as task-<n>")
+        .ok_or_else(|| corrupt("task id", id))
 }
 
 impl Store {
@@ -277,7 +277,7 @@ impl Store {
 
     pub async fn create_run(&self, task: &TaskId, profile: &ProfileId) -> Result<RunRecord> {
         let id = RunId::new(task, profile);
-        let seq = task_seq(task);
+        let seq = task_seq(task)?;
         let exists: Option<i64> = sqlx::query_scalar("SELECT seq FROM tasks WHERE seq = ?")
             .bind(seq)
             .fetch_optional(&self.pool)
@@ -312,7 +312,7 @@ impl Store {
         let rows = match task {
             Some(t) => {
                 sqlx::query("SELECT * FROM runs WHERE task_seq = ? ORDER BY started_ms, id")
-                    .bind(task_seq(t))
+                    .bind(task_seq(t)?)
                     .fetch_all(&self.pool)
                     .await?
             }
@@ -361,7 +361,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
-        let seq = task_seq(&current.task);
+        let seq = task_seq(&current.task)?;
         let active: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_seq = ? AND ended_ms IS NULL")
                 .bind(seq)

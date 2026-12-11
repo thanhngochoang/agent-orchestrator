@@ -89,6 +89,10 @@ impl TaskId {
         if b.is_empty() || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit) {
             return Err(err("task", s, "must look like task-<n> with n >= 1"));
         }
+        // The sequence is stored as a signed 64-bit integer downstream.
+        if n.parse::<u64>().ok().is_none_or(|v| v > i64::MAX as u64) {
+            return Err(err("task", s, "sequence number is too large"));
+        }
         Ok(Self(s.to_string()))
     }
 
@@ -158,10 +162,23 @@ mod tests {
     #[test]
     fn task_id_rejects_malformed() {
         for bad in [
-            "task-", "task-01", "task-1a", "task--1", "Task-1", "task-1/x",
+            "task-",
+            "task-01",
+            "task-1a",
+            "task--1",
+            "Task-1",
+            "task-1/x",
+            "task-99999999999999999999",
+            "task-9223372036854775808",
         ] {
             assert!(TaskId::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn task_id_accepts_i64_max() {
+        assert!(TaskId::parse("task-9223372036854775807").is_ok());
+        assert!(RunId::parse("task-99999999999999999999-a").is_err());
     }
 
     #[test]
