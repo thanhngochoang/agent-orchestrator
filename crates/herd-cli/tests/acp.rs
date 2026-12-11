@@ -238,3 +238,52 @@ async fn fan_out_mixed_kinds() {
     assert_eq!(env.received("ag").len(), 3);
     assert_eq!(env.received("cl").len(), 2);
 }
+
+/// Adds a note to `run` and waits until the supervisor took it into its channel.
+async fn deliver_note(env: &TestEnv, run: &herd_core::ids::RunId, text: &str) {
+    let store = env.store().await;
+    store.add_note(run, text, common::now_ms()).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !store.undelivered_notes(run).await.unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "note not picked up");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn note_during_question_sent_with_answer() {
+    // One turn in flight at a time: the note waits for the answer and both go
+    // in ONE session/prompt.
+    let scenario = format!(
+        "{}emit {}\nemit {}\nread\nemit {}\nemit {}\nwait-eof\n",
+        handshake(),
+        chunk("Which separator should I use?"),
+        end_turn(3),
+        chunk("done"),
+        end_turn(4)
+    );
+    let env = TestEnv::with_fake_cli("ag", "antigravity", &scenario, "");
+    let run = env.start_run("ag").await;
+    let reqs = env.wait_requests(&run, 1).await;
+    env.wait_state(&run, RunState::Waiting).await;
+    let note = herd_adapters::session::note_text("Tabs or spaces?", "tabs");
+    deliver_note(&env, &run, &note).await;
+    let store = env.store().await;
+    decide(
+        &store,
+        reqs[0].id,
+        Verdict::Answer("use ;".into()),
+        common::now_ms(),
+    )
+    .await
+    .unwrap();
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, DONE_NO_VERIFY, "{}", env.supervisor_log(&run));
+    let got = env.received("ag");
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(
+        got[3],
+        json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s1",
+            "prompt":[{"type":"text","text":format!("use ;\n\n{note}")}]}})
+    );
+}

@@ -369,3 +369,48 @@ fn local_config_values_are_toml_escaped() {
         Some("http://h/\"x\"")
     );
 }
+
+#[tokio::test]
+async fn note_during_question_sent_with_answer() {
+    // One turn in flight at a time: the note waits for the answer and both go
+    // in ONE turn/start.
+    let scenario = format!(
+        "{}emit {}\nemit {}\nread\nemit {}\nemit {}\nemit {}\nwait-eof\n",
+        handshake(),
+        agent_message("Which separator should I use?"),
+        turn_completed(),
+        json!({"id":4,"result":{"turn":{"id":"turn_2","status":"inProgress"}}}),
+        agent_message("done"),
+        json!({"method":"turn/completed","params":{"threadId":"thr_1",
+            "turn":{"id":"turn_2","items":[],"status":"completed","error":null}}}),
+    );
+    let env = TestEnv::with_fake_cli("cx", "codex", &scenario, "");
+    let run = env.start_run("cx").await;
+    let reqs = env.wait_requests(&run, 1).await;
+    env.wait_state(&run, RunState::Waiting).await;
+    let store = env.store().await;
+    let note = herd_adapters::session::note_text("Tabs or spaces?", "tabs");
+    store.add_note(&run, &note, common::now_ms()).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !store.undelivered_notes(&run).await.unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "note not picked up");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    decide(
+        &store,
+        reqs[0].id,
+        Verdict::Answer("use ;".into()),
+        common::now_ms(),
+    )
+    .await
+    .unwrap();
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, DONE_NO_VERIFY, "{}", env.supervisor_log(&run));
+    let got = env.received("cx");
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert_eq!(
+        got[4],
+        json!({"id":4,"method":"turn/start","params":{"threadId":"thr_1",
+            "input":[{"type":"text","text":format!("use ;\n\n{note}")}]}})
+    );
+}

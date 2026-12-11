@@ -212,8 +212,12 @@ async fn recv_note(notes: &mut Option<mpsc::Receiver<String>>) -> Option<String>
 ///   a turn ends `ok`, sent joined as ONE user message (starting one new turn;
 ///   that turn end is neither final nor asked about). A turn that is not `ok`
 ///   ends the drive without sending them. While an end-of-turn question is
-///   pending the agent is idle, so a note is sent at once. A closed channel just
-///   stops note delivery.
+///   pending the agent is idle: for a non-server protocol (claude) a note is
+///   sent at once; a server protocol ([`Protocol::is_server`]) never has more
+///   than one turn in flight, so its notes are buffered and sent with an
+///   `Answer` in ONE user message (the answer, a blank line, then the notes
+///   joined as above); a question that is not answered ends the drive and
+///   drops them. A closed channel just stops note delivery.
 /// - `on_sent` gets each written line after [`Protocol::redact`].
 /// - Before returning, stdin is shut down (closed) deterministically.
 #[allow(clippy::too_many_arguments)]
@@ -236,6 +240,7 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
         return Outcome::EndOfOutput;
     }
 
+    let server = out.call(|p| p.is_server());
     let mut tasks = JoinSet::new();
     // Events decoded from a line but not handled yet.
     let mut queue: VecDeque<Event> = VecDeque::new();
@@ -301,6 +306,8 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
                 tokio::select! {
                     d = &mut decide => break d,
                     note = recv_note(&mut notes) => match note {
+                        // A server takes one turn at a time: the note goes with the answer.
+                        Some(text) if server => pending_notes.push(text),
                         Some(text) => {
                             let _ = out.send(out.call(|p| p.user_message(&text))).await;
                         }
@@ -314,7 +321,18 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
             }
         };
         match decision {
-            Decision::Answer { text } => {
+            Decision::Answer { mut text } => {
+                if server {
+                    if let Some(rx) = notes.as_mut() {
+                        while let Ok(n) = rx.try_recv() {
+                            pending_notes.push(n);
+                        }
+                    }
+                    if !pending_notes.is_empty() {
+                        text = format!("{text}\n\n{}", pending_notes.join("\n\n"));
+                        pending_notes.clear();
+                    }
+                }
                 if out.send(out.call(|p| p.user_message(&text))).await.is_err() {
                     break Outcome::EndOfOutput;
                 }
