@@ -47,13 +47,24 @@ fn kill_all_recorded(db: PathBuf) {
             let Ok(runs) = store.list_runs(None).await else {
                 return;
             };
+            // Some tests record this very process (or its group) as a stand-in
+            // for a reused pid; never signal ourselves, init, or "all processes".
+            let me = std::process::id() as i32;
+            // SAFETY: getpgrp has no preconditions.
+            let my_group = unsafe { libc::getpgrp() };
             for r in runs {
                 // SAFETY: plain signal delivery to pids recorded by our own children.
                 unsafe {
-                    if let Some(p) = r.supervisor_pid {
+                    if let Some(p) = r.supervisor_pid
+                        && p > 1
+                        && p != me
+                    {
                         libc::kill(p, libc::SIGKILL);
                     }
-                    if let Some(pg) = r.agent_pgid {
+                    if let Some(pg) = r.agent_pgid
+                        && pg > 1
+                        && pg != my_group
+                    {
                         libc::kill(-pg, libc::SIGKILL);
                     }
                 }

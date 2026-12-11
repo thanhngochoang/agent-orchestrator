@@ -129,7 +129,15 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
     for p in &profiles {
         let run = store.create_run(&task, p).await?;
         match spawn_supervisor(paths, &run.id) {
-            Ok(_) => {
+            Ok(pid) => {
+                // Record the pid now (the supervisor writes the same value) so a
+                // supervisor that dies before registering is detected sooner.
+                // Best effort: the supervisor records it itself as well.
+                if let Ok(pid) = i32::try_from(pid) {
+                    let _ = store
+                        .set_supervisor(&run.id, pid, crate::boot::current_boot_id())
+                        .await;
+                }
                 let _ = writeln!(out, "  {} ({p})", run.id);
             }
             Err(e) => {

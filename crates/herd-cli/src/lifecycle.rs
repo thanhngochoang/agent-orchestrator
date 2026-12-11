@@ -45,26 +45,50 @@ fn signal_group(pgid: i32, sig: libc::c_int) {
     }
 }
 
+/// Whether a process group still exists (EPERM: exists, not ours).
+fn group_exists(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes for existence.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// The run's recorded pid/pgid belong to an earlier boot: its supervisor and
+/// agent are certainly gone, and the numbers may now name unrelated
+/// processes, so they must never be signalled or probed.
+fn from_previous_boot(r: &RunRecord) -> bool {
+    crate::boot::is_previous_boot(r.boot_id.as_deref())
+}
+
 /// Last sign of life: the heartbeat, or the start time before the first one.
 fn last_seen_ms(r: &RunRecord) -> i64 {
     r.heartbeat_ms.unwrap_or(r.started_ms)
 }
 
-/// True when the run's supervisor has not been seen for 30 s and is gone.
-/// A run whose supervisor never registered a pid counts as gone.
+/// True when the run's processes were recorded in an earlier boot, or its
+/// supervisor has not been seen for 30 s and is gone. A run whose supervisor
+/// never registered a pid counts as gone.
 fn supervisor_lost(r: &RunRecord, now_ms: i64) -> bool {
-    now_ms - last_seen_ms(r) > STALE_MS && !r.supervisor_pid.is_some_and(pid_alive)
+    from_previous_boot(r)
+        || (now_ms - last_seen_ms(r) > STALE_MS && !r.supervisor_pid.is_some_and(pid_alive))
 }
 
 /// Marks runs whose supervisor died as `Failed(SupervisorLost)` and kills the
-/// agent process group they left behind. Returns the runs it marked.
+/// agent process group they left behind (never for a run from an earlier
+/// boot: that group is gone and its number may be reused). Returns the runs
+/// it marked.
 pub async fn reap_stale(store: &Store, now_ms: i64) -> Result<Vec<RunId>> {
     let mut reaped = Vec::new();
     for r in store.list_runs(None).await? {
         if r.state.is_terminal() || !supervisor_lost(&r, now_ms) {
             continue;
         }
-        if let Some(pg) = r.agent_pgid {
+        if !from_previous_boot(&r)
+            && let Some(pg) = r.agent_pgid
+            && group_exists(pg)
+        {
             signal_group(pg, libc::SIGKILL);
         }
         match store
@@ -117,7 +141,8 @@ async fn wait_terminal(
 
 /// Aborts the task's non-terminal runs (optionally only one profile's):
 /// SIGTERM to each agent group, SIGKILL after 10 s. The supervisor records
-/// `Aborted`; worktree and branch are kept.
+/// `Aborted`; worktree and branch are kept. A run from an earlier boot has
+/// nothing left to signal and is marked `Aborted` directly.
 pub async fn abort_runs(
     store: &Store,
     task: &TaskId,
@@ -139,21 +164,38 @@ pub async fn abort_runs(
     }
 
     let ids: Vec<RunId> = runs.iter().map(|r| r.id.clone()).collect();
+    let mut live = Vec::new();
     for r in &runs {
         store.request_abort(&r.id).await?;
+        if from_previous_boot(r) {
+            // Nothing can record the abort for it; a lost race with a run that
+            // just ended is fine.
+            if let Err(e) = store.set_run_state(&r.id, &RunState::Aborted).await
+                && !store
+                    .get_run(&r.id)
+                    .await?
+                    .is_some_and(|c| c.state.is_terminal())
+            {
+                return Err(e).with_context(|| format!("cannot mark {} as aborted", r.id));
+            }
+            continue;
+        }
         if let Some(pg) = r.agent_pgid {
             signal_group(pg, libc::SIGTERM);
         }
+        live.push(r);
     }
-    let mut termed: Vec<RunId> = runs
+    let mut termed: Vec<RunId> = live
         .iter()
         .filter(|r| r.agent_pgid.is_some())
         .map(|r| r.id.clone())
         .collect();
+    let live: Vec<RunId> = live.iter().map(|r| r.id.clone()).collect();
 
     // Phase 1: wait for graceful exit; catch agents that spawned after our first look.
-    let pending = wait_terminal(store, ids.clone(), Instant::now() + TERM_GRACE, |r| {
-        if let Some(pg) = r.agent_pgid
+    let pending = wait_terminal(store, live, Instant::now() + TERM_GRACE, |r| {
+        if !from_previous_boot(r)
+            && let Some(pg) = r.agent_pgid
             && !termed.contains(&r.id)
         {
             signal_group(pg, libc::SIGTERM);
@@ -165,13 +207,16 @@ pub async fn abort_runs(
     // Phase 2: escalate.
     for id in &pending {
         if let Some(r) = store.get_run(id).await?
+            && !from_previous_boot(&r)
             && let Some(pg) = r.agent_pgid
         {
             signal_group(pg, libc::SIGKILL);
         }
     }
     let pending = wait_terminal(store, pending, Instant::now() + KILL_GRACE, |r| {
-        if let Some(pg) = r.agent_pgid {
+        if !from_previous_boot(r)
+            && let Some(pg) = r.agent_pgid
+        {
             signal_group(pg, libc::SIGKILL);
         }
     })
@@ -183,7 +228,7 @@ pub async fn abort_runs(
         let Some(r) = store.get_run(&id).await? else {
             continue;
         };
-        let dead = !r.supervisor_pid.is_some_and(pid_alive);
+        let dead = from_previous_boot(&r) || !r.supervisor_pid.is_some_and(pid_alive);
         if dead && store.set_run_state(&id, &RunState::Aborted).await.is_ok() {
             continue;
         }

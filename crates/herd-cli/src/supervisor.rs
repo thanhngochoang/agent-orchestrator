@@ -141,7 +141,9 @@ pub async fn supervise(paths: &HerdPaths, run: &RunId) -> Result<()> {
         .map_or(DRAIN_GRACE, Duration::from_millis);
 
     let started = async {
-        store.set_processes(run, my_pid, None).await?;
+        store
+            .set_supervisor(run, my_pid, crate::boot::current_boot_id())
+            .await?;
         start_agent(paths, &store, &rec, &dir).await
     };
     let started = match started.await {
@@ -271,7 +273,12 @@ async fn start_agent(
 
     let recorded = async {
         store
-            .set_processes(&rec.id, std::process::id() as i32, Some(pgid))
+            .set_processes(
+                &rec.id,
+                std::process::id() as i32,
+                Some(pgid),
+                crate::boot::current_boot_id(),
+            )
             .await?;
         store.set_run_state(&rec.id, &RunState::Running).await
     };

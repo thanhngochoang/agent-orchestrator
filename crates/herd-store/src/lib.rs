@@ -40,6 +40,9 @@ pub struct RunRecord {
     pub base_commit: Option<String>,
     pub supervisor_pid: Option<i32>,
     pub agent_pgid: Option<i32>,
+    /// Boot identity recorded with `supervisor_pid` / `agent_pgid`; those are
+    /// meaningless (possibly reused) once the machine has rebooted.
+    pub boot_id: Option<String>,
     pub heartbeat_ms: Option<i64>,
     pub abort_requested: bool,
     pub exit_code: Option<i32>,
@@ -186,6 +189,7 @@ fn run_from_row(row: &SqliteRow) -> Result<RunRecord> {
         base_commit: row.try_get("base_commit")?,
         supervisor_pid: row.try_get("supervisor_pid")?,
         agent_pgid: row.try_get("agent_pgid")?,
+        boot_id: row.try_get("boot_id")?,
         heartbeat_ms: row.try_get("heartbeat_ms")?,
         abort_requested: row.try_get::<i64, _>("abort_requested")? != 0,
         exit_code: row.try_get("exit_code")?,
@@ -218,8 +222,11 @@ impl Store {
     pub async fn open(db_path: &Path) -> Result<Store> {
         // Several processes may open a brand-new database at the same moment:
         // switching to WAL and running migrations can transiently fail with
-        // "database is locked" or "already exists". Retry; once the winner has
-        // finished, the loser's migrate run is a no-op.
+        // "database is locked", "already exists" or (for ALTER TABLE ADD COLUMN)
+        // "duplicate column name": sqlx takes no lock around SQLite migrations.
+        // Each migration runs in its own transaction, so the loser's attempt
+        // rolls back; retry, and once the winner has finished the loser's migrate
+        // run is a no-op.
         let mut attempt = 0u32;
         loop {
             match Self::try_open(db_path).await {
@@ -237,7 +244,10 @@ impl Store {
     fn is_open_race(e: &StoreError) -> bool {
         let msg = e.to_string();
         matches!(e, StoreError::Db(_) | StoreError::Migrate(_))
-            && (msg.contains("locked") || msg.contains("busy") || msg.contains("already exists"))
+            && (msg.contains("locked")
+                || msg.contains("busy")
+                || msg.contains("already exists")
+                || msg.contains("duplicate column name"))
     }
 
     async fn try_open(db_path: &Path) -> Result<Store> {
@@ -420,15 +430,35 @@ impl Store {
         self.update_run(id, q).await
     }
 
+    /// Records the supervisor and agent process group, with the boot they belong to.
     pub async fn set_processes(
         &self,
         id: &RunId,
         supervisor_pid: i32,
         agent_pgid: Option<i32>,
+        boot_id: Option<&str>,
     ) -> Result<()> {
-        let q = sqlx::query("UPDATE runs SET supervisor_pid = ?, agent_pgid = ? WHERE id = ?")
+        let q = sqlx::query(
+            "UPDATE runs SET supervisor_pid = ?, agent_pgid = ?, boot_id = ? WHERE id = ?",
+        )
+        .bind(supervisor_pid)
+        .bind(agent_pgid)
+        .bind(boot_id.map(str::to_owned))
+        .bind(id.as_str().to_owned());
+        self.update_run(id, q).await
+    }
+
+    /// Records only the supervisor pid (and its boot); leaves `agent_pgid` alone,
+    /// so the spawning CLI and the supervisor itself may both write it.
+    pub async fn set_supervisor(
+        &self,
+        id: &RunId,
+        supervisor_pid: i32,
+        boot_id: Option<&str>,
+    ) -> Result<()> {
+        let q = sqlx::query("UPDATE runs SET supervisor_pid = ?, boot_id = ? WHERE id = ?")
             .bind(supervisor_pid)
-            .bind(agent_pgid)
+            .bind(boot_id.map(str::to_owned))
             .bind(id.as_str().to_owned());
         self.update_run(id, q).await
     }

@@ -132,7 +132,15 @@ async fn misc_setters_and_not_found() {
     s.set_worktree(&r.id, std::path::Path::new("/w/t"), "herd/task-1/a", "abc")
         .await
         .unwrap();
-    s.set_processes(&r.id, 42, Some(43)).await.unwrap();
+    s.set_supervisor(&r.id, 41, Some("boot-a")).await.unwrap();
+    let g = s.get_run(&r.id).await.unwrap().unwrap();
+    assert_eq!((g.supervisor_pid, g.agent_pgid), (Some(41), None));
+    assert_eq!(g.boot_id.as_deref(), Some("boot-a"));
+    s.set_processes(&r.id, 42, Some(43), Some("boot-b"))
+        .await
+        .unwrap();
+    // Re-recording the supervisor never clears the agent group.
+    s.set_supervisor(&r.id, 42, Some("boot-b")).await.unwrap();
     s.request_abort(&r.id).await.unwrap();
     s.set_exit_code(&r.id, Some(3)).await.unwrap();
     let g = s.get_run(&r.id).await.unwrap().unwrap();
@@ -140,6 +148,7 @@ async fn misc_setters_and_not_found() {
     assert_eq!(g.branch.as_deref(), Some("herd/task-1/a"));
     assert_eq!(g.base_commit.as_deref(), Some("abc"));
     assert_eq!((g.supervisor_pid, g.agent_pgid), (Some(42), Some(43)));
+    assert_eq!(g.boot_id.as_deref(), Some("boot-b"));
     assert!(g.abort_requested);
     assert_eq!(g.exit_code, Some(3));
     assert_eq!(s.list_runs(Some(&t)).await.unwrap().len(), 1);

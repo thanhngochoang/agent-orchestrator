@@ -292,3 +292,89 @@ async fn clean_removes_aborted_worktrees_only() {
         .success()
         .stdout(contains("removed 0 worktree"));
 }
+
+/// An unrelated process in its own group, standing in for whatever reused a
+/// recorded pid/pgid after a reboot. Killed on drop.
+struct Bystander(std::process::Child);
+
+impl Bystander {
+    fn spawn() -> Self {
+        use std::os::unix::process::CommandExt;
+        Self(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+    fn pgid(&self) -> i32 {
+        self.0.id() as i32
+    }
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Bystander {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Records a run as if its supervisor and agent ran in an earlier boot whose
+/// pid and pgid now belong to live, unrelated processes.
+async fn record_previous_boot(env: &TestEnv, run: &herd_core::ids::RunId, pgid: i32) {
+    let store = env.store().await;
+    store
+        .set_processes(
+            run,
+            std::process::id() as i32,
+            Some(pgid),
+            Some("boot-that-is-not-this-one"),
+        )
+        .await
+        .unwrap();
+    // Fresh heartbeat and a live supervisor pid: only the boot id says it is dead.
+    store.heartbeat(run, now_ms()).await.unwrap();
+}
+
+#[tokio::test]
+async fn run_from_previous_boot_is_reaped_without_signalling() {
+    let env = TestEnv::with_exec_profile("e", &["sleep", "60"]);
+    let run = env.new_run("e").await;
+    let mut bystander = Bystander::spawn();
+    record_previous_boot(&env, &run, bystander.pgid()).await;
+    let store = env.store().await;
+    assert_eq!(reap_stale(&store, now_ms()).await.unwrap(), vec![run.clone()]);
+    assert_eq!(
+        store.get_run(&run).await.unwrap().unwrap().state,
+        RunState::Failed(FailureKind::SupervisorLost)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(bystander.alive(), "a reused pgid from a previous boot was signalled");
+}
+
+#[tokio::test]
+async fn abort_of_run_from_previous_boot_marks_aborted_without_signalling() {
+    let env = TestEnv::with_exec_profile("e", &["sleep", "60"]);
+    let run = env.new_run("e").await;
+    let mut bystander = Bystander::spawn();
+    record_previous_boot(&env, &run, bystander.pgid()).await;
+    let t0 = Instant::now();
+    env.herd(["abort", "task-1"]).assert().success();
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(
+        env.store()
+            .await
+            .get_run(&run)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        RunState::Aborted
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(bystander.alive(), "a reused pgid from a previous boot was signalled");
+}

@@ -1,3 +1,4 @@
+pub mod boot;
 pub mod check;
 pub mod lifecycle;
 pub mod paths;
