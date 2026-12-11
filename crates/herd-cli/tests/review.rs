@@ -214,3 +214,27 @@ async fn pick_while_running_is_refused() {
         .stderr(contains("wait until all runs finish"));
     env.kill_runs().await;
 }
+
+#[tokio::test]
+async fn pick_gates_on_db_state_not_verify_json() {
+    let env = ready_env(VERIFY_FALSE, &[("e", "echo 1 > x")]).await;
+    std::fs::remove_file(run_dir(&env, "e").join("verify.json")).unwrap();
+    env.herd(["pick", "task-1", "e"])
+        .assert()
+        .failure()
+        .stderr(contains("--force"));
+}
+
+#[tokio::test]
+async fn run_dir_strings_are_sanitised() {
+    let env = ready_env("", &[("e", "true")]).await;
+    let dir = run_dir(&env, "e");
+    std::fs::remove_file(dir.join("diff.patch")).ok();
+    std::fs::write(dir.join("diff.error"), "bad\x1b[31mred\n").unwrap();
+    env.herd(["diff", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains("\x1b").not());
+    let cmds = vec!["echo \x1b[2J".to_string()];
+    assert!(!render_compare(&cmds, &[]).contains('\x1b'));
+}

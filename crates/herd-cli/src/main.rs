@@ -249,7 +249,8 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Diff { task, agent } => {
             use std::io::Write as _;
             let bytes = block_on(review::diff(&paths()?, &task, agent.as_deref()))?;
-            match std::io::stdout().lock().write_all(&bytes) {
+            let mut out = std::io::stdout().lock();
+            match out.write_all(&bytes).and_then(|()| out.flush()) {
                 Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
                 _ => Ok(0),
             }

@@ -11,6 +11,7 @@ use herd_core::state::{FailureKind, RunState, TaskState};
 use herd_store::{RunRecord, Store};
 use herd_verify::{CommandStatus, VerifyReport};
 
+use crate::inbox::sanitise;
 use crate::lifecycle::now_ms;
 use crate::paths::HerdPaths;
 use crate::supervisor::{DIFF_ERROR, VERIFY_JSON};
@@ -75,7 +76,7 @@ pub fn render_compare(commands: &[String], rows: &[CompareRow]) -> String {
     if !commands.is_empty() {
         out.push('\n');
         for (i, c) in commands.iter().enumerate() {
-            let _ = writeln!(out, "#{}  {c}", i + 1);
+            let _ = writeln!(out, "#{}  {}", i + 1, sanitise(c));
         }
     }
     out
@@ -213,7 +214,7 @@ pub async fn diff(paths: &HerdPaths, task: &str, agent: Option<&str>) -> Result<
         Ok(p) => Ok(p),
         Err(_) => {
             let why = std::fs::read_to_string(dir.join(DIFF_ERROR))
-                .map(|e| format!(": {}", e.trim()))
+                .map(|e| format!(": {}", sanitise(e.trim())))
                 .unwrap_or_default();
             bail!("no diff for {}{why}", run.id)
         }
@@ -245,8 +246,13 @@ pub async fn pick(paths: &HerdPaths, task: &str, agent: &str, force: bool) -> Re
             state_cell(&run.state)
         );
     }
-    let report = herd_verify::read_report(&paths.runs.join(run.id.as_str()).join(VERIFY_JSON));
-    if report.is_some_and(|r| r.passed == Some(false)) && !force {
+    // The DB state is authoritative; verify.json is display-only.
+    if run.state
+        == (RunState::Done {
+            verify_passed: Some(false),
+        })
+        && !force
+    {
         bail!(
             "verify failed for {}; pass --force to pick it anyway",
             run.id

@@ -74,7 +74,7 @@ pub async fn decide(store: &Store, id: i64, v: Verdict, now_ms: i64) -> Result<(
 /// Makes agent-controlled text safe to print on the user's terminal: `\n` becomes
 /// `⏎`, every other control character (`\r`, `\t`, ESC, ...) becomes U+FFFD so it
 /// cannot move the cursor or hide text. Done before truncating.
-fn sanitise(s: &str) -> String {
+pub(crate) fn sanitise(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '\n' => '⏎',
