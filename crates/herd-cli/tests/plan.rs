@@ -315,7 +315,9 @@ fn planner_profile_kind_checked() {
     env.herd(["plan", "Add CSV", "--agent", "x"])
         .assert()
         .failure()
-        .stderr(contains("planner profile x must be of kind claude or exec"));
+        .stderr(contains(
+            "planner profile x: kind \"codex\" adapter not implemented yet",
+        ));
 }
 
 #[test]

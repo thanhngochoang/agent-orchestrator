@@ -122,7 +122,7 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
         };
         if !profile.kind.is_runnable() {
             bail!(
-                "profile \"{id}\": kind \"{}\" adapter not implemented until M3",
+                "profile \"{id}\": kind \"{}\" adapter not implemented yet",
                 kind_str(profile.kind)
             );
         }

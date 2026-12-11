@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use herd_adapters::acp::{self, AcpProtocol};
 use herd_adapters::classify;
 use herd_adapters::claude::{self, ClaudeProtocol};
 use herd_adapters::session::{self, DriveOptions, Outcome, Protocol};
@@ -30,14 +31,22 @@ const DEFAULT_COOLDOWN_SECS: u64 = 3600;
 /// `worktree` with the allow-listed `env`, its own process group, and all
 /// three stdio streams piped. `env` must already hold `HERD_RUN_ID` and the
 /// [`profile_env`] entries (and never `HERD_PROMPT`).
+///
+/// - claude: `claude <claude::argv>`;
+/// - antigravity: `agy acp`.
 pub(crate) fn command(
     profile: &ProfileConfig,
     worktree: &Path,
     env: Vec<(String, String)>,
 ) -> Command {
-    let binary = profile.binary.clone().unwrap_or_else(|| "claude".into());
+    let (default_bin, args) = match profile.kind {
+        ProfileKind::Claude => ("claude", claude::argv(profile.model.as_deref())),
+        ProfileKind::Antigravity => ("agy", acp::argv()),
+        k => unreachable!("no command for kind {k:?}: checked by start_agent"),
+    };
+    let binary = profile.binary.clone().unwrap_or_else(|| default_bin.into());
     let mut cmd = Command::new(binary);
-    cmd.args(claude::argv(profile.model.as_deref()))
+    cmd.args(args)
         .current_dir(worktree)
         .env_clear()
         .envs(env)
@@ -48,7 +57,8 @@ pub(crate) fn command(
     cmd
 }
 
-/// The profile-specific env of a driven profile (claude: `CLAUDE_CONFIG_DIR`).
+/// The profile-specific env of a driven profile (claude: `CLAUDE_CONFIG_DIR`;
+/// antigravity: nothing, agy uses the OS user's own config).
 pub(crate) fn profile_env(
     id: &ProfileId,
     profile: &ProfileConfig,
@@ -64,8 +74,18 @@ pub(crate) fn profile_env(
                 dir.to_string_lossy().into_owned(),
             )])
         }
+        ProfileKind::Antigravity => Ok(Vec::new()),
         _ => Ok(Vec::new()),
     }
+}
+
+/// herd's MCP server for one agy run. The token lives only inside `server`
+/// (and the store); never print or log it.
+pub(crate) struct McpSetup {
+    /// The `session/new` entry ([`acp::mcp_server`]).
+    pub server: serde_json::Value,
+    /// `herd-<nonce>`.
+    pub name: String,
 }
 
 /// What the supervisor needs to drive one agent process.
@@ -75,6 +95,8 @@ pub(crate) struct AgentDriver {
     pub prompt: String,
     pub policy: Policy,
     pub approval_timeout: Duration,
+    /// Set for antigravity runs.
+    pub mcp: Option<McpSetup>,
 }
 
 /// Runs [`session::drive`] with the kind's protocol in its own task with a
@@ -93,30 +115,50 @@ pub(crate) fn spawn_drive(
     let note: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
         let _ = herd_log.record("herd", line);
     });
+    let AgentDriver {
+        kind,
+        stdin,
+        prompt,
+        policy,
+        approval_timeout,
+        mcp,
+    } = driver;
+    let worktree = policy.worktree.clone();
     let broker = Arc::new(StoreBroker::new(
         store.clone(),
         run.clone(),
-        driver.policy,
-        driver.approval_timeout,
+        policy,
+        approval_timeout,
         note,
     ));
-    let (proto, suffix) = match driver.kind {
-        ProfileKind::Claude => (ClaudeProtocol::new(), claude::PROMPT_SUFFIX),
-        k => unreachable!("no protocol for kind {k:?}: checked by start_agent"),
-    };
-    let prompt = format!("{}{suffix}", driver.prompt);
-    spawn_protocol(
-        proto,
-        prompt,
-        driver.stdin,
-        broker,
-        lines,
-        notes,
-        transcript,
-    )
+    match (kind, mcp) {
+        (ProfileKind::Claude, _) => spawn_protocol(
+            kind,
+            ClaudeProtocol::new(),
+            format!("{prompt}{}", claude::PROMPT_SUFFIX),
+            stdin,
+            broker,
+            lines,
+            notes,
+            transcript,
+        ),
+        (ProfileKind::Antigravity, Some(mcp)) => spawn_protocol(
+            kind,
+            AcpProtocol::new(worktree, mcp.server, mcp.name),
+            format!("{prompt}{}", acp::PROMPT_SUFFIX),
+            stdin,
+            broker,
+            lines,
+            notes,
+            transcript,
+        ),
+        (k, _) => unreachable!("no protocol for kind {k:?}: checked by start_agent"),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_protocol<P: Protocol>(
+    kind: ProfileKind,
     proto: P,
     prompt: String,
     stdin: ChildStdin,
@@ -125,6 +167,8 @@ fn spawn_protocol<P: Protocol>(
     notes: mpsc::Receiver<String>,
     transcript: &Transcript,
 ) -> JoinHandle<Outcome> {
+    // The supervisor's verdict uses the kind; it must agree with the protocol.
+    debug_assert_eq!(kind.is_server(), proto.is_server(), "{kind:?}");
     let sent = transcript.clone();
     tokio::spawn(async move {
         session::drive(

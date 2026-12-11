@@ -43,7 +43,10 @@ pub async fn plan_command(paths: &HerdPaths, goal: &str, agent: Option<&str>) ->
         bail!("unknown profile '{id}' (see `herd profile list`)");
     };
     if !profile.kind.is_runnable() {
-        bail!("planner profile {id} must be of kind claude or exec");
+        bail!(
+            "planner profile {id}: kind \"{}\" adapter not implemented yet",
+            profile.kind.as_str()
+        );
     }
     require_main_commit(paths, &cfg)?;
     warn_unignored_worktree_root(&cfg);

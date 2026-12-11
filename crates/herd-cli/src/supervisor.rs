@@ -293,7 +293,7 @@ async fn start_agent(
         .ok_or_else(|| anyhow!("profile \"{id}\" is not defined in herd.toml"))?;
     if !profile.kind.is_runnable() {
         bail!(
-            "profile \"{id}\": kind \"{}\" adapter not implemented until M3",
+            "profile \"{id}\": kind \"{}\" adapter not implemented yet",
             kind_str(profile.kind)
         );
     }
@@ -331,6 +331,24 @@ async fn start_agent(
             &worktree.base_commit,
         )
         .await?;
+
+    // agy: herd's own MCP server (`ask_user`) under a per-run name, with a
+    // per-run token that only that server and the store ever see.
+    let mcp = match profile.kind {
+        ProfileKind::Antigravity => {
+            let token = crate::mcp::new_token();
+            store.set_mcp_token(&rec.id, &token).await?;
+            let name = format!("herd-{}", crate::mcp::new_nonce());
+            let exe = std::env::current_exe().context("cannot find the herd binary")?;
+            let server =
+                herd_adapters::acp::mcp_server(&name, &exe, rec.id.as_str(), &paths.repo, &token);
+            Some((agent_run::McpSetup { server, name }, token))
+        }
+        _ => None,
+    };
+    // Never written to the transcript or supervisor.log.
+    let secrets: Vec<String> = mcp.iter().map(|(_, t)| t.clone()).collect();
+    let mcp = mcp.map(|(m, _)| m);
 
     let run_id = ("HERD_RUN_ID".to_string(), rec.id.to_string());
     let mut cmd = match (exec_argv, driven_env) {
@@ -409,13 +427,14 @@ async fn start_agent(
                 auto_approve: profile.auto_approve.clone(),
             },
             approval_timeout: cfg.project.approval_timeout,
+            mcp,
         }),
     };
     Ok(Some(Started {
         child,
         pgid,
         worktree,
-        transcript: Transcript(Arc::new(Mutex::new(transcript))),
+        transcript: Transcript::new(transcript, secrets),
         commit_message: format!("herd: {} ({}, {})", task.title, rec.task, id),
         verify: task_verify(&task, &cfg.verify),
         driver,
@@ -455,19 +474,38 @@ struct TranscriptLine<'a> {
 
 /// `transcript.jsonl`, shared by the output pumps, the agent driver and the
 /// broker. Each record is written with a single `write_all` under the lock,
-/// so records never interleave.
+/// so records never interleave. Every `secrets` value (the run's MCP token)
+/// is replaced with `<redacted>` in whatever is recorded.
 #[derive(Clone)]
-pub(crate) struct Transcript(Arc<Mutex<File>>);
+pub(crate) struct Transcript {
+    file: Arc<Mutex<File>>,
+    secrets: Arc<Vec<String>>,
+}
 
 impl Transcript {
+    pub(crate) fn new(file: File, secrets: Vec<String>) -> Self {
+        Transcript {
+            file: Arc::new(Mutex::new(file)),
+            secrets: Arc::new(secrets.into_iter().filter(|s| !s.is_empty()).collect()),
+        }
+    }
+
+    /// `text` with every secret replaced by `<redacted>`.
+    pub(crate) fn scrub(&self, text: &str) -> String {
+        self.secrets
+            .iter()
+            .fold(text.to_string(), |t, s| t.replace(s.as_str(), "<redacted>"))
+    }
+
     pub(crate) fn record(&self, stream: &str, line: &str) -> io::Result<()> {
+        let line = self.scrub(line);
         let mut rec = serde_json::to_vec(&TranscriptLine {
             t_ms: now_ms(),
             stream,
-            line,
+            line: &line,
         })?;
         rec.push(b'\n');
-        self.0
+        self.file
             .lock()
             .map_err(|_| io::Error::other("transcript lock poisoned"))?
             .write_all(&rec)
@@ -698,7 +736,7 @@ async fn monitor(
         log.line(format_args!(
             "agent stderr (last {} bytes):\n{}",
             stderr_tail.len(),
-            String::from_utf8_lossy(&stderr_tail).trim_end()
+            transcript.scrub(String::from_utf8_lossy(&stderr_tail).trim_end())
         ));
     }
 

@@ -77,8 +77,8 @@ async fn claude_gets_allow_listed_env_without_prompt() {
     // Replace the fake with one that also dumps its env.
     let bin = env.root().join("fake-claude");
     let script = common::fake_claude_script().replacen(
-        ": > \"$CLAUDE_CONFIG_DIR/argv.txt\"",
-        "env > \"$CLAUDE_CONFIG_DIR/env.txt\"\n: > \"$CLAUDE_CONFIG_DIR/argv.txt\"",
+        ": > \"$D/argv.txt\"",
+        "env > \"$D/env.txt\"\n: > \"$D/argv.txt\"",
         1,
     );
     common::write_executable(&bin, &script);

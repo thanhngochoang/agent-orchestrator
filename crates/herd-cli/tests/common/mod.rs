@@ -277,11 +277,34 @@ impl TestEnv {
     }
 }
 
-/// Fake `claude` CLI driven by `$CLAUDE_CONFIG_DIR/scenario` (read on fd 3,
-/// so `read` consumes the process's stdin). Commands: `emit <json>`, `read`
-/// (one stdin line appended to `received.jsonl`), `sleep <s>`,
-/// `stderr <text>`, `exit <n>`, `wait-eof`, `sh <command line>` (run with
-/// `sh -c` in the agent's cwd, stdin from `/dev/null`). Argv goes to `argv.txt`.
+/// The scenario loop shared by the fake CLIs. `$D` is the fake's state dir:
+/// the scenario is read on fd 3, so `read` consumes the process's stdin.
+/// Commands: `emit <json>`, `read` (one stdin line appended to
+/// `received.jsonl`), `sleep <s>`, `stderr <text>`, `exit <n>`, `wait-eof`,
+/// `sh <command line>` (run with `sh -c` in the agent's cwd, stdin from
+/// `/dev/null`). Argv goes to `argv.txt`, the cwd to `cwd.txt`.
+const FAKE_CLI_LOOP: &str = r#"pwd > "$D/cwd.txt"
+: > "$D/argv.txt"
+for a in "$@"; do printf '%s\n' "$a" >> "$D/argv.txt"; done
+exec 3< "$D/scenario"
+while IFS= read -r line <&3; do
+  cmd=${line%% *}
+  arg=${line#* }
+  case "$cmd" in
+    emit) printf '%s\n' "$arg" ;;
+    read) IFS= read -r got; printf '%s\n' "$got" >> "$D/received.jsonl" ;;
+    sleep) sleep "$arg" ;;
+    stderr) printf '%s\n' "$arg" >&2 ;;
+    exit) exit "$arg" ;;
+    wait-eof) cat > /dev/null ;;
+    sh) sh -c "$arg" < /dev/null ;;
+  esac
+done
+exit 0
+"#;
+
+/// Fake `claude` CLI driven by `$CLAUDE_CONFIG_DIR/scenario` (see
+/// [`FAKE_CLI_LOOP`] for the commands).
 pub fn fake_claude_script() -> String {
     format!(
         r#"#!/bin/sh
@@ -291,26 +314,24 @@ case "$1" in
 {help}HERD_FAKE_HELP_EOF
     exit 0 ;;
 esac
-pwd > "$CLAUDE_CONFIG_DIR/cwd.txt"
-: > "$CLAUDE_CONFIG_DIR/argv.txt"
-for a in "$@"; do printf '%s\n' "$a" >> "$CLAUDE_CONFIG_DIR/argv.txt"; done
-exec 3< "$CLAUDE_CONFIG_DIR/scenario"
-while IFS= read -r line <&3; do
-  cmd=${{line%% *}}
-  arg=${{line#* }}
-  case "$cmd" in
-    emit) printf '%s\n' "$arg" ;;
-    read) IFS= read -r got; printf '%s\n' "$got" >> "$CLAUDE_CONFIG_DIR/received.jsonl" ;;
-    sleep) sleep "$arg" ;;
-    stderr) printf '%s\n' "$arg" >&2 ;;
-    exit) exit "$arg" ;;
-    wait-eof) cat > /dev/null ;;
-    sh) sh -c "$arg" < /dev/null ;;
-  esac
-done
-exit 0
-"#,
-        help = include_str!("../fixtures/fake-cli/claude-help.txt")
+D="$CLAUDE_CONFIG_DIR"
+{body}"#,
+        help = include_str!("../fixtures/fake-cli/claude-help.txt"),
+        body = FAKE_CLI_LOOP
+    )
+}
+
+/// Fake `agy` whose state dir `dir` is baked in (agy gets no per-profile env).
+pub fn fake_agy_script(dir: &Path) -> String {
+    let q = dir.to_str().unwrap().replace('\'', "'\\''");
+    format!(
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo '1.5.28'; exit 0 ;;
+  --help) echo 'Usage: agy [command]'; echo '  acp   Start the Agent Client Protocol server'; exit 0 ;;
+esac
+D='{q}'
+{FAKE_CLI_LOOP}"#
     )
 }
 
@@ -320,56 +341,92 @@ impl TestEnv {
         self.repo.parent().unwrap().to_path_buf()
     }
 
-    /// `config_dir` of a profile created by [`TestEnv::with_fake_claude`].
+    /// `config_dir` of a profile created by [`TestEnv::with_fake_claude`]
+    /// (the state dir of any fake CLI profile).
     pub fn claude_dir(&self, profile: &str) -> PathBuf {
         self.root().join(format!("claude-{profile}"))
     }
 
-    /// A repo with one `claude` profile backed by the fake CLI running
+    /// State dir of a fake CLI profile (`config_dir` for `claude`).
+    pub fn cli_dir(&self, profile: &str) -> PathBuf {
+        self.claude_dir(profile)
+    }
+
+    /// Sets up the fake CLI of `kind` (`"claude"` or `"antigravity"`) for
+    /// `profile` running `scenario`, and returns its `herd.toml` table.
+    fn fake_profile_toml(&self, profile: &str, kind: &str, scenario: &str) -> String {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = self.cli_dir(profile);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        std::fs::write(dir.join("scenario"), scenario).unwrap();
+        let q = |p: &Path| toml_edit::Value::from(p.to_str().unwrap()).to_string();
+        match kind {
+            "claude" => {
+                let bin = self.root().join("fake-claude");
+                if !bin.exists() {
+                    write_executable(&bin, &fake_claude_script());
+                }
+                format!(
+                    "[profiles.{profile}]\nkind = \"claude\"\nconfig_dir = {}\nbinary = {}\n",
+                    q(&dir),
+                    q(&bin)
+                )
+            }
+            "antigravity" => {
+                let bin = self.root().join(format!("fake-agy-{profile}"));
+                write_executable(&bin, &fake_agy_script(&dir));
+                format!(
+                    "[profiles.{profile}]\nkind = \"antigravity\"\nbinary = {}\n",
+                    q(&bin)
+                )
+            }
+            k => panic!("no fake CLI for kind {k}"),
+        }
+    }
+
+    /// A repo with one profile of `kind` backed by the fake CLI running
     /// `scenario`. `extra_toml` is appended after the profile table, so bare
     /// keys (e.g. `auto_approve = [...]`) land in the profile and later
     /// tables (e.g. `[project]`) work as usual.
-    pub fn with_fake_claude(profile: &str, scenario: &str, extra_toml: &str) -> Self {
-        use std::os::unix::fs::DirBuilderExt;
+    pub fn with_fake_cli(profile: &str, kind: &str, scenario: &str, extra_toml: &str) -> Self {
         let env = Self::new();
-        let dir = env.claude_dir(profile);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        std::fs::write(dir.join("scenario"), scenario).unwrap();
-        let bin = env.root().join("fake-claude");
-        write_executable(&bin, &fake_claude_script());
-        let q = |p: &Path| toml_edit::Value::from(p.to_str().unwrap()).to_string();
         let toml = format!(
-            "[profiles.{profile}]\nkind = \"claude\"\nconfig_dir = {}\nbinary = {}\n{extra_toml}\n",
-            q(&dir),
-            q(&bin)
+            "{}{extra_toml}\n",
+            env.fake_profile_toml(profile, kind, scenario)
         );
         std::fs::write(&env.paths.config, toml).unwrap();
         env
     }
 
-    /// Like [`TestEnv::with_fake_claude`] for several `claude` profiles, each
-    /// with its own config dir and scenario, plus raw `extra_toml` appended
-    /// (after the profile tables, so use it for more tables only).
-    pub fn with_fake_claudes(profiles: &[(&str, &str)], extra_toml: &str) -> Self {
-        use std::os::unix::fs::DirBuilderExt;
+    /// [`TestEnv::with_fake_cli`] with kind `claude`.
+    pub fn with_fake_claude(profile: &str, scenario: &str, extra_toml: &str) -> Self {
+        Self::with_fake_cli(profile, "claude", scenario, extra_toml)
+    }
+
+    /// Like [`TestEnv::with_fake_cli`] for several profiles `(id, kind,
+    /// scenario)`, plus raw `extra_toml` appended (after the profile tables,
+    /// so use it for more tables only).
+    pub fn with_fake_clis(profiles: &[(&str, &str, &str)], extra_toml: &str) -> Self {
         let env = Self::new();
-        let bin = env.root().join("fake-claude");
-        write_executable(&bin, &fake_claude_script());
-        let q = |p: &Path| toml_edit::Value::from(p.to_str().unwrap()).to_string();
         let mut toml = String::new();
-        for (profile, scenario) in profiles {
-            let dir = env.claude_dir(profile);
-            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-            std::fs::write(dir.join("scenario"), scenario).unwrap();
-            toml.push_str(&format!(
-                "[profiles.{profile}]\nkind = \"claude\"\nconfig_dir = {}\nbinary = {}\n\n",
-                q(&dir),
-                q(&bin)
-            ));
+        for (profile, kind, scenario) in profiles {
+            toml.push_str(&env.fake_profile_toml(profile, kind, scenario));
+            toml.push('\n');
         }
         toml.push_str(extra_toml);
         std::fs::write(&env.paths.config, toml).unwrap();
         env
+    }
+
+    /// [`TestEnv::with_fake_clis`] with kind `claude` for every profile.
+    pub fn with_fake_claudes(profiles: &[(&str, &str)], extra_toml: &str) -> Self {
+        let all: Vec<_> = profiles.iter().map(|(p, s)| (*p, "claude", *s)).collect();
+        Self::with_fake_clis(&all, extra_toml)
+    }
+
+    /// Lines the fake CLI of `profile` read from its stdin, parsed as JSON.
+    pub fn received(&self, profile: &str) -> Vec<serde_json::Value> {
+        self.claude_received(profile)
     }
 
     /// Lines the fake claude read from its stdin, parsed as JSON.
