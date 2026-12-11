@@ -11,6 +11,7 @@ use herd_core::state::FailureKind;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinSet;
 
 pub const PROMPT_SUFFIX: &str = "\n\n---\nYou are running under herd. If you are missing information you need, ask the user with the AskUserQuestion tool instead of guessing. Only change files inside the current working directory.";
 
@@ -80,23 +81,33 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(String::from)
 }
 
-/// Malformed JSON or missing fields yield `Other`.
+/// Malformed JSON, or a `control_request` without a `request_id` (nothing to reply
+/// to), yields `Other`. A `control_request` with an id but missing `subtype` or
+/// `tool_name` yields `Control` so the caller answers with an error.
 pub fn parse_line(line: &str) -> Inbound {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return Inbound::Other;
     };
     match v.get("type").and_then(Value::as_str) {
         Some("control_request") => {
-            let (Some(request_id), Some(req)) = (str_field(&v, "request_id"), v.get("request"))
-            else {
+            let Some(request_id) = str_field(&v, "request_id") else {
                 return Inbound::Other;
             };
+            let req = v.get("request").unwrap_or(&Value::Null);
+            // A request with an id but unusable content still needs an error reply,
+            // otherwise Claude waits forever; surface it as `Control`.
             let Some(subtype) = str_field(req, "subtype") else {
-                return Inbound::Other;
+                return Inbound::Control {
+                    request_id,
+                    subtype: String::new(),
+                };
             };
             if subtype == "can_use_tool" {
                 let Some(tool_name) = str_field(req, "tool_name") else {
-                    return Inbound::Other;
+                    return Inbound::Control {
+                        request_id,
+                        subtype,
+                    };
                 };
                 let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
                 Inbound::CanUseTool {
@@ -235,18 +246,25 @@ async fn send<W: AsyncWrite + Unpin>(
     on_sent: &OnSent,
     line: &str,
 ) -> std::io::Result<()> {
-    {
-        let mut w = stdin.lock().await;
-        w.write_all(line.as_bytes()).await?;
-        w.write_all(b"\n").await?;
-        w.flush().await?;
-    }
+    // `on_sent` runs under the lock so transcript order matches write order.
+    let mut w = stdin.lock().await;
+    w.write_all(line.as_bytes()).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await?;
     on_sent(line);
     Ok(())
 }
 
 /// Runs the protocol until a `result` arrives or `lines` closes. `prompt` already
 /// includes [`PROMPT_SUFFIX`].
+///
+/// - If writing the initialize or user line fails, returns `EndOfOutput` at once.
+/// - A failed write of a response inside a request task is ignored: the child's
+///   stdin is gone and `lines` will close.
+/// - On `Result` / `EndOfOutput`, in-flight `broker.decide` futures are dropped
+///   (not completed); the caller (supervisor) must expire any requests the broker
+///   left pending.
+/// - Before returning, stdin is shut down (closed) deterministically.
 pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     prompt: &str,
     mut lines: mpsc::Receiver<String>,
@@ -256,10 +274,13 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
 ) -> Outcome {
     let stdin: SharedWriter<W> = Arc::new(Mutex::new(stdin));
     let on_sent: OnSent = Arc::new(on_sent);
-    let _ = send(&stdin, &on_sent, &initialize_line()).await;
-    let _ = send(&stdin, &on_sent, &user_line(prompt)).await;
+    if send(&stdin, &on_sent, &initialize_line()).await.is_err()
+        || send(&stdin, &on_sent, &user_line(prompt)).await.is_err()
+    {
+        return Outcome::EndOfOutput;
+    }
 
-    let mut tasks = Vec::new();
+    let mut tasks = JoinSet::new();
     let outcome = loop {
         let Some(line) = lines.recv().await else {
             break Outcome::EndOfOutput;
@@ -271,11 +292,11 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
                 input,
             } => {
                 let (stdin, on_sent, broker) = (stdin.clone(), on_sent.clone(), broker.clone());
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     let decision = broker.decide(ask_for(&tool_name, &input)).await;
                     let out = response_line(&request_id, &decision, &input);
                     let _ = send(&stdin, &on_sent, &out).await;
-                }));
+                });
             }
             Inbound::Control { request_id, .. } => {
                 let _ = send(&stdin, &on_sent, &error_line(&request_id)).await;
@@ -284,9 +305,9 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
             Inbound::Other => {}
         }
     };
-    for t in tasks {
-        t.abort();
-    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let _ = stdin.lock().await.shutdown().await;
     outcome
 }
 
@@ -408,6 +429,20 @@ mod tests {
         assert!(
             matches!(c, Inbound::Control { ref request_id, ref subtype } if request_id == "x" && subtype == "hook_callback")
         );
+    }
+
+    #[test]
+    fn unusable_control_requests_with_id_become_control() {
+        let c = parse_line(r#"{"type":"control_request","request_id":"a","request":{}}"#);
+        assert!(
+            matches!(c, Inbound::Control { ref request_id, ref subtype } if request_id == "a" && subtype.is_empty())
+        );
+        let c = parse_line(
+            r#"{"type":"control_request","request_id":"b","request":{"subtype":"can_use_tool"}}"#,
+        );
+        assert!(matches!(c, Inbound::Control { ref request_id, .. } if request_id == "b"));
+        let c = parse_line(r#"{"type":"control_request","request_id":"c"}"#);
+        assert!(matches!(c, Inbound::Control { ref request_id, .. } if request_id == "c"));
     }
 
     #[test]
@@ -576,5 +611,86 @@ mod tests {
         drop(tx);
         let out = drive("p", rx, w, Arc::new(DenyBroker), |_| {}).await;
         assert!(matches!(out, Outcome::EndOfOutput));
+    }
+
+    struct FailWriter;
+    impl tokio::io::AsyncWrite for FailWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("broken pipe")))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_initial_write_failure_is_end_of_output() {
+        let (_tx, rx) = mpsc::channel(4);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive("p", rx, FailWriter, Arc::new(DenyBroker), |_| {}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, Outcome::EndOfOutput);
+    }
+
+    struct HangBroker;
+    impl Broker for HangBroker {
+        async fn decide(&self, _ask: Ask) -> Decision {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_with_hanging_broker_returns_on_result_and_closes_stdin() {
+        let f = fixture("can_use_tool_bash_deny.json");
+        let (tx, rx) = mpsc::channel(16);
+        let (w, mut r) = tokio::io::duplex(1 << 16);
+        tx.send(f[0].to_string()).await.unwrap();
+        tx.send(f.last().unwrap().to_string()).await.unwrap();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive("p", rx, w, Arc::new(HangBroker), |_| {}),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, Outcome::Result(_)));
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut r, &mut buf)
+            .await
+            .unwrap(); // reaches EOF only if stdin was shut down
+        assert_eq!(buf.lines().count(), 2); // initialize + user only
+    }
+
+    #[tokio::test]
+    async fn drive_replies_error_to_unusable_control_request() {
+        let (tx, rx) = mpsc::channel(4);
+        let (w, r) = tokio::io::duplex(1 << 16);
+        tx.send(r#"{"type":"control_request","request_id":"q","request":{}}"#.into())
+            .await
+            .unwrap();
+        drop(tx);
+        let out = drive("p", rx, w, Arc::new(DenyBroker), |_| {}).await;
+        assert_eq!(out, Outcome::EndOfOutput);
+        let mut buf = String::new();
+        let mut r = r;
+        tokio::io::AsyncReadExt::read_to_string(&mut r, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(buf.lines().last().unwrap(), error_line("q"));
     }
 }
