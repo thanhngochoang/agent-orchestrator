@@ -779,3 +779,51 @@ async fn migration_upgrades_m1_database() {
     assert!(t.agents.is_empty() && t.depends_on.is_empty());
     assert_eq!(t.state, TaskState::Ready);
 }
+
+#[tokio::test]
+async fn claim_skips_task_that_already_has_a_run() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a", "b"]), None)
+        .await
+        .unwrap();
+    // A run exists but the task is still Pending (nothing moved it yet).
+    s.create_run(&t, &pid("a")).await.unwrap();
+    let runs = s.claim(|_| vec![t.clone()]).await.unwrap();
+    assert!(runs.is_empty());
+    assert_eq!(s.list_runs(Some(&t)).await.unwrap().len(), 1);
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Pending
+    );
+}
+
+#[tokio::test]
+async fn claim_skips_task_with_unmerged_parent() {
+    let (_d, s) = open_tmp().await;
+    let p = s.create_plan("g", 1).await.unwrap();
+    s.set_plan_state(&p, &[PlanState::Drafting], PlanState::Draft, 2)
+        .await
+        .unwrap();
+    s.approve_plan(&p, &[planned("a", &[]), planned("b", &["a"])], 3)
+        .await
+        .unwrap();
+    let b = TaskId::from_seq(2);
+    let runs = s.claim(|_| vec![b.clone()]).await.unwrap();
+    assert!(runs.is_empty());
+    assert!(s.list_runs(Some(&b)).await.unwrap().is_empty());
+    assert_eq!(
+        s.get_task(&b).await.unwrap().unwrap().state,
+        TaskState::Blocked
+    );
+}
+
+#[tokio::test]
+async fn create_task_queued_rejects_duplicate_agents() {
+    let (_d, s) = open_tmp().await;
+    let r = s
+        .create_task_queued(&new_task("t", &["a", "b", "a"]), None)
+        .await;
+    assert!(matches!(r, Err(StoreError::InvalidTask(_))), "{r:?}");
+    assert!(s.list_tasks().await.unwrap().is_empty());
+}

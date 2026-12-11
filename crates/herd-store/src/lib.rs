@@ -35,6 +35,9 @@ pub enum StoreError {
     /// or a `depends_on` that does not name an earlier entry of the slice).
     #[error("invalid plan: {0}")]
     InvalidPlan(String),
+    /// A task to create is inconsistent (e.g. a profile listed twice).
+    #[error("invalid task: {0}")]
+    InvalidTask(String),
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("migration error: {0}")]
@@ -391,6 +394,11 @@ async fn insert_task(
 ) -> Result<TaskId> {
     fn json<T: serde::Serialize + ?Sized>(what: &str, v: &T) -> Result<String> {
         serde_json::to_string(v).map_err(|e| corrupt(what, e))
+    }
+    for (i, p) in t.agents.iter().enumerate() {
+        if t.agents[..i].contains(p) {
+            return Err(StoreError::InvalidTask(format!("profile {p} listed twice")));
+        }
     }
     let seq: i64 = sqlx::query_scalar(
         "INSERT INTO tasks (seq, title, prompt, scope, state, created_ms, kind, plan_seq, \
@@ -1142,8 +1150,9 @@ impl Store {
 
     /// Atomically lets `pick` choose waiting tasks from a fresh snapshot and
     /// starts them: one run per profile in `agents`, task -> `Running`. Picked
-    /// tasks that are no longer `Pending|Blocked`, or have no agents, are
-    /// skipped. Afterwards every `Blocked` task whose parents are all merged
+    /// tasks that are no longer `Pending|Blocked`, have no agents, already
+    /// have a run, or have a parent that is not merged are skipped, so a
+    /// buggy `pick` cannot start a task twice or too early. Afterwards every `Blocked` task whose parents are all merged
     /// becomes `Pending`. Everything happens in one `BEGIN IMMEDIATE`, so two
     /// concurrent callers can never start the same task twice.
     pub async fn claim(
@@ -1169,7 +1178,15 @@ impl Store {
             let task = task_from_row(&row)?;
             if !matches!(task.state, TaskState::Pending | TaskState::Blocked)
                 || task.agents.is_empty()
+                || !task.depends_on.iter().all(|d| snap.merged.contains(d))
             {
+                continue;
+            }
+            let has_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_seq = ?")
+                .bind(task_seq(&id)?)
+                .fetch_one(&mut *tx)
+                .await?;
+            if has_runs > 0 {
                 continue;
             }
             for profile in &task.agents {
