@@ -215,9 +215,7 @@ impl CodexProtocol {
                 let reason = str_at(params, "reason").map(String::from);
                 // A command run outside the worktree is never auto-approved:
                 // the policy only matches the argv prefix.
-                let outside = params
-                    .get("cwd")
-                    .and_then(|c| cwd_outside(&self.cwd, c));
+                let outside = params.get("cwd").and_then(|c| cwd_outside(&self.cwd, c));
                 let ask = match (command, outside) {
                     (Some(cmd), Some(cwd)) => Ask {
                         kind: RequestKind::Permission,

@@ -287,3 +287,29 @@ async fn note_during_question_sent_with_answer() {
             "prompt":[{"type":"text","text":format!("use ;\n\n{note}")}]}})
     );
 }
+
+#[tokio::test]
+async fn protocol_error_scrubbed_in_supervisor_log() {
+    let env = TestEnv::with_fake_cli("ag", "antigravity", "", "");
+    let dir = env.cli_dir("ag");
+    // session/new is refused with an error message that echoes the token.
+    let scenario = format!(
+        "read\nemit {}\nread\nsh printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{{\"code\":1,\"message\":\"bad token %s\"}}}}\\n' \"$(grep -o '[0-9a-f]\\{{64\\}}' '{}/received.jsonl' | head -1)\"\nwait-eof\n",
+        json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
+        dir.display(),
+    );
+    std::fs::write(dir.join("scenario"), scenario).unwrap();
+    let run = env.start_run("ag").await;
+    env.wait_terminal(&run).await;
+    let token = env.received("ag")[1]["params"]["mcpServers"][0]["env"][0]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(token.len(), 64);
+    let log = env.supervisor_log(&run);
+    assert!(
+        log.contains("agent protocol error: session/new: bad token <redacted>"),
+        "{log}"
+    );
+    assert!(!log.contains(&token), "{log}");
+}

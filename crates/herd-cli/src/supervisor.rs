@@ -7,7 +7,7 @@
 //!
 //! Outcome rules:
 //! - Any failure before the agent is running (config, unknown profile,
-//!   unsupported kind, worktree, spawn) → `Failed(Unknown)`, reason logged in
+//!   worktree, spawn) → `Failed(Unknown)`, reason logged in
 //!   `supervisor.log`.
 //! - Agent killed by a signal → `Failed(TaskFailed)` with `exit_code = None`
 //!   (the signal is only logged, not encoded into the exit code).
@@ -291,12 +291,6 @@ async fn start_agent(
         .profiles
         .get(id.as_str())
         .ok_or_else(|| anyhow!("profile \"{id}\" is not defined in herd.toml"))?;
-    if !profile.kind.is_runnable() {
-        bail!(
-            "profile \"{id}\": kind \"{}\" adapter not implemented yet",
-            kind_str(profile.kind)
-        );
-    }
     let exec_argv = match profile.kind {
         ProfileKind::Exec => Some(
             profile
@@ -749,7 +743,10 @@ async fn monitor(
         log.line(format_args!("cannot leave Waiting: {e}"));
     }
     if let Some(Outcome::ProtocolError(msg)) = &outcome {
-        log.line(format_args!("agent protocol error: {msg}"));
+        log.line(format_args!(
+            "agent protocol error: {}",
+            transcript.scrub(msg)
+        ));
     }
     if driven && !stderr_tail.is_empty() {
         log.line(format_args!(

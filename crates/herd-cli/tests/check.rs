@@ -465,7 +465,9 @@ mod server_probes {
 
     #[tokio::test]
     async fn probe_acp_non_command_ask_does_not_verify() {
+        // A file edit (not run_command, which is a command whatever its kind).
         let mut v: Value = serde_json::from_str(&acp_execute()).unwrap();
+        v["params"]["toolCall"]["name"] = json!("write_to_file");
         v["params"]["toolCall"]["kind"] = json!("edit");
         let sc = format!(
             "{}emit {}\nread\nemit {}\nwait-eof\n",

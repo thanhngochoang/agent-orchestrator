@@ -658,7 +658,10 @@ mod tests {
         std::os::unix::fs::symlink("/etc", wt.join("etc-link")).unwrap();
         let policy = echo_policy(&wt);
         let outside = [
-            (json!(repo.to_str().unwrap()), repo.to_str().unwrap().to_string()),
+            (
+                json!(repo.to_str().unwrap()),
+                repo.to_str().unwrap().to_string(),
+            ),
             (json!("/etc"), "/etc".into()),
             (json!(".."), "..".into()),
             (json!("etc-link"), "etc-link".into()),
@@ -673,11 +676,7 @@ mod tests {
                     let what = format!("{source}.{key}={cwd}");
                     assert_eq!(ask.kind, RequestKind::Permission, "{what}");
                     assert!(ask.command.is_none(), "{what}");
-                    assert_eq!(
-                        ask.summary,
-                        format!("echo hi (in {shown})"),
-                        "{what}"
-                    );
+                    assert_eq!(ask.summary, format!("echo hi (in {shown})"), "{what}");
                     assert!(!policy.auto_allows(&ask), "{what}");
                     // The answer still goes back as a permission outcome.
                     assert_eq!(
@@ -710,7 +709,9 @@ mod tests {
             }
         }
         // Without a cwd at all the agent's (the worktree) applies.
-        let line = fixture("acp_request_permission_execute.json").remove(0).to_string();
+        let line = fixture("acp_request_permission_execute.json")
+            .remove(0)
+            .to_string();
         let (_, ask) = ask_of(started_in(&wt).on_line(&line));
         assert_eq!(ask.kind, RequestKind::Command);
     }

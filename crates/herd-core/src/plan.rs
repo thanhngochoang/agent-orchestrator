@@ -100,13 +100,6 @@ pub fn parse_plan(text: &str, cfg: &HerdConfig) -> Result<Vec<PlannedTaskSpec>, 
             match ProfileId::parse(p) {
                 Ok(pid) if cfg.profiles.contains_key(p) => {
                     if seen.insert(p.as_str()) {
-                        let kind = cfg.profiles[p].kind;
-                        if !kind.is_runnable() {
-                            errors.push(format!(
-                                "task \"{id}\": profile \"{p}\" ({}) is not implemented yet",
-                                kind.as_str()
-                            ));
-                        }
                         agents.push(pid);
                     } else {
                         errors.push(format!("task \"{id}\": profile \"{p}\" listed twice"));

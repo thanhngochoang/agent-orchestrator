@@ -11,7 +11,6 @@ use herd_store::{RunRecord, StoreError, TaskRecord};
 use crate::dispatch::{load_config, reassign_check, spawn_runs, started_line};
 use crate::lifecycle::now_ms;
 use crate::paths::HerdPaths;
-use crate::profile::kind_str;
 
 /// `{diff}` is cut at 100 KiB, `{tail}` at 8 KiB.
 const DIFF_LIMIT: usize = 100 * 1024;
@@ -200,14 +199,8 @@ pub async fn reassign(
     let src = source_run(&rec, &runs, from.as_ref())?;
 
     let cfg = load_config(paths)?;
-    let Some(profile) = cfg.profiles.get(to.as_str()) else {
+    if !cfg.profiles.contains_key(to.as_str()) {
         bail!("unknown profile '{to}' (see `herd profile list`)");
-    };
-    if !profile.kind.is_runnable() {
-        bail!(
-            "profile \"{to}\": kind \"{}\" adapter not implemented yet",
-            kind_str(profile.kind)
-        );
     }
     if let Some(e) = crate::task::unusable_profile_error(&store, &to).await? {
         bail!("{e}");

@@ -15,7 +15,6 @@ use herd_store::{NewTask, RunRecord, Store};
 use crate::dispatch::{dispatch, load_config, waiting_reasons};
 use crate::lifecycle::now_ms;
 use crate::paths::HerdPaths;
-use crate::profile::kind_str;
 
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
 
@@ -117,14 +116,8 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
     let mut profiles: Vec<ProfileId> = Vec::new();
     for a in &args.agents {
         let id = ProfileId::parse(a)?;
-        let Some(profile) = cfg.profiles.get(id.as_str()) else {
+        if !cfg.profiles.contains_key(id.as_str()) {
             bail!("unknown profile '{id}' (see `herd profile list`)");
-        };
-        if !profile.kind.is_runnable() {
-            bail!(
-                "profile \"{id}\": kind \"{}\" adapter not implemented yet",
-                kind_str(profile.kind)
-            );
         }
         if profiles.contains(&id) {
             bail!("profile '{id}' given more than once in --agents");
@@ -416,15 +409,14 @@ async fn quota_hints(
     // Display only: a broken herd.toml just loses the suggestion.
     let cfg = load_config(paths).ok();
     let mut usable: Vec<ProfileId> = Vec::new();
-    for (id, p) in cfg.iter().flat_map(|c| c.profiles.iter()) {
+    for id in cfg.iter().flat_map(|c| c.profiles.keys()) {
         let Ok(id) = ProfileId::parse(id) else {
             continue;
         };
-        if p.kind.is_runnable()
-            && store
-                .get_profile_status(&id)
-                .await
-                .is_ok_and(|(s, _)| s.usable(now))
+        if store
+            .get_profile_status(&id)
+            .await
+            .is_ok_and(|(s, _)| s.usable(now))
         {
             usable.push(id);
         }

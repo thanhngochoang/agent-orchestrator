@@ -267,7 +267,7 @@ fn describe(s: &CheckStatus) -> (String, &'static str, String) {
 /// Run the check for one profile (or all); returns the table and whether every
 /// profile passed (static checks ok, and approval `verified` or `skipped`).
 ///
-/// With `probe`, profiles of every runnable kind but `exec` that pass the static checks also run the
+/// With `probe`, profiles of every kind but `exec` that pass the static checks also run the
 /// approval probe and the outcome is recorded as the profile's status, which
 /// needs the DB (created if missing).
 pub async fn check_command(
@@ -297,7 +297,7 @@ pub async fn check_command(
         let s = check_profile(&pid, p);
         let mut approval = "skipped".to_string();
         let mut approval_ok = true;
-        if probe && p.kind.is_runnable() && p.kind != ProfileKind::Exec && s.is_ok() {
+        if probe && p.kind != ProfileKind::Exec && s.is_ok() {
             let result = probe_profile(&pid, p, probe_timeout()).await;
             let (status, reason) = match &result {
                 ProbeResult::Verified => {

@@ -29,13 +29,12 @@ pub(crate) fn load_config(paths: &HerdPaths) -> Result<HerdConfig> {
     }
 }
 
-/// Profiles herd can run now: defined in `herd.toml`, of an implemented
-/// kind, and with no status row or a usable one.
+/// Profiles herd can run now: defined in `herd.toml`, with no status row or
+/// a usable one.
 pub(crate) fn usable_profiles(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> BTreeSet<ProfileId> {
     cfg.profiles
-        .iter()
-        .filter(|(_, p)| p.kind.is_runnable())
-        .filter_map(|(id, _)| ProfileId::parse(id).ok())
+        .keys()
+        .filter_map(|id| ProfileId::parse(id).ok())
         .filter(|id| snap.statuses.get(id).is_none_or(|(s, _)| s.usable(now)))
         .collect()
 }

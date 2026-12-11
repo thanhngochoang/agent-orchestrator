@@ -39,26 +39,18 @@ pub async fn plan_command(paths: &HerdPaths, goal: &str, agent: Option<&str>) ->
         bail!("no planner profile: set routing.planner in herd.toml or pass --agent");
     };
     let id = ProfileId::parse(id)?;
-    let Some(profile) = cfg.profiles.get(id.as_str()) else {
+    if !cfg.profiles.contains_key(id.as_str()) {
         bail!("unknown profile '{id}' (see `herd profile list`)");
-    };
-    if !profile.kind.is_runnable() {
-        bail!(
-            "planner profile {id}: kind \"{}\" adapter not implemented yet",
-            profile.kind.as_str()
-        );
     }
     require_main_commit(paths, &cfg)?;
     warn_unignored_worktree_root(&cfg);
     let store = open_store(paths).await?;
     refuse_unusable_profiles(&store, std::slice::from_ref(&id)).await?;
 
-    // Only kinds `plan approve` accepts; the others would be rejected later.
     let all: Vec<ProfileId> = cfg
         .profiles
-        .iter()
-        .filter(|(_, p)| p.kind.is_runnable())
-        .filter_map(|(id, _)| ProfileId::parse(id).ok())
+        .keys()
+        .filter_map(|id| ProfileId::parse(id).ok())
         .collect();
     let plan = store.create_plan(goal, now_ms()).await?;
     let task = store

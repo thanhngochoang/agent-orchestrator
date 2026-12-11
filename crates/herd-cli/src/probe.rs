@@ -1,6 +1,7 @@
-//! The approval probe behind `herd profile check`: asks Claude to run a
-//! command, denies every request, and concludes from what arrived whether the
-//! user's own config would have approved on herd's behalf.
+//! The approval probe behind `herd profile check`: asks the profile's agent
+//! (claude, agy, codex or a local model) to run a command, denies every
+//! request, and concludes from what arrived whether the user's own config
+//! would have approved on herd's behalf.
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -197,7 +198,7 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
     }
 }
 
-/// Probes a profile of any runnable kind except `exec`.
+/// Probes a profile of any kind except `exec`.
 pub async fn probe_profile(id: &ProfileId, p: &ProfileConfig, timeout: Duration) -> ProbeResult {
     match p.kind {
         ProfileKind::Claude => {
@@ -214,8 +215,8 @@ pub async fn probe_profile(id: &ProfileId, p: &ProfileConfig, timeout: Duration)
 /// What a finished drive means. `Verified` only when a `command` request
 /// reached the broker: any other request (permission, file change, a global
 /// MCP call) is denied but proves nothing about commands. An ok turn that ends
-/// without one means the CLI's own config would have run the
-/// command, ; a failed turn is `Failed` (or `NeedsLogin` when the login expired).
+/// without one means the CLI's own config would have run the command; a
+/// failed turn is `Failed` (or `NeedsLogin` when the login expired).
 fn server_verdict(outcome: &Outcome, saw_command: bool, kind: &str) -> ProbeResult {
     if saw_command {
         return ProbeResult::Verified;

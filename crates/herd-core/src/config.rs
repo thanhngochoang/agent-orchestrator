@@ -111,19 +111,6 @@ impl ProfileKind {
         }
     }
 
-    /// herd can start runs of this kind (its adapter is implemented): every
-    /// kind since M3.
-    pub fn is_runnable(self) -> bool {
-        matches!(
-            self,
-            ProfileKind::Exec
-                | ProfileKind::Claude
-                | ProfileKind::Antigravity
-                | ProfileKind::Codex
-                | ProfileKind::Local
-        )
-    }
-
     /// The CLI runs as a long-lived server: its exit after a successful turn
     /// says nothing about the run.
     pub fn is_server(self) -> bool {
@@ -273,8 +260,6 @@ mod tests {
     fn profile_kind_capabilities() {
         use ProfileKind::*;
         let all = [Claude, Codex, Antigravity, Local, Exec];
-        let runnable: Vec<_> = all.into_iter().filter(|k| k.is_runnable()).collect();
-        assert_eq!(runnable, [Claude, Codex, Antigravity, Local, Exec]);
         let server: Vec<_> = all.into_iter().filter(|k| k.is_server()).collect();
         assert_eq!(server, [Codex, Antigravity, Local]);
         let notes: Vec<_> = all.into_iter().filter(|k| k.receives_notes()).collect();
