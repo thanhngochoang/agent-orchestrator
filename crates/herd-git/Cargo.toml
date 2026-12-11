@@ -1,0 +1,11 @@
+[package]
+name = "herd-git"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+herd-core = { path = "../herd-core" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

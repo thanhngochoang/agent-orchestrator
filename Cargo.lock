@@ -408,6 +408,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "herd-git"
+version = "0.1.0"
+dependencies = [
+ "herd-core",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "herd-store"
 version = "0.1.0"
 dependencies = [
