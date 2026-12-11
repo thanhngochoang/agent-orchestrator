@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
 
-use crate::config::HerdConfig;
+use crate::config::{HerdConfig, ProfileKind};
 use crate::ids::ProfileId;
 
 pub const SKELETON_HEADER: &str =
@@ -100,6 +100,13 @@ pub fn parse_plan(text: &str, cfg: &HerdConfig) -> Result<Vec<PlannedTaskSpec>, 
             match ProfileId::parse(p) {
                 Ok(pid) if cfg.profiles.contains_key(p) => {
                     if seen.insert(p.as_str()) {
+                        let kind = cfg.profiles[p].kind;
+                        if !matches!(kind, ProfileKind::Claude | ProfileKind::Exec) {
+                            errors.push(format!(
+                                "task \"{id}\": profile \"{p}\" ({}) is not implemented yet",
+                                kind.as_str()
+                            ));
+                        }
                         agents.push(pid);
                     } else {
                         errors.push(format!("task \"{id}\": profile \"{p}\" listed twice"));
@@ -107,6 +114,15 @@ pub fn parse_plan(text: &str, cfg: &HerdConfig) -> Result<Vec<PlannedTaskSpec>, 
                 }
                 _ => errors.push(format!("task \"{id}\": unknown profile \"{p}\"")),
             }
+        }
+        // A task wider than max_parallel could never start and would hold up
+        // every task queued after it.
+        if agents.len() > cfg.project.max_parallel as usize {
+            errors.push(format!(
+                "task \"{id}\": needs {} agents but max_parallel is {}",
+                agents.len(),
+                cfg.project.max_parallel
+            ));
         }
         for d in &t.depends_on {
             if d == id {
@@ -365,6 +381,40 @@ mod tests {
         assert_eq!(
             foreign_verify(&t, &cfg()),
             [("t".to_string(), "make lint".to_string())]
+        );
+    }
+
+    #[test]
+    fn rejects_task_wider_than_max_parallel() {
+        let cfg = HerdConfig::from_toml_str(
+            "[project]\nmax_parallel = 1\n\
+             [profiles.a]\nkind = \"exec\"\ncommand = [\"x\"]\n\
+             [profiles.b]\nkind = \"exec\"\ncommand = [\"x\"]\n",
+        )
+        .unwrap();
+        let errs = parse_plan(
+            "[[task]]\nid=\"w\"\ntitle=\"w\"\nagents=[\"a\",\"b\"]\n",
+            &cfg,
+        )
+        .unwrap_err();
+        assert_eq!(errs, ["task \"w\": needs 2 agents but max_parallel is 1"]);
+    }
+
+    #[test]
+    fn rejects_profiles_that_cannot_run_yet() {
+        let cfg = HerdConfig::from_toml_str(
+            "[profiles.a]\nkind = \"exec\"\ncommand = [\"x\"]\n\
+             [profiles.c]\nkind = \"codex\"\nhome = \"/h\"\n",
+        )
+        .unwrap();
+        let errs = parse_plan(
+            "[[task]]\nid=\"t\"\ntitle=\"t\"\nagents=[\"a\",\"c\"]\n",
+            &cfg,
+        )
+        .unwrap_err();
+        assert_eq!(
+            errs,
+            ["task \"t\": profile \"c\" (codex) is not implemented yet"]
         );
     }
 

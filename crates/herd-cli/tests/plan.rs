@@ -460,3 +460,329 @@ async fn planner_from_previous_boot_abort_still_drafts() {
     );
     assert_orphan_drafted(&env, &run, "aborted").await;
 }
+
+// ---- show / edit / approve / reject ----
+
+/// Creates a `Draft` plan `plan-1` with `text` as its plan file.
+async fn draft_plan(env: &TestEnv, text: &str) {
+    let store = env.store().await;
+    let plan = store
+        .create_plan("Add CSV", common::now_ms())
+        .await
+        .unwrap();
+    herd_cli::planner::write_plan_file(&env.paths, &plan, text).unwrap();
+    store
+        .set_plan_state(
+            &plan,
+            &[PlanState::Drafting],
+            PlanState::Draft,
+            common::now_ms(),
+        )
+        .await
+        .unwrap();
+}
+
+fn two_task_plan() -> String {
+    "[[task]]\nid=\"a\"\ntitle=\"A\"\nagents=[\"p\"]\n\
+     [[task]]\nid=\"b\"\ntitle=\"B\"\nagents=[\"p\"]\ndepends_on=[\"a\"]\n"
+        .to_string()
+}
+
+fn exec_env() -> TestEnv {
+    TestEnv::with_exec_profiles(&[("p", "exit 0")])
+}
+
+fn out_of(a: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&a.get_output().stdout).into_owned()
+}
+
+#[tokio::test]
+async fn show_draft_valid_and_invalid() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    let out = out_of(&env.herd(["plan", "show", "plan-1"]).assert().success());
+    let file = env.paths.herd_dir.join("plans").join("plan-1.toml");
+    assert_eq!(
+        out,
+        format!(
+            "plan-1  draft  Add CSV\nfile: {}\nvalid: 2 task(s)\n  a  [p]  depends on: -\n  b  [p]  depends on: a\n",
+            file.display()
+        )
+    );
+    std::fs::write(
+        &file,
+        "[[task]]\nid=\"a\"\ntitle=\"A\"\nagents=[\"ghost\"]\n",
+    )
+    .unwrap();
+    env.herd(["plan", "show", "plan-1"])
+        .assert()
+        .success()
+        .stdout(contains(
+            "invalid:\n  task \"a\": unknown profile \"ghost\"\n",
+        ));
+}
+
+#[tokio::test]
+async fn show_drafting_and_unknown() {
+    let env = exec_planner("sleep 30");
+    env.herd(["plan", "Add CSV"]).assert().success();
+    env.herd(["plan", "show", "plan-1"])
+        .assert()
+        .success()
+        .stdout(contains("plan-1  drafting  Add CSV\n"))
+        .stdout(contains("drafting: planner task-1\n"));
+    env.herd(["plan", "show", "plan-9"])
+        .assert()
+        .failure()
+        .stderr(contains("unknown plan plan-9"));
+    env.herd(["plan", "edit", "plan-9"])
+        .assert()
+        .failure()
+        .stderr(contains("unknown plan plan-9"));
+    env.herd(["plan", "reject", "plan-9"])
+        .assert()
+        .failure()
+        .stderr(contains("unknown plan plan-9"));
+    env.kill_runs().await;
+}
+
+#[test]
+fn show_on_empty_repo_creates_no_state() {
+    let env = exec_env();
+    env.herd(["plan", "show", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains("unknown plan plan-1"));
+    assert!(!env.paths.herd_dir.exists());
+}
+
+#[tokio::test]
+async fn approve_creates_tasks_and_starts_roots() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    let out = out_of(&env.herd(["plan", "approve", "plan-1"]).assert().success());
+    assert!(out.contains("a -> task-1\nb -> task-2\n"), "{out}");
+    assert!(out.contains("started task-1-"), "{out}");
+    assert!(!out.contains("started task-2-"), "{out}");
+    assert_eq!(plan_state(&env, "plan-1").await, PlanState::Approved);
+    let store = env.store().await;
+    let t1 = store.get_task(&tid(1)).await.unwrap().unwrap();
+    let t2 = store.get_task(&tid(2)).await.unwrap().unwrap();
+    assert_eq!(t1.kind, TaskKind::Work);
+    assert_eq!(t1.plan, Some(PlanId::parse("plan-1").unwrap()));
+    assert_ne!(t1.state, herd_core::state::TaskState::Blocked);
+    assert_eq!(t2.state, herd_core::state::TaskState::Blocked);
+    env.herd(["plan", "show", "plan-1"])
+        .assert()
+        .success()
+        .stdout(contains("a -> task-1  "))
+        .stdout(contains("b -> task-2  Blocked"));
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn approve_invalid_lists_errors() {
+    let env = exec_env();
+    draft_plan(
+        &env,
+        "[[task]]\nid=\"a\"\ntitle=\"A\"\nagents=[\"p\"]\ndepends_on=[\"b\"]\n\
+         [[task]]\nid=\"b\"\ntitle=\"B\"\nagents=[\"ghost\"]\ndepends_on=[\"a\"]\n",
+    )
+    .await;
+    env.herd(["plan", "approve", "plan-1"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(contains("invalid:"))
+        .stderr(contains("unknown profile \"ghost\""))
+        .stderr(contains("dependency cycle: a -> b -> a"));
+    assert!(env.store().await.list_tasks().await.unwrap().is_empty());
+    assert_eq!(plan_state(&env, "plan-1").await, PlanState::Draft);
+}
+
+#[tokio::test]
+async fn approve_refuses_unusable_and_unimplemented_profiles() {
+    let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
+        "[project]\nmax_parallel = 1\n[profiles.c]\nkind = \"codex\"\nhome = \"/h\"\n",
+        &[("p", "exit 0")],
+    ));
+    draft_plan(
+        &env,
+        "[[task]]\nid=\"a\"\ntitle=\"A\"\nagents=[\"p\", \"c\"]\n",
+    )
+    .await;
+    env.herd(["plan", "approve", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains("needs 2 agents but max_parallel is 1"))
+        .stderr(contains("profile \"c\" (codex) is not implemented yet"));
+    // needs-login profile is refused with the same list.
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    env.store()
+        .await
+        .set_profile_status(
+            &pid("p"),
+            &herd_core::request::ProfileStatus::NeedsLogin,
+            "expired",
+            common::now_ms(),
+        )
+        .await
+        .unwrap();
+    env.herd(["plan", "approve", "plan-1"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(contains("invalid:"))
+        .stderr(contains("profile \"p\" is needs-login"));
+    assert!(env.store().await.list_tasks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn approve_foreign_verify_needs_yes() {
+    let env = exec_env();
+    draft_plan(
+        &env,
+        "[[task]]\nid=\"a\"\ntitle=\"A\"\nagents=[\"p\"]\nverify=[\"make lint\"]\n",
+    )
+    .await;
+    env.herd(["plan", "approve", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "refusing to approve plan verify commands without confirmation; pass --yes",
+        ));
+    assert!(env.store().await.list_tasks().await.unwrap().is_empty());
+    assert_eq!(plan_state(&env, "plan-1").await, PlanState::Draft);
+
+    env.herd(["plan", "approve", "plan-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains(
+            "Verify commands from the plan that are not in herd.toml:\n  a: make lint\n",
+        ));
+    let t = env.store().await.get_task(&tid(1)).await.unwrap().unwrap();
+    assert_eq!(t.verify, Some(vec!["make lint".to_string()]));
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn approve_refused_inside_agent() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    env.herd(["plan", "approve", "plan-1", "--yes"])
+        .env("HERD_RUN_ID", "x")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "refusing to approve a plan from inside an agent run",
+        ));
+    assert_eq!(plan_state(&env, "plan-1").await, PlanState::Draft);
+}
+
+#[tokio::test]
+async fn approve_missing_file_and_wrong_state() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    let file = env.paths.herd_dir.join("plans").join("plan-1.toml");
+    std::fs::remove_file(&file).unwrap();
+    env.herd(["plan", "approve", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains(format!("plan file {} is missing", file.display())));
+    env.herd(["plan", "reject", "plan-1"]).assert().success();
+    env.herd(["plan", "approve", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "plan plan-1 is rejected; only draft plans can be approved",
+        ));
+}
+
+const APPEND_TASK: &str =
+    "#!/bin/sh\nprintf '[[task]]\\nid=\"c\"\\ntitle=\"C\"\\nagents=[\"p\"]\\n' >> \"$1\"\n";
+
+#[tokio::test]
+async fn edit_runs_editor_and_validates() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    let editor = env.herd_home.join("ed.sh");
+    common::write_executable(&editor, APPEND_TASK);
+    env.herd(["plan", "edit", "plan-1"])
+        .env_remove("VISUAL")
+        .env("EDITOR", &editor)
+        .assert()
+        .success()
+        .stdout(contains("valid: 3 task(s)"));
+
+    // VISUAL wins, and a word-split editor value works.
+    let broken = env.herd_home.join("bad.sh");
+    common::write_executable(
+        &broken,
+        "#!/bin/sh\nfor f; do :; done\nprintf '[[task' > \"$f\"\n",
+    );
+    env.herd(["plan", "edit", "plan-1"])
+        .env("VISUAL", format!("{} --flag", broken.display()))
+        .env("EDITOR", &editor)
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(contains("invalid:"));
+    // The file is kept as the editor left it.
+    assert_eq!(plan_file(&env, "plan-1"), "[[task");
+}
+
+#[tokio::test]
+async fn edit_editor_failure_and_state() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    env.herd(["plan", "edit", "plan-1"])
+        .env_remove("VISUAL")
+        .env("EDITOR", "false")
+        .assert()
+        .failure()
+        .stderr(contains("editor exited with"));
+    env.herd(["plan", "approve", "plan-1", "--yes"])
+        .assert()
+        .success();
+    env.herd(["plan", "edit", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "plan plan-1 is approved; only draft plans can be edited",
+        ));
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn reject_draft() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    env.herd(["plan", "reject", "plan-1"]).assert().success();
+    assert_eq!(plan_state(&env, "plan-1").await, PlanState::Rejected);
+    // Rejected plans drop out of status.
+    let out = out_of(&env.herd(["status"]).assert().success());
+    assert!(!out.contains("plan-1"), "{out}");
+}
+
+#[tokio::test]
+async fn reject_drafting_refused() {
+    let env = exec_planner("sleep 30");
+    env.herd(["plan", "Add CSV"]).assert().success();
+    env.herd(["plan", "reject", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "plan plan-1 is still being drafted; herd abort task-1 first",
+        ));
+    assert_eq!(plan_state(&env, "plan-1").await, PlanState::Drafting);
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn status_lists_plans_before_tasks() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    let out = out_of(&env.herd(["status"]).assert().success());
+    assert!(out.starts_with("plan-1  draft  Add CSV\n"), "{out}");
+}

@@ -155,6 +155,25 @@ struct PlanArgs {
     /// Planner profile (default: routing.planner in herd.toml)
     #[arg(long)]
     agent: Option<String>,
+    #[command(subcommand)]
+    cmd: Option<PlanCmd>,
+}
+
+#[derive(Subcommand)]
+enum PlanCmd {
+    /// Show a plan and whether its file is valid
+    Show { plan: String },
+    /// Edit a draft plan's file in $VISUAL / $EDITOR, then validate it
+    Edit { plan: String },
+    /// Approve a draft plan: create its tasks and start the ready ones
+    Approve {
+        plan: String,
+        /// Also allow verify commands that are not in herd.toml
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Reject a draft plan
+    Reject { plan: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -247,7 +266,32 @@ fn run(cli: Cli) -> Result<i32> {
             print!("{out}");
             Ok(code)
         }
-        Cmd::Plan(PlanArgs { goal, agent }) => {
+        Cmd::Plan(PlanArgs { cmd: Some(cmd), .. }) => {
+            let paths = paths()?;
+            match cmd {
+                PlanCmd::Show { plan } => {
+                    print!("{}", block_on(herd_cli::plan::plan_show(&paths, &plan))?);
+                    Ok(0)
+                }
+                PlanCmd::Edit { plan } => {
+                    let (out, code) = block_on(herd_cli::plan::plan_edit(&paths, &plan))?;
+                    print!("{out}");
+                    Ok(code)
+                }
+                PlanCmd::Approve { plan, yes } => {
+                    print!(
+                        "{}",
+                        block_on(herd_cli::plan::plan_approve(&paths, &plan, yes))?
+                    );
+                    Ok(0)
+                }
+                PlanCmd::Reject { plan } => {
+                    print!("{}", block_on(herd_cli::plan::plan_reject(&paths, &plan))?);
+                    Ok(0)
+                }
+            }
+        }
+        Cmd::Plan(PlanArgs { goal, agent, .. }) => {
             let Some(goal) = goal else {
                 anyhow::bail!("herd plan needs a goal: herd plan \"<goal>\" [--agent <profile>]");
             };

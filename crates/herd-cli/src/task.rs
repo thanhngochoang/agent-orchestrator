@@ -69,21 +69,32 @@ pub(crate) fn require_main_commit(paths: &HerdPaths, cfg: &HerdConfig) -> Result
     Ok(())
 }
 
-/// Refuses profiles the user must fix first (`unsafe-auto-approve`,
-/// `needs-login`, ...); a cooldown ends on its own, so the task queues.
+/// Why the user must fix `p` before a task can use it (`unsafe-auto-approve`,
+/// `needs-login`, ...); `None` when it is usable or only in a cooldown,
+/// which ends on its own so the task queues.
+pub(crate) async fn unusable_profile_error(store: &Store, p: &ProfileId) -> Result<Option<String>> {
+    let (status, reason) = store.get_profile_status(p).await?;
+    if status.usable(now_ms()) || matches!(status, ProfileStatus::Cooldown { .. }) {
+        return Ok(None);
+    }
+    let hint = match status {
+        ProfileStatus::UnsafeAutoApprove => {
+            format!(" (run `herd profile check {p}` once the config is fixed)")
+        }
+        ProfileStatus::NeedsLogin => format!(" (run `herd profile login {p}`)"),
+        _ => String::new(),
+    };
+    Ok(Some(format!(
+        "profile \"{p}\" is {}: {reason}{hint}",
+        status.as_str()
+    )))
+}
+
+/// Refuses profiles the user must fix first; see `unusable_profile_error`.
 pub(crate) async fn refuse_unusable_profiles(store: &Store, profiles: &[ProfileId]) -> Result<()> {
-    let now = now_ms();
     for p in profiles {
-        let (status, reason) = store.get_profile_status(p).await?;
-        if !status.usable(now) && !matches!(status, ProfileStatus::Cooldown { .. }) {
-            let hint = match status {
-                ProfileStatus::UnsafeAutoApprove => {
-                    format!(" (run `herd profile check {p}` once the config is fixed)")
-                }
-                ProfileStatus::NeedsLogin => format!(" (run `herd profile login {p}`)"),
-                _ => String::new(),
-            };
-            bail!("profile \"{p}\" is {}: {reason}{hint}", status.as_str());
+        if let Some(e) = unusable_profile_error(store, p).await? {
+            bail!("{e}");
         }
     }
     Ok(())
@@ -202,7 +213,7 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
     }
 }
 
-fn task_state_str(s: TaskState) -> &'static str {
+pub(crate) fn task_state_str(s: TaskState) -> &'static str {
     match s {
         TaskState::Pending => "Pending",
         TaskState::Running => "Running",
@@ -326,6 +337,15 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
         .await
         .unwrap_or_default();
     let now = now_ms();
+    let mut plans = String::new();
+    for p in store.list_plans().await? {
+        if p.state != herd_core::state::PlanState::Rejected {
+            let _ = writeln!(plans, "{}  {}  {}", p.id, p.state.as_str(), p.goal);
+        }
+    }
+    if !plans.is_empty() {
+        plans.push('\n');
+    }
     let task_rows: Vec<Vec<String>> = tasks
         .iter()
         .map(|t| {
@@ -355,7 +375,7 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
         })
         .collect();
     Ok(format!(
-        "{}\n{}",
+        "{plans}{}\n{}",
         table(&["TASK", "STATE", "TITLE", "NOTE"], &task_rows),
         table(&["RUN", "PROFILE", "STATE", "ELAPSED", "NOTE"], &run_rows)
     ))

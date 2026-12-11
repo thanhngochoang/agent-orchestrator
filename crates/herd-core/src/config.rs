@@ -100,6 +100,18 @@ pub enum ProfileKind {
     Exec,
 }
 
+impl ProfileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProfileKind::Claude => "claude",
+            ProfileKind::Codex => "codex",
+            ProfileKind::Antigravity => "antigravity",
+            ProfileKind::Local => "local",
+            ProfileKind::Exec => "exec",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
