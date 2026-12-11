@@ -80,6 +80,8 @@ enum Cmd {
     },
     /// List pending approval requests
     Approvals,
+    /// Show one request in full (kind, run, state, summary, detail)
+    Show { id: i64 },
     /// Approve a pending command, file change or permission request
     Approve { id: i64 },
     /// Deny a pending request
@@ -280,6 +282,10 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Approvals => {
             print!("{}", block_on(inbox::approvals(&paths()?))?);
+            Ok(0)
+        }
+        Cmd::Show { id } => {
+            print!("{}", block_on(inbox::show(&paths()?, id))?);
             Ok(0)
         }
         Cmd::Approve { id } => {

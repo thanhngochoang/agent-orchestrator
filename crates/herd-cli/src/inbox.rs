@@ -1,4 +1,4 @@
-//! The approval inbox: `herd approvals`, `approve`, `deny`, `answer` and `watch`.
+//! The approval inbox: `herd approvals`, `show`, `approve`, `deny`, `answer` and `watch`.
 
 use std::io::BufRead;
 use std::time::Duration;
@@ -71,14 +71,46 @@ pub async fn decide(store: &Store, id: i64, v: Verdict, now_ms: i64) -> Result<(
     Ok(())
 }
 
+/// Unicode format characters (general category Cf: bidi overrides and
+/// isolates, zero-width characters, BOM, tags, ...) that can reorder or hide
+/// text on a terminal, plus the line and paragraph separators.
+const INVISIBLE: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2028}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+fn is_invisible(c: char) -> bool {
+    INVISIBLE.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+}
+
 /// Makes agent-controlled text safe to print on the user's terminal: `\n` becomes
-/// `⏎`, every other control character (`\r`, `\t`, ESC, ...) becomes U+FFFD so it
-/// cannot move the cursor or hide text. Done before truncating.
+/// `⏎`, every other control character (`\r`, `\t`, ESC, ...) and every
+/// [`INVISIBLE`] character becomes U+FFFD so it cannot move the cursor, reorder
+/// or hide text. Done before truncating.
 pub(crate) fn sanitise(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '\n' => '⏎',
-            c if c.is_control() => '\u{FFFD}',
+            c if c.is_control() || is_invisible(c) => '\u{FFFD}',
             c => c,
         })
         .collect()
@@ -98,6 +130,48 @@ pub fn format_request(r: &RequestRecord, task: &TaskId, profile: &ProfileId) -> 
         r.kind.label(),
         summary
     )
+}
+
+/// The full sanitised summary when [`format_request`] had to cut it, else `None`.
+pub fn untruncated_summary(r: &RequestRecord) -> Option<String> {
+    let flat = sanitise(&r.summary);
+    (flat.chars().count() > SUMMARY_MAX).then_some(flat)
+}
+
+/// Sanitises every string (keys included) of a JSON value.
+fn sanitise_json(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Value::String(sanitise(s)),
+        Value::Array(a) => Value::Array(a.iter().map(sanitise_json).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (sanitise(k), sanitise_json(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// `herd show <id>`: one request in full (sanitised). Creates no state.
+pub async fn show(paths: &HerdPaths, id: i64) -> Result<String> {
+    let no_such = || anyhow!("no such request #{id}");
+    let store = open_existing_store(paths).await?.ok_or_else(no_such)?;
+    let r = store.get_request(id).await?.ok_or_else(no_such)?;
+    let detail = serde_json::to_string_pretty(&sanitise_json(&r.detail))?;
+    let mut out = format!(
+        "request #{}\nkind:    {}\nrun:     {}\nstate:   {}\nsummary: {}\n",
+        r.id,
+        r.kind.label(),
+        r.run,
+        r.state.as_str(),
+        sanitise(&r.summary)
+    );
+    if let Some(a) = &r.answer {
+        out.push_str(&format!("answer:  {}\n", sanitise(a)));
+    }
+    out.push_str(&format!("detail:\n{detail}\n"));
+    Ok(out)
 }
 
 async fn line_for(store: &Store, r: &RequestRecord) -> Result<String> {
@@ -191,6 +265,9 @@ pub async fn watch(paths: &HerdPaths, no_prompt: bool) -> Result<()> {
                 }
                 if !prompt {
                     continue;
+                }
+                if let Some(full) = untruncated_summary(&r) {
+                    println!("  full: {full}");
                 }
                 let hint = if r.kind == RequestKind::Question {
                     "answer (empty = skip)"

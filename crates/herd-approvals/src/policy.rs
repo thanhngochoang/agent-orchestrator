@@ -80,11 +80,18 @@ fn resolve_inside(root: &Path, path: &Path) -> Option<PathBuf> {
     resolved.strip_prefix(&root).ok().map(Path::to_path_buf)
 }
 
-/// Any `.git` component (ASCII case-insensitive: APFS) is never auto-approved:
-/// it holds the worktree's gitdir pointer and hooks.
-fn touches_git(path: &Path) -> bool {
-    path.components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+/// Components that are never auto-approved (ASCII case-insensitive: APFS):
+/// `.git` holds the worktree's gitdir pointer and hooks; `.claude` holds the
+/// agent's own project settings (permission rules, hooks).
+const PROTECTED: &[&str] = &[".git", ".claude"];
+
+/// Whether any component of `path` is one of [`PROTECTED`].
+fn touches_protected(path: &Path) -> bool {
+    path.components().any(|c| {
+        PROTECTED
+            .iter()
+            .any(|p| c.as_os_str().eq_ignore_ascii_case(p))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -95,9 +102,10 @@ pub struct Policy {
 
 impl Policy {
     /// Inside the worktree after symlink resolution, and not touching `.git`
-    /// in the resolved location either (a symlink `g -> .git` must not help).
+    /// or `.claude` in the resolved location either (a symlink `g -> .git`
+    /// must not help).
     fn safe_inside(&self, path: &Path) -> bool {
-        resolve_inside(&self.worktree, path).is_some_and(|rel| !touches_git(&rel))
+        resolve_inside(&self.worktree, path).is_some_and(|rel| !touches_protected(&rel))
     }
 
     /// Whether herd may approve `ask` without the user.
@@ -112,7 +120,7 @@ impl Policy {
                     && ask
                         .paths
                         .iter()
-                        .all(|p| !touches_git(p) && self.safe_inside(p))
+                        .all(|p| !touches_protected(p) && self.safe_inside(p))
             }
             _ => false,
         }
@@ -209,6 +217,8 @@ mod tests {
         std::fs::create_dir_all(d.path().join("sub/.GIT")).unwrap();
         std::fs::create_dir_all(d.path().join("sub/.github")).unwrap();
         std::os::unix::fs::symlink(".git", d.path().join("g")).unwrap();
+        std::fs::create_dir_all(d.path().join(".claude")).unwrap();
+        std::os::unix::fs::symlink(".claude", d.path().join("c")).unwrap();
         let pol = Policy {
             worktree: d.path().to_path_buf(),
             auto_approve: s(&["cargo test"]),
@@ -237,10 +247,15 @@ mod tests {
             "sub/.GIT/x",
             "g",
             "g/hooks/pre-commit",
+            ".claude",
+            ".claude/settings.json",
+            ".Claude/settings.local.json",
+            "sub/.CLAUDE/x",
+            "c/settings.json",
         ] {
             assert!(!pol.auto_allows(&fc(bad)), "{bad}");
         }
-        for ok in [".gitignore", "sub/.github/x"] {
+        for ok in [".gitignore", "sub/.github/x", ".claudeignore", "claude/x"] {
             assert!(pol.auto_allows(&fc(ok)), "{ok}");
         }
         for k in [

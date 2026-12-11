@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{TestEnv, now_ms, pid, tid};
-use herd_cli::inbox::{Verdict, decide, format_request, guard};
+use herd_cli::inbox::{Verdict, decide, format_request, guard, untruncated_summary};
 use herd_core::request::{Ask, RequestKind, RequestState};
 use herd_store::{RequestRecord, Store};
 
@@ -178,6 +178,95 @@ fn format_neutralises_control_characters() {
     let line = f(&"\r".repeat(130));
     assert_eq!(line, format!("{prefix}{}…", "\u{FFFD}".repeat(120)));
     assert!(!line.chars().any(|c| c.is_control()));
+    // Unicode format characters (bidi overrides, zero-width) and line/paragraph
+    // separators could reorder or hide text too.
+    for c in [
+        '\u{00AD}',
+        '\u{200B}',
+        '\u{200F}',
+        '\u{202A}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{FEFF}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{E0041}',
+    ] {
+        assert_eq!(
+            f(&format!("a{c}b")),
+            format!("{prefix}a\u{FFFD}b"),
+            "U+{:04X}",
+            c as u32
+        );
+    }
+}
+
+#[test]
+fn untruncated_summary_only_when_cut() {
+    let rec = |summary: String| RequestRecord {
+        id: 7,
+        run: herd_core::ids::RunId::parse("task-1-claude").unwrap(),
+        kind: RequestKind::Command,
+        summary,
+        detail: serde_json::json!({}),
+        state: RequestState::Pending,
+        answer: None,
+        created_ms: 0,
+        decided_ms: None,
+    };
+    assert_eq!(untruncated_summary(&rec("a".repeat(120))), None);
+    let long = format!("{}\u{202E}\nend", "a".repeat(130));
+    assert_eq!(
+        untruncated_summary(&rec(long)),
+        Some(format!("{}\u{FFFD}⏎end", "a".repeat(130)))
+    );
+}
+
+#[tokio::test]
+async fn show_prints_full_sanitised_request() {
+    let env = TestEnv::new();
+    let run = env.new_run("claude").await;
+    let store = env.store().await;
+    let summary = format!("{} rm\x1b[2J -rf \u{202E}x", "a".repeat(200));
+    let a = Ask {
+        kind: RequestKind::Command,
+        summary: summary.clone(),
+        detail: serde_json::json!({"command": "rm\u{202E} -rf", "nested": {"k\u{200B}": ["x\ny"]}}),
+        command: Some("rm -rf".into()),
+        paths: vec![],
+    };
+    let id = store.create_request(&run, &a, now_ms()).await.unwrap();
+    let out = env.herd(["show", &id.to_string()]).assert().success();
+    let out = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(out.contains("kind:    COMMAND\n"), "{out}");
+    assert!(out.contains("run:     task-1-claude\n"), "{out}");
+    assert!(out.contains("state:   pending\n"), "{out}");
+    let full = format!("{} rm\u{FFFD}[2J -rf \u{FFFD}x", "a".repeat(200));
+    assert!(out.contains(&format!("summary: {full}\n")), "{out}");
+    assert!(out.contains("\"command\": \"rm\u{FFFD} -rf\""), "{out}");
+    assert!(out.contains("\"k\u{FFFD}\""), "{out}");
+    assert!(out.contains("\"x⏎y\""), "{out}");
+    assert!(
+        !out.chars()
+            .any(|c| c == '\u{1b}' || c == '\u{202E}' || c == '\u{200B}')
+    );
+    env.herd(["show", "999"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no such request #999"));
+}
+
+#[test]
+fn show_on_empty_repo_creates_no_state() {
+    let env = TestEnv::new();
+    env.herd(["show", "1"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no such request #1"));
+    assert!(!env.paths.herd_dir.exists());
 }
 
 #[test]
