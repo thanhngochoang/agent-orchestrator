@@ -170,9 +170,10 @@ fn validation_text(paths: &HerdPaths, plan: &PlanId, cfg: &HerdConfig) -> Result
                 };
                 let _ = writeln!(
                     out,
-                    "  {}  [{}]  depends on: {deps}",
+                    "  {}  [{}]  depends on: {deps}  {}",
                     sanitise(&t.id),
-                    sanitise(&agents.join(", "))
+                    sanitise(&agents.join(", ")),
+                    sanitise(&t.title)
                 );
             }
             (out, true)

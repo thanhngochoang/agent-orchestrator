@@ -505,7 +505,7 @@ async fn show_draft_valid_and_invalid() {
     assert_eq!(
         out,
         format!(
-            "plan-1  draft  Add CSV\nfile: {}\nvalid: 2 task(s)\n  a  [p]  depends on: -\n  b  [p]  depends on: a\n",
+            "plan-1  draft  Add CSV\nfile: {}\nvalid: 2 task(s)\n  a  [p]  depends on: -  A\n  b  [p]  depends on: a  B\n",
             file.display()
         )
     );
@@ -825,4 +825,31 @@ async fn show_invalid_plan_prints_no_control_chars() {
     let out = out_of(&env.herd(["plan", "show", "plan-1"]).assert().success());
     assert!(out.contains("invalid:"), "{out:?}");
     assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+}
+
+#[tokio::test]
+async fn titles_and_goal_are_sanitised_in_show_and_status() {
+    let env = exec_env();
+    draft_plan(
+        &env,
+        "[[task]]\nid=\"a\"\ntitle=\"T\\u001b[2Kx\"\nagents=[\"p\"]\n",
+    )
+    .await;
+    let show = out_of(&env.herd(["plan", "show", "plan-1"]).assert().success());
+    assert!(show.contains("T\u{FFFD}[2Kx"), "{show:?}");
+    assert!(!show.chars().any(|c| c.is_control() && c != '\n'), "{show:?}");
+    env.herd(["plan", "approve", "plan-1"]).assert().success();
+    let store = env.store().await;
+    store
+        .create_plan("g\u{1b}[2Kg", common::now_ms())
+        .await
+        .unwrap();
+    drop(store);
+    let status = out_of(&env.herd(["status"]).assert().success());
+    assert!(
+        !status.chars().any(|c| c.is_control() && c != '\n'),
+        "{status:?}"
+    );
+    assert!(status.contains("T\u{FFFD}[2Kx"), "{status:?}");
+    env.kill_runs().await;
 }

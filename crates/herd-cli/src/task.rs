@@ -340,7 +340,7 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
     let mut plans = String::new();
     for p in store.list_plans().await? {
         if p.state != herd_core::state::PlanState::Rejected {
-            let _ = writeln!(plans, "{}  {}  {}", p.id, p.state.as_str(), p.goal);
+            let _ = writeln!(plans, "{}  {}  {}", p.id, p.state.as_str(), crate::inbox::sanitise(&p.goal));
         }
     }
     if !plans.is_empty() {
@@ -357,8 +357,8 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
             vec![
                 t.id.to_string(),
                 task_state_str(t.state).into(),
-                t.title.clone(),
-                note,
+                crate::inbox::sanitise(&t.title),
+                crate::inbox::sanitise(&note),
             ]
         })
         .collect();
