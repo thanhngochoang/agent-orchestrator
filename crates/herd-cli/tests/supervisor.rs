@@ -166,8 +166,8 @@ async fn heartbeat_advances_while_running() {
 
 #[tokio::test]
 async fn unimplemented_kind_fails_cleanly() {
-    let env =
-        TestEnv::with_config("[profiles.c]\nkind = \"claude\"\nconfig_dir = \"/nonexistent\"\n");
+    // claude is implemented since M1; codex stays unimplemented until M3.
+    let env = TestEnv::with_config("[profiles.c]\nkind = \"codex\"\nhome = \"/nonexistent\"\n");
     let run = env.new_run("c").await;
     spawn(&env, &run);
     let r = env.wait_terminal(&run).await;

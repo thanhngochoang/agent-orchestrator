@@ -15,13 +15,16 @@ path = "src/main.rs"
 herd-core = { path = "../herd-core" }
 herd-git = { path = "../herd-git" }
 herd-store = { path = "../herd-store" }
+herd-adapters = { path = "../herd-adapters" }
+herd-approvals = { path = "../herd-approvals" }
+herd-verify = { path = "../herd-verify" }
 clap.workspace = true
 anyhow.workspace = true
 toml_edit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
-tokio = { workspace = true, features = ["process", "io-util", "time"] }
+tokio = { workspace = true, features = ["process", "io-util", "time", "sync"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true

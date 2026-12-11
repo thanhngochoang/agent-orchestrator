@@ -173,11 +173,11 @@ fn task_state_str(s: TaskState) -> &'static str {
     }
 }
 
-fn run_state_str(s: &RunState) -> String {
+fn run_state_str(s: &RunState, pending: usize) -> String {
     match s {
         RunState::Starting => "Starting".into(),
         RunState::Running => "Running".into(),
-        RunState::Waiting => "Waiting".into(),
+        RunState::Waiting => format!("waiting ({pending} pending)"),
         RunState::Verifying => "Verifying".into(),
         RunState::Done { .. } => "Done".into(),
         RunState::Failed(_) => "Failed".into(),
@@ -272,6 +272,14 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
     crate::lifecycle::reap_stale(&store, now_ms()).await?;
     let tasks = store.list_tasks().await?;
     let runs = store.list_runs(None).await?;
+    let mut pending: std::collections::HashMap<herd_core::ids::RunId, usize> =
+        std::collections::HashMap::new();
+    for req in store
+        .list_requests(Some(herd_core::request::RequestState::Pending), 0)
+        .await?
+    {
+        *pending.entry(req.run).or_default() += 1;
+    }
     let now = now_ms();
     let task_rows: Vec<Vec<String>> = tasks
         .iter()
@@ -289,7 +297,7 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
             vec![
                 r.id.to_string(),
                 r.profile.to_string(),
-                run_state_str(&r.state),
+                run_state_str(&r.state, pending.get(&r.id).copied().unwrap_or(0)),
                 elapsed(r, now),
                 note(r),
             ]

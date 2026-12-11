@@ -26,11 +26,14 @@ use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use herd_core::config::{HerdConfig, ProfileKind};
+use herd_adapters::claude::Outcome;
+use herd_approvals::Policy;
+use herd_core::config::{HerdConfig, ProfileKind, VerifyConfig};
 use herd_core::env::agent_env;
 use herd_core::ids::RunId;
 use herd_core::state::{FailureKind, RunState};
@@ -39,7 +42,10 @@ use herd_store::{RunRecord, Store};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
+use crate::claude_run::{self, ClaudeDriver, Verdict};
 use crate::paths::HerdPaths;
 use crate::profile::kind_str;
 
@@ -51,13 +57,23 @@ const DRAIN_GRACE: Duration = Duration::from_secs(10);
 /// Test-only override of [`DRAIN_GRACE`] in milliseconds; read only by `supervise`.
 const DRAIN_GRACE_ENV: &str = "HERD_TEST_DRAIN_GRACE_MS";
 
+/// After the claude driver should have seen the end of stdout, how long to
+/// wait for it before aborting it.
+const DRIVER_GRACE: Duration = Duration::from_secs(5);
+/// How often an abort request is looked for while verify runs.
+const ABORT_POLL: Duration = Duration::from_secs(1);
+/// How much of the agent's stderr is kept for `supervisor.log` (claude).
+const STDERR_TAIL: usize = 8 * 1024;
+
 const SUPERVISOR_LOG: &str = "supervisor.log";
 const TRANSCRIPT: &str = "transcript.jsonl";
 const DIFF: &str = "diff.patch";
 /// Written next to `supervisor.log` when the diff could not be computed or stored.
 pub const DIFF_ERROR: &str = "diff.error";
+/// Verify report of a run, next to `transcript.jsonl`.
+pub const VERIFY_JSON: &str = "verify.json";
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -116,10 +132,10 @@ pub fn spawn_supervisor_with_exe(exe: &Path, paths: &HerdPaths, run: &RunId) -> 
 }
 
 /// Appends timestamped lines to `supervisor.log`; never fails the caller.
-struct SupLog(PathBuf);
+pub(crate) struct SupLog(PathBuf);
 
 impl SupLog {
-    fn line(&self, msg: impl Display) {
+    pub(crate) fn line(&self, msg: impl Display) {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.0) {
             let _ = writeln!(f, "[{}] {msg}", now_ms());
         }
@@ -187,7 +203,12 @@ struct Started {
     child: Child,
     pgid: i32,
     worktree: Worktree,
-    transcript: File,
+    transcript: Transcript,
+    /// `herd: <title> (<task>, <profile>)`, for herd's end-of-run commit.
+    commit_message: String,
+    verify: VerifyConfig,
+    /// `Some` for claude profiles: the protocol to drive over stdin/stdout.
+    claude: Option<ClaudeDriver>,
 }
 
 fn kill_group(pgid: i32) {
@@ -210,16 +231,25 @@ async fn start_agent(
         .profiles
         .get(id.as_str())
         .ok_or_else(|| anyhow!("profile \"{id}\" is not defined in herd.toml"))?;
-    if profile.kind != ProfileKind::Exec {
+    if !matches!(profile.kind, ProfileKind::Exec | ProfileKind::Claude) {
         bail!(
-            "profile \"{id}\": kind \"{}\" adapter not implemented until M1/M3",
+            "profile \"{id}\": kind \"{}\" adapter not implemented until M3",
             kind_str(profile.kind)
         );
     }
-    let (program, args) = profile
-        .command
-        .split_first()
-        .ok_or_else(|| anyhow!("profile \"{id}\" has an empty command"))?;
+    let exec_argv = match profile.kind {
+        ProfileKind::Exec => Some(
+            profile
+                .command
+                .split_first()
+                .ok_or_else(|| anyhow!("profile \"{id}\" has an empty command"))?,
+        ),
+        _ => None,
+    };
+    let claude_dir = match profile.kind {
+        ProfileKind::Claude => Some(claude_run::config_dir_env(id, profile)?),
+        _ => None,
+    };
     let task = store
         .get_task(&rec.task)
         .await?
@@ -242,16 +272,32 @@ async fn start_agent(
         )
         .await?;
 
-    let base: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
-    let env = agent_env(
-        &base,
-        &[
-            ("HERD_RUN_ID".into(), rec.id.to_string()),
-            ("HERD_PROMPT".into(), task.prompt),
-        ],
-    );
+    let run_id = ("HERD_RUN_ID".to_string(), rec.id.to_string());
+    let mut cmd = match (exec_argv, claude_dir) {
+        (Some((program, args)), _) => {
+            let env = agent_env(
+                &base_env(),
+                &[run_id, ("HERD_PROMPT".into(), task.prompt.clone())],
+            );
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .current_dir(&worktree.path)
+                .env_clear()
+                .envs(env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+            cmd
+        }
+        (None, Some(dir_env)) => {
+            // The prompt goes over stdin, never through the environment.
+            let env = agent_env(&base_env(), &[run_id, dir_env]);
+            claude_run::command(profile, &worktree.path, env)
+        }
+        (None, None) => unreachable!("kind checked above"),
+    };
+
     let current = store
         .get_run(&rec.id)
         .await?
@@ -264,17 +310,14 @@ async fn start_agent(
     let transcript = File::create(&transcript_path)
         .with_context(|| format!("cannot create {}", transcript_path.display()))?;
 
-    let child = Command::new(program)
-        .args(args)
-        .current_dir(&worktree.path)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("cannot start agent command {:?}", profile.command))?;
+    let mut child = cmd.spawn().with_context(|| match profile.kind {
+        ProfileKind::Exec => format!("cannot start agent command {:?}", profile.command),
+        _ => format!(
+            "cannot start {} binary {:?}",
+            kind_str(profile.kind),
+            cmd.as_std().get_program()
+        ),
+    })?;
     let pgid = child
         .id()
         .ok_or_else(|| anyhow!("agent exited before its pid was known"))? as i32;
@@ -294,49 +337,131 @@ async fn start_agent(
         kill_group(pgid);
         return Err(anyhow::Error::new(e).context("cannot record the running agent"));
     }
+    let claude = match profile.kind {
+        ProfileKind::Claude => Some(ClaudeDriver {
+            stdin: child.stdin.take().expect("stdin is piped"),
+            prompt: task.prompt.clone(),
+            policy: Policy {
+                worktree: worktree.path.clone(),
+                auto_approve: profile.auto_approve.clone(),
+            },
+            approval_timeout: cfg.project.approval_timeout,
+        }),
+        _ => None,
+    };
     Ok(Some(Started {
         child,
         pgid,
         worktree,
-        transcript,
+        transcript: Transcript(Arc::new(Mutex::new(transcript))),
+        commit_message: format!("herd: {} ({}, {})", task.title, rec.task, id),
+        verify: cfg.verify,
+        claude,
     }))
+}
+
+fn base_env() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
 }
 
 #[derive(Serialize)]
 struct TranscriptLine<'a> {
     t_ms: i64,
-    stream: &'static str,
+    stream: &'a str,
     line: &'a str,
 }
 
+/// `transcript.jsonl`, shared by the output pumps, the claude driver and the
+/// broker. Each record is written with a single `write_all` under the lock,
+/// so records never interleave.
+#[derive(Clone)]
+pub(crate) struct Transcript(Arc<Mutex<File>>);
+
+impl Transcript {
+    pub(crate) fn record(&self, stream: &str, line: &str) -> io::Result<()> {
+        let mut rec = serde_json::to_vec(&TranscriptLine {
+            t_ms: now_ms(),
+            stream,
+            line,
+        })?;
+        rec.push(b'\n');
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("transcript lock poisoned"))?
+            .write_all(&rec)
+    }
+}
+
 /// Copies one output stream into the transcript, one JSON object per `\n`-line
-/// (a final unterminated line is kept). Each record is written with a single
-/// `write_all` under the shared lock, so records never interleave.
+/// (a final unterminated line is kept), and forwards each line to `forward`
+/// while its receiver is alive. Returns the last [`STDERR_TAIL`] bytes read.
 async fn pump<R: AsyncRead + Unpin>(
     reader: R,
     stream: &'static str,
-    out: Arc<Mutex<File>>,
-) -> io::Result<()> {
+    out: Transcript,
+    mut forward: Option<mpsc::Sender<String>>,
+) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
     loop {
         buf.clear();
         if reader.read_until(b'\n', &mut buf).await? == 0 {
-            return Ok(());
+            return Ok(tail);
+        }
+        tail.extend_from_slice(&buf);
+        if tail.len() > STDERR_TAIL {
+            tail.drain(..tail.len() - STDERR_TAIL);
         }
         if buf.last() == Some(&b'\n') {
             buf.pop();
         }
         let text = String::from_utf8_lossy(&buf);
-        let mut rec = serde_json::to_vec(&TranscriptLine {
-            t_ms: now_ms(),
-            stream,
-            line: &text,
-        })?;
-        rec.push(b'\n');
-        out.lock()
-            .map_err(|_| io::Error::other("transcript lock poisoned"))?
-            .write_all(&rec)?;
+        out.record(stream, &text)?;
+        if let Some(tx) = &forward
+            && tx.send(text.into_owned()).await.is_err()
+        {
+            // The driver is done; keep recording.
+            forward = None;
+        }
+    }
+}
+
+/// Waits for `fut` while writing the run's heartbeat every 5 s.
+async fn heartbeat_while<F: Future>(store: &Store, run: &RunId, log: &SupLog, fut: F) -> F::Output {
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(HEARTBEAT_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            out = &mut fut => return out,
+            _ = tick.tick() => {
+                if let Err(e) = store.heartbeat(run, now_ms()).await {
+                    log.line(format_args!("heartbeat failed: {e}"));
+                }
+            }
+        }
+    }
+}
+
+/// Resolves when the claude driver finishes; never for exec runs.
+async fn join_driver(h: &mut Option<JoinHandle<Outcome>>) -> Outcome {
+    match h {
+        Some(h) => h.await.unwrap_or(Outcome::EndOfOutput),
+        None => std::future::pending().await,
+    }
+}
+
+async fn abort_requested(store: &Store, run: &RunId, log: &SupLog) -> bool {
+    match store.get_run(run).await {
+        Ok(Some(r)) => r.abort_requested,
+        Ok(None) => false,
+        Err(e) => {
+            log.line(format_args!("cannot re-read run: {e}"));
+            false
+        }
     }
 }
 
@@ -353,20 +478,35 @@ async fn monitor(
         pgid,
         worktree,
         transcript,
+        commit_message,
+        verify,
+        claude,
     } = started;
-    let transcript = Arc::new(Mutex::new(transcript));
+    let is_claude = claude.is_some();
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
-    let out_task = tokio::spawn(pump(stdout, "stdout", transcript.clone()));
-    let err_task = tokio::spawn(pump(stderr, "stderr", transcript));
+    let (mut driver, forward) = match claude {
+        Some(c) => {
+            let (tx, rx) = mpsc::channel(256);
+            let h = claude_run::spawn_drive(store, run, c, rx, &transcript);
+            (Some(h), Some(tx))
+        }
+        None => (None, None),
+    };
+    let out_task = tokio::spawn(pump(stdout, "stdout", transcript.clone(), forward));
+    let err_task = tokio::spawn(pump(stderr, "stderr", transcript.clone(), None));
+    // Resolves to the stderr tail once both streams are drained.
     let readers = async {
+        let mut stderr_tail = Vec::new();
         for (name, task) in [("stdout", out_task), ("stderr", err_task)] {
             match task.await {
-                Ok(Ok(())) => {}
+                Ok(Ok(tail)) if name == "stderr" => stderr_tail = tail,
+                Ok(Ok(_)) => {}
                 Ok(Err(e)) => log.line(format_args!("reading agent {name} failed: {e}")),
                 Err(e) => log.line(format_args!("agent {name} reader crashed: {e}")),
             }
         }
+        stderr_tail
     };
     tokio::pin!(readers);
 
@@ -376,20 +516,41 @@ async fn monitor(
     let mut status: Option<io::Result<ExitStatus>> = None;
     let mut drain_deadline = None;
     let mut readers_done = false;
+    let mut stderr_tail = Vec::new();
     let mut killed_leftovers = false;
+    let mut outcome: Option<Outcome> = None;
+    let mut result_deadline = None;
+    let mut killed_after_result = false;
     while status.is_none() || !readers_done {
         tokio::select! {
             s = child.wait(), if status.is_none() => {
                 status = Some(s);
                 drain_deadline = Some(tokio::time::Instant::now() + drain_grace);
             }
-            () = &mut readers, if !readers_done => readers_done = true,
+            tail = &mut readers, if !readers_done => {
+                readers_done = true;
+                stderr_tail = tail;
+            }
             () = tokio::time::sleep_until(drain_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if drain_deadline.is_some() && !readers_done && !killed_leftovers =>
             {
                 log.line("agent exited but its output is still open; killing its process group");
                 kill_group(pgid);
                 killed_leftovers = true;
+            }
+            o = join_driver(&mut driver), if driver.is_some() && outcome.is_none() => {
+                // drive has closed stdin; claude should now exit on its own.
+                if matches!(o, Outcome::Result(_)) && status.is_none() {
+                    result_deadline = Some(tokio::time::Instant::now() + drain_grace);
+                }
+                outcome = Some(o);
+            }
+            () = tokio::time::sleep_until(result_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if result_deadline.is_some() && status.is_none() && !killed_after_result =>
+            {
+                log.line("agent did not exit after its result; killing its process group");
+                kill_group(pgid);
+                killed_after_result = true;
             }
             _ = tick.tick() => {
                 if let Err(e) = store.heartbeat(run, now_ms()).await {
@@ -401,6 +562,35 @@ async fn monitor(
     // Stdio-detached leftovers (e.g. `nohup x >/dev/null &`) must not touch the
     // worktree after the diff is taken. ESRCH (group already gone) is ignored.
     kill_group(pgid);
+    // stdout is closed, so drive sees the end of its input and returns after
+    // handling every line (a final `result` included). Bounded anyway: a
+    // response write blocked on a full pipe ends once the group is dead.
+    if outcome.is_none()
+        && let Some(mut h) = driver.take()
+    {
+        let o = match tokio::time::timeout(DRIVER_GRACE, &mut h).await {
+            Ok(r) => r.unwrap_or(Outcome::EndOfOutput),
+            Err(_) => {
+                log.line("claude driver did not finish; aborting it");
+                h.abort();
+                Outcome::EndOfOutput
+            }
+        };
+        outcome = Some(o);
+    }
+    // In-flight broker waits were dropped with the driver: nothing may stay
+    // pending, and a Waiting run goes back to Running before it ends.
+    expire_requests(store, run, log).await;
+    if let Err(e) = store.sync_waiting(run).await {
+        log.line(format_args!("cannot leave Waiting: {e}"));
+    }
+    if is_claude && !stderr_tail.is_empty() {
+        log.line(format_args!(
+            "agent stderr (last {} bytes):\n{}",
+            stderr_tail.len(),
+            String::from_utf8_lossy(&stderr_tail).trim_end()
+        ));
+    }
 
     let status = status.expect("loop ends only after the agent exited");
     let exit_code = status.as_ref().ok().and_then(|s| s.code());
@@ -413,6 +603,72 @@ async fn monitor(
     }
     if let Err(e) = store.set_exit_code(run, exit_code).await {
         log.line(format_args!("cannot record exit code: {e}"));
+    }
+
+    // Commit and diff before verify, so files verify creates stay out of both.
+    heartbeat_while(
+        store,
+        run,
+        log,
+        commit_and_diff(&worktree, &commit_message, dir, log),
+    )
+    .await;
+
+    let verdict = match (&outcome, &status) {
+        (Some(o), _) => claude_run::verdict(o, exit_code),
+        (None, Ok(s)) if s.success() => Verdict::Verify,
+        (None, Ok(_)) => Verdict::Failed(FailureKind::TaskFailed),
+        (None, Err(_)) => Verdict::Failed(FailureKind::Unknown),
+    };
+    let next = if abort_requested(store, run, log).await {
+        RunState::Aborted
+    } else {
+        match verdict {
+            Verdict::Verify => {
+                store
+                    .set_run_state(run, &RunState::Verifying)
+                    .await
+                    .with_context(|| format!("cannot mark run {run} as Verifying"))?;
+                verify_phase(store, run, &worktree, &verify, dir, log).await
+            }
+            Verdict::Failed(kind) => {
+                if let Some(o) = &outcome
+                    && let Ok(Some(rec)) = store.get_run(run).await
+                {
+                    claude_run::mark_profile(store, &rec.profile, &kind, o, log).await;
+                }
+                RunState::Failed(kind)
+            }
+        }
+    };
+    log.line(format_args!("run finished: {next:?}"));
+    let result = store
+        .set_run_state(run, &next)
+        .await
+        .with_context(|| format!("cannot mark run {run} as {next:?}"));
+    expire_requests(store, run, log).await;
+    result
+}
+
+async fn expire_requests(store: &Store, run: &RunId, log: &SupLog) {
+    match store.expire_pending_for_run(run, now_ms()).await {
+        Ok(0) => {}
+        Ok(n) => log.line(format_args!("expired {n} pending request(s)")),
+        Err(e) => log.line(format_args!("cannot expire pending requests: {e}")),
+    }
+}
+
+/// herd's own commit of the agent's work (hooks disabled), then `diff.patch`.
+/// A failing commit (e.g. no git identity) is only logged; a failing diff is
+/// logged and leaves [`DIFF_ERROR`].
+async fn commit_and_diff(worktree: &Worktree, message: &str, dir: &Path, log: &SupLog) {
+    let wt_path = worktree.path.clone();
+    let msg = message.to_string();
+    match tokio::task::spawn_blocking(move || herd_git::commit_all(&wt_path, &msg)).await {
+        Ok(Ok(true)) => log.line(format_args!("committed the agent's work: {message}")),
+        Ok(Ok(false)) => log.line("nothing to commit"),
+        Ok(Err(e)) => log.line(format_args!("cannot commit the agent's work: {e}")),
+        Err(e) => log.line(format_args!("commit task crashed: {e}")),
     }
 
     let diff_path = dir.join(DIFF);
@@ -433,27 +689,59 @@ async fn monitor(
             log.line(format_args!("cannot write {DIFF_ERROR}: {e}"));
         }
     }
+}
 
-    let abort_requested = match store.get_run(run).await {
-        Ok(Some(r)) => r.abort_requested,
-        Ok(None) => false,
-        Err(e) => {
-            log.line(format_args!("cannot re-read run: {e}"));
-            false
+/// Runs `[verify]` in the worktree (heartbeat continues) and writes
+/// `verify.json`. An abort requested meanwhile stops the running command and
+/// ends the run `Aborted`.
+async fn verify_phase(
+    store: &Store,
+    run: &RunId,
+    worktree: &Worktree,
+    verify: &VerifyConfig,
+    dir: &Path,
+    log: &SupLog,
+) -> RunState {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let watcher = tokio::spawn({
+        let (store, run, cancelled) = (store.clone(), run.clone(), cancelled.clone());
+        async move {
+            loop {
+                if let Ok(Some(r)) = store.get_run(&run).await
+                    && r.abort_requested
+                {
+                    cancelled.store(true, Ordering::SeqCst);
+                    return;
+                }
+                tokio::time::sleep(ABORT_POLL).await;
+            }
         }
-    };
-    let next = match &status {
-        _ if abort_requested => RunState::Aborted,
-        Ok(s) if s.success() => RunState::Done {
-            verify_passed: None,
-        },
-        Ok(_) => RunState::Failed(FailureKind::TaskFailed),
-        Err(_) => RunState::Failed(FailureKind::Unknown),
-    };
-    log.line(format_args!("run finished: {next:?}"));
-    store
-        .set_run_state(run, &next)
-        .await
-        .with_context(|| format!("cannot mark run {run} as {next:?}"))?;
-    Ok(())
+    });
+    let env = agent_env(&base_env(), &[("HERD_RUN_ID".into(), run.to_string())]);
+    let flag = cancelled.clone();
+    let report = heartbeat_while(
+        store,
+        run,
+        log,
+        herd_verify::run_verify(
+            &worktree.path,
+            &verify.commands,
+            verify.timeout,
+            &env,
+            dir,
+            move || flag.load(Ordering::SeqCst),
+        ),
+    )
+    .await;
+    watcher.abort();
+    if let Err(e) = herd_verify::write_report(&dir.join(VERIFY_JSON), &report) {
+        log.line(format_args!("cannot write {VERIFY_JSON}: {e}"));
+    }
+    if cancelled.load(Ordering::SeqCst) || abort_requested(store, run, log).await {
+        RunState::Aborted
+    } else {
+        RunState::Done {
+            verify_passed: report.passed,
+        }
+    }
 }

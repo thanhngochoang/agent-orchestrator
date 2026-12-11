@@ -29,6 +29,7 @@ pub struct Worktree {
 
 struct Out {
     ok: bool,
+    code: Option<i32>,
     stdout: Vec<u8>,
     stderr: String,
     args: String,
@@ -46,6 +47,7 @@ fn run(dir: &Path, args: &[&str]) -> Result<Out, GitError> {
         .output()?;
     Ok(Out {
         ok: out.status.success(),
+        code: out.status.code(),
         stdout: out.stdout,
         stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         args: args.join(" "),
@@ -230,4 +232,40 @@ pub fn worktree_diff(worktree: &Path, base_commit: &str) -> Result<Vec<u8>, GitE
             base_commit,
         ],
     )
+}
+
+/// Stages everything in the worktree and commits it with `message`, bypassing
+/// every hook (`core.hooksPath=/dev/null`, `--no-verify`): the agent may have
+/// changed the repo's hooks or config, and herd must not run that code.
+/// Uses the user's git identity. Returns `false` when there was nothing to commit.
+pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
+    // Without its own `.git`, git would walk up and commit to the *enclosing* repo.
+    if !worktree.join(".git").exists() {
+        return Err(GitError::NotARepo);
+    }
+    run_ok(worktree, &["add", "-A"])?;
+    let staged = run(worktree, &["diff", "--cached", "--quiet"])?;
+    match staged.code {
+        Some(0) => return Ok(false),
+        Some(1) => {}
+        _ => {
+            return Err(GitError::Command {
+                args: staged.args,
+                stderr: staged.stderr,
+            });
+        }
+    }
+    run_ok(
+        worktree,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-verify",
+            "--quiet",
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(true)
 }

@@ -117,6 +117,11 @@ impl TestEnv {
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
+        // herd's own end-of-run commit uses the repo's git identity; give the
+        // test repo one so the result does not depend on the developer's config.
+        git(&repo, &["config", "user.name", "test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
         // Library code reads HERD_HOME from the process env; tests only use it
         // through child processes or by constructing paths explicitly.
         let paths = HerdPaths::for_repo(repo.clone(), herd_home.clone());
@@ -269,6 +274,126 @@ impl TestEnv {
     pub fn diff(&self, run: &RunId) -> String {
         String::from_utf8_lossy(&std::fs::read(self.run_dir(run).join("diff.patch")).unwrap())
             .into_owned()
+    }
+}
+
+/// Fake `claude` CLI driven by `$CLAUDE_CONFIG_DIR/scenario` (read on fd 3,
+/// so `read` consumes the process's stdin). Commands: `emit <json>`, `read`
+/// (one stdin line appended to `received.jsonl`), `sleep <s>`,
+/// `stderr <text>`, `exit <n>`, `wait-eof`. Argv goes to `argv.txt`.
+pub fn fake_claude_script() -> String {
+    format!(
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo '2.1.319 (Claude Code)'; exit 0 ;;
+  --help) cat <<'HERD_FAKE_HELP_EOF'
+{help}HERD_FAKE_HELP_EOF
+    exit 0 ;;
+esac
+: > "$CLAUDE_CONFIG_DIR/argv.txt"
+for a in "$@"; do printf '%s\n' "$a" >> "$CLAUDE_CONFIG_DIR/argv.txt"; done
+exec 3< "$CLAUDE_CONFIG_DIR/scenario"
+while IFS= read -r line <&3; do
+  cmd=${{line%% *}}
+  arg=${{line#* }}
+  case "$cmd" in
+    emit) printf '%s\n' "$arg" ;;
+    read) IFS= read -r got; printf '%s\n' "$got" >> "$CLAUDE_CONFIG_DIR/received.jsonl" ;;
+    sleep) sleep "$arg" ;;
+    stderr) printf '%s\n' "$arg" >&2 ;;
+    exit) exit "$arg" ;;
+    wait-eof) cat > /dev/null ;;
+  esac
+done
+exit 0
+"#,
+        help = include_str!("../fixtures/fake-cli/claude-help.txt")
+    )
+}
+
+impl TestEnv {
+    /// Temp directory holding the repo, `HERD_HOME` and fake CLI state.
+    pub fn root(&self) -> PathBuf {
+        self.repo.parent().unwrap().to_path_buf()
+    }
+
+    /// `config_dir` of a profile created by [`TestEnv::with_fake_claude`].
+    pub fn claude_dir(&self, profile: &str) -> PathBuf {
+        self.root().join(format!("claude-{profile}"))
+    }
+
+    /// A repo with one `claude` profile backed by the fake CLI running
+    /// `scenario`. `extra_toml` is appended after the profile table, so bare
+    /// keys (e.g. `auto_approve = [...]`) land in the profile and later
+    /// tables (e.g. `[project]`) work as usual.
+    pub fn with_fake_claude(profile: &str, scenario: &str, extra_toml: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let env = Self::new();
+        let dir = env.claude_dir(profile);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        std::fs::write(dir.join("scenario"), scenario).unwrap();
+        let bin = env.root().join("fake-claude");
+        write_executable(&bin, &fake_claude_script());
+        let q = |p: &Path| toml_edit::Value::from(p.to_str().unwrap()).to_string();
+        let toml = format!(
+            "[profiles.{profile}]\nkind = \"claude\"\nconfig_dir = {}\nbinary = {}\n{extra_toml}\n",
+            q(&dir),
+            q(&bin)
+        );
+        std::fs::write(&env.paths.config, toml).unwrap();
+        env
+    }
+
+    /// Lines the fake claude read from its stdin, parsed as JSON.
+    pub fn claude_received(&self, profile: &str) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(self.claude_dir(profile).join("received.jsonl"))
+            .unwrap_or_default();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Polls until the run has exactly `n` requests; panics after 20 s.
+    pub async fn wait_requests(&self, run: &RunId, n: usize) -> Vec<herd_store::RequestRecord> {
+        let store = self.store().await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let reqs: Vec<_> = store
+                .list_requests(None, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| &r.run == run)
+                .collect();
+            if reqs.len() == n {
+                return reqs;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "timed out waiting for {n} request(s) of {run}; have {reqs:?}\nsupervisor.log:\n{}",
+                    self.supervisor_log(run)
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Runs git in the main repo (test identity) and returns trimmed stdout.
+    pub fn git_stdout(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 }
 

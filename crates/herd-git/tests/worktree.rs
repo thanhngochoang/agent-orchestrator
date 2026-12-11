@@ -209,3 +209,47 @@ fn main_repo_root_from_main_tree_linked_worktree_and_bare() {
         other => panic!("{other:?}"),
     }
 }
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn commit_all_commits_only_when_something_changed() {
+    let repo = init_repo();
+    // commit_all uses the repo's own identity, like herd does for the user.
+    git(repo.path(), &["config", "user.name", "test"]);
+    git(
+        repo.path(),
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(repo.path(), &["config", "commit.gpgsign", "false"]);
+    let wt = create_worktree(
+        repo.path(),
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("p"),
+        "main",
+    )
+    .unwrap();
+    assert!(!commit_all(&wt.path, "nothing").unwrap());
+    assert_eq!(git_out(&wt.path, &["rev-parse", "HEAD"]), wt.base_commit);
+
+    std::fs::write(wt.path.join("new.txt"), "hi\n").unwrap();
+    assert!(commit_all(&wt.path, "herd: t (task-1, p)").unwrap());
+    assert_eq!(
+        git_out(&wt.path, &["log", "-1", "--format=%s", &wt.branch]),
+        "herd: t (task-1, p)"
+    );
+    assert_eq!(git_out(&wt.path, &["status", "--porcelain"]), "");
+    assert!(!commit_all(&wt.path, "again").unwrap());
+}
