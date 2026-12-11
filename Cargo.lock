@@ -548,6 +548,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "herd-approvals"
+version = "0.1.0"
+dependencies = [
+ "herd-core",
+ "herd-store",
+ "serde_json",
+ "shell-words",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "herd-cli"
 version = "0.1.0"
 dependencies = [
@@ -1297,6 +1309,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "shell-words"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shlex"

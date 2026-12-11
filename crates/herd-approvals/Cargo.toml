@@ -1,0 +1,14 @@
+[package]
+name = "herd-approvals"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+herd-core = { path = "../herd-core" }
+herd-store = { path = "../herd-store" }
+shell-words.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
