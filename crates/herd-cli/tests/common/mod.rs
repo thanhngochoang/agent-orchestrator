@@ -87,6 +87,26 @@ impl TestEnv {
         ))
     }
 
+    /// A repo whose `herd.toml` holds several `exec` profiles, each running `sh -c <cmd>`.
+    pub fn with_exec_profiles(profiles: &[(&str, &str)]) -> Self {
+        Self::with_config(&Self::exec_profiles_toml("", profiles))
+    }
+
+    /// Raw `herd.toml` text: `head` followed by the given `sh -c` exec profiles.
+    pub fn exec_profiles_toml(head: &str, profiles: &[(&str, &str)]) -> String {
+        let mut out = String::from(head);
+        for (id, cmd) in profiles {
+            let mut argv = toml_edit::Array::new();
+            for a in ["sh", "-c", cmd] {
+                argv.push(a);
+            }
+            out.push_str(&format!(
+                "\n[profiles.{id}]\nkind = \"exec\"\ncommand = {argv}\n"
+            ));
+        }
+        out
+    }
+
     /// A repo with the given raw `herd.toml`.
     pub fn with_config(toml: &str) -> Self {
         let env = Self::new();
@@ -133,6 +153,40 @@ impl TestEnv {
                 );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Polls until the task is Ready; panics with the task and run states after 20 s.
+    pub async fn wait_task_ready(&self, task: &str) {
+        let store = self.store().await;
+        let id = TaskId::parse(task).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let t = store.get_task(&id).await.unwrap().expect("task exists");
+            if t.state == herd_core::state::TaskState::Ready {
+                return;
+            }
+            if Instant::now() > deadline {
+                let runs = store.list_runs(Some(&id)).await.unwrap();
+                panic!("timed out waiting for {task} to be Ready; task {t:?}; runs {runs:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Kills every recorded agent process group and supervisor so tests leave no strays.
+    pub async fn kill_runs(&self) {
+        let store = self.store().await;
+        for r in store.list_runs(None).await.unwrap() {
+            // SAFETY: plain signal delivery to pids recorded by our own children.
+            unsafe {
+                if let Some(pg) = r.agent_pgid {
+                    libc::kill(-pg, libc::SIGKILL);
+                }
+                if let Some(p) = r.supervisor_pid {
+                    libc::kill(p, libc::SIGKILL);
+                }
+            }
         }
     }
 

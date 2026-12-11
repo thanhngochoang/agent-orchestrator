@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use herd_cli::paths::HerdPaths;
 use herd_cli::profile;
+use herd_cli::task;
 use herd_core::config::ProfileKind;
 use herd_core::ids::{ProfileId, RunId};
 
@@ -26,10 +27,17 @@ enum Cmd {
     /// Manage tasks
     #[command(subcommand)]
     Task(TaskCmd),
+    /// Show tasks and runs
     Status,
+    /// Print a task's agent transcripts
     Logs {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        task: String,
+        /// Only this agent's run
+        #[arg(long)]
+        agent: Option<String>,
+        /// Keep following until the runs end
+        #[arg(short = 'f', long)]
+        follow: bool,
     },
     Abort {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -40,9 +48,7 @@ enum Cmd {
         args: Vec<String>,
     },
     #[command(name = "__supervise", hide = true)]
-    Supervise {
-        run_id: String,
-    },
+    Supervise { run_id: String },
 }
 
 #[derive(Subcommand)]
@@ -67,9 +73,18 @@ enum ProfileCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
+    /// Create a task and start one run per agent
     Add {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        title: String,
+        /// Comma-separated profile ids
+        #[arg(long, required = true, value_delimiter = ',')]
+        agents: Vec<String>,
+        /// Prompt for the agents (defaults to the title)
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Path the task may touch (repeatable; enforced from M2)
+        #[arg(long)]
+        scope: Vec<String>,
     },
 }
 
@@ -97,6 +112,13 @@ impl From<Kind> for ProfileKind {
 fn not_implemented(what: &str) -> Result<i32> {
     eprintln!("herd: {what}: not implemented yet");
     Ok(2)
+}
+
+fn block_on<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(f)
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -133,9 +155,35 @@ fn run(cli: Cli) -> Result<i32> {
             print!("{table}");
             Ok(i32::from(!all_ok))
         }
-        Cmd::Task(TaskCmd::Add { .. }) => not_implemented("task add"),
-        Cmd::Status => not_implemented("status"),
-        Cmd::Logs { .. } => not_implemented("logs"),
+        Cmd::Task(TaskCmd::Add {
+            title,
+            agents,
+            prompt,
+            scope,
+        }) => {
+            let paths = paths()?;
+            let args = task::AddArgs {
+                title,
+                agents,
+                prompt,
+                scope,
+            };
+            let (out, code) = block_on(task::add_task(&paths, args))?;
+            print!("{out}");
+            Ok(code)
+        }
+        Cmd::Status => {
+            print!("{}", block_on(task::status(&paths()?))?);
+            Ok(0)
+        }
+        Cmd::Logs {
+            task,
+            agent,
+            follow,
+        } => {
+            block_on(task::logs(&paths()?, &task, agent.as_deref(), follow))?;
+            Ok(0)
+        }
         Cmd::Abort { .. } => not_implemented("abort"),
         Cmd::Clean { .. } => not_implemented("clean"),
         Cmd::Supervise { run_id } => {
