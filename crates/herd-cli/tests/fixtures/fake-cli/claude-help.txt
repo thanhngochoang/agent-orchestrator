@@ -1,0 +1,13 @@
+# SYNTHETIC help text (no real output was saved at M-1); contains every flag in required_features(claude).
+Usage: claude [options] [command] [prompt]
+
+Options:
+  -p, --print                     Print response and exit
+  --input-format <format>         Input format: text or stream-json
+  --output-format <format>        Output format: text, json or stream-json
+  --permission-mode <mode>        Permission mode for the session
+  --permission-prompts <mode>     Route permission prompts (see --permission-prompt-tool stdio)
+  --setting-sources <sources>     Comma-separated setting sources (user, project, local)
+  --strict-mcp-config             Only use MCP servers from --mcp-config
+  --settings <file-or-json>       Path to a settings JSON file or a JSON string
+  -h, --help                      Display help for command

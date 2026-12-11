@@ -61,8 +61,7 @@ enum ProfileCmd {
         id: String,
     },
     Check {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        id: Option<String>,
     },
 }
 
@@ -128,7 +127,12 @@ fn run(cli: Cli) -> Result<i32> {
             let id = ProfileId::parse(&id)?;
             profile::run_login(&paths()?, &id)
         }
-        Cmd::Profile(ProfileCmd::Check { .. }) => not_implemented("profile check"),
+        Cmd::Profile(ProfileCmd::Check { id }) => {
+            let id = id.as_deref().map(ProfileId::parse).transpose()?;
+            let (table, all_ok) = herd_cli::check::check_command(&paths()?, id.as_ref())?;
+            print!("{table}");
+            Ok(i32::from(!all_ok))
+        }
         Cmd::Task(TaskCmd::Add { .. }) => not_implemented("task add"),
         Cmd::Status => not_implemented("status"),
         Cmd::Logs { .. } => not_implemented("logs"),

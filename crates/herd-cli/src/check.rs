@@ -1,0 +1,259 @@
+//! `herd profile check`: static checks of a profile's CLI and config dir.
+
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use herd_core::config::{HerdConfig, ProfileConfig, ProfileKind};
+use herd_core::ids::ProfileId;
+
+use crate::paths::HerdPaths;
+use crate::profile::{default_binary, kind_str};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckStatus {
+    Ok {
+        version: String,
+    },
+    Missing {
+        binary: String,
+    },
+    Unsupported {
+        version: String,
+        missing: Vec<String>,
+    },
+    BadPermissions {
+        dir: PathBuf,
+        mode: u32,
+    },
+    NotConfigured {
+        reason: String,
+    },
+}
+
+impl CheckStatus {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+}
+
+/// Substrings that must appear in `<bin> --help`.
+pub fn required_features(kind: ProfileKind) -> &'static [&'static str] {
+    match kind {
+        ProfileKind::Claude => &[
+            "--input-format",
+            "--output-format",
+            "--permission-mode",
+            "--setting-sources",
+            "--strict-mcp-config",
+            "--settings",
+            // Hidden flag, but named in the description of `--permission-prompts` (M-1, 2.1.319).
+            "--permission-prompt-tool",
+        ],
+        ProfileKind::Antigravity => &["acp"],
+        // Provisional, unverified: confirm at M3.
+        ProfileKind::Codex | ProfileKind::Local => &["app-server"],
+        ProfileKind::Exec => &[],
+    }
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Resolve a program: a path with a separator is used as-is, a bare name is searched on PATH.
+fn resolve_binary(bin: &Path) -> Option<PathBuf> {
+    if bin.components().count() > 1 || bin.is_absolute() {
+        return is_executable_file(bin).then(|| bin.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(bin))
+        .find(|c| is_executable_file(c))
+}
+
+/// Run `bin arg` with a timeout; stdout, falling back to stderr when stdout is empty.
+fn run_probe(bin: &Path, arg: &str) -> Option<String> {
+    let mut child = Command::new(bin)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    // Drain pipes on threads so a chatty CLI cannot block on a full pipe.
+    let mut out = child.stdout.take()?;
+    let mut err = child.stderr.take()?;
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err.read_to_end(&mut b);
+        b
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < PROBE_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Grandchildren may keep the pipes open; do not join the readers.
+                return None;
+            }
+        }
+    }
+    let o = t_out.join().ok()?;
+    let e = t_err.join().ok()?;
+    let o = String::from_utf8_lossy(&o).into_owned();
+    Some(if o.trim().is_empty() {
+        String::from_utf8_lossy(&e).into_owned()
+    } else {
+        o
+    })
+}
+
+fn check_dir(dir: &Path) -> Option<CheckStatus> {
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {
+            let mode = m.permissions().mode() & 0o777;
+            (mode != 0o700).then(|| CheckStatus::BadPermissions {
+                dir: dir.to_path_buf(),
+                mode,
+            })
+        }
+        _ => Some(CheckStatus::NotConfigured {
+            reason: format!(
+                "config dir {} is missing (run `herd profile add` / `herd profile login`)",
+                dir.display()
+            ),
+        }),
+    }
+}
+
+pub fn check_profile(_id: &ProfileId, p: &ProfileConfig) -> CheckStatus {
+    if p.kind == ProfileKind::Exec {
+        let Some(cmd) = p.command.first() else {
+            return CheckStatus::NotConfigured {
+                reason: "exec profile has an empty `command`".into(),
+            };
+        };
+        return match resolve_binary(Path::new(cmd)) {
+            Some(_) => CheckStatus::Ok {
+                version: "-".into(),
+            },
+            None => CheckStatus::Missing {
+                binary: cmd.clone(),
+            },
+        };
+    }
+
+    let bin = p
+        .binary
+        .clone()
+        .or_else(|| default_binary(p.kind).map(PathBuf::from))
+        .expect("non-exec kinds have a default binary");
+    let Some(resolved) = resolve_binary(&bin) else {
+        return CheckStatus::Missing {
+            binary: bin.display().to_string(),
+        };
+    };
+
+    let Some(ver_out) = run_probe(&resolved, "--version") else {
+        return CheckStatus::NotConfigured {
+            reason: "`--version` failed or timed out".into(),
+        };
+    };
+    let version = ver_out.lines().next().unwrap_or("").trim().to_string();
+
+    let Some(help) = run_probe(&resolved, "--help") else {
+        return CheckStatus::NotConfigured {
+            reason: "`--help` failed or timed out".into(),
+        };
+    };
+    let missing: Vec<String> = required_features(p.kind)
+        .iter()
+        .filter(|f| !help.contains(**f))
+        .map(|f| (*f).to_string())
+        .collect();
+    if !missing.is_empty() {
+        return CheckStatus::Unsupported { version, missing };
+    }
+
+    if let Some(dir) = p.config_dir.as_ref().or(p.home.as_ref())
+        && let Some(bad) = check_dir(dir)
+    {
+        return bad;
+    }
+
+    if p.kind == ProfileKind::Local && (p.endpoint.is_none() || p.model.is_none()) {
+        return CheckStatus::NotConfigured {
+            reason: "local profile needs both `endpoint` and `model`".into(),
+        };
+    }
+    CheckStatus::Ok { version }
+}
+
+fn describe(s: &CheckStatus) -> (String, &'static str, String) {
+    // (version, status, note)
+    match s {
+        CheckStatus::Ok { version } => (version.clone(), "ok", String::new()),
+        CheckStatus::Missing { binary } => {
+            ("-".into(), "missing", format!("binary not found: {binary}"))
+        }
+        CheckStatus::Unsupported { version, missing } => (
+            version.clone(),
+            "unsupported",
+            format!("missing: {}", missing.join(", ")),
+        ),
+        CheckStatus::BadPermissions { dir, mode } => (
+            "-".into(),
+            "bad-permissions",
+            format!("{} has mode {mode:04o}, expected 0700", dir.display()),
+        ),
+        CheckStatus::NotConfigured { reason } => ("-".into(), "not-configured", reason.clone()),
+    }
+}
+
+/// Run the check for one profile (or all); returns the table and whether every profile is Ok.
+pub fn check_command(paths: &HerdPaths, only: Option<&ProfileId>) -> Result<(String, bool)> {
+    let cfg = if paths.config.exists() {
+        HerdConfig::load(&paths.config)
+            .with_context(|| format!("cannot load {}", paths.config.display()))?
+    } else {
+        HerdConfig::default()
+    };
+    if let Some(id) = only
+        && !cfg.profiles.contains_key(id.as_str())
+    {
+        bail!("unknown profile \"{id}\"");
+    }
+    let mut out = String::from("ID  KIND  VERSION  STATUS  NOTE\n");
+    let mut all_ok = true;
+    for (id, p) in &cfg.profiles {
+        if only.is_some_and(|o| o.as_str() != id.as_str()) {
+            continue;
+        }
+        let pid = ProfileId::parse(id.as_str())?;
+        let s = check_profile(&pid, p);
+        all_ok &= s.is_ok();
+        let (version, status, note) = describe(&s);
+        out.push_str(&format!(
+            "{id}  {}  {version}  {status}  {note}\n",
+            kind_str(p.kind)
+        ));
+    }
+    out.push_str("approval probe: not yet implemented (M1)\n");
+    Ok((out, all_ok))
+}

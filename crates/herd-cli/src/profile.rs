@@ -11,7 +11,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::paths::HerdPaths;
 
-fn kind_str(k: ProfileKind) -> &'static str {
+pub(crate) fn kind_str(k: ProfileKind) -> &'static str {
     match k {
         ProfileKind::Claude => "claude",
         ProfileKind::Codex => "codex",
@@ -136,9 +136,24 @@ pub fn list_profiles(paths: &HerdPaths) -> Result<String> {
     Ok(out)
 }
 
+/// Default binary name looked up on PATH for a profile kind (`None` for exec).
+pub(crate) fn default_binary(kind: ProfileKind) -> Option<&'static str> {
+    match kind {
+        ProfileKind::Claude => Some("claude"),
+        ProfileKind::Codex | ProfileKind::Local => Some("codex"),
+        ProfileKind::Antigravity => Some("agy"),
+        ProfileKind::Exec => None,
+    }
+}
+
 /// The interactive login command for a profile, with isolation env set.
 pub fn login_command(_id: &ProfileId, p: &ProfileConfig) -> Option<Command> {
-    let bin = |default: &str| -> PathBuf { p.binary.clone().unwrap_or_else(|| default.into()) };
+    let bin = |default: &str| -> PathBuf {
+        p.binary.clone().unwrap_or_else(|| {
+            debug_assert_eq!(default_binary(p.kind), Some(default));
+            default.into()
+        })
+    };
     match p.kind {
         ProfileKind::Claude => {
             let mut c = Command::new(bin("claude"));
