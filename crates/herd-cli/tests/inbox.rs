@@ -367,3 +367,102 @@ async fn watch_streams_new_requests() {
     let line = result.unwrap_or_else(|seen| panic!("no #1 COMMAND line; saw {seen:?}"));
     assert!(line.contains("cargo test"), "{line}");
 }
+
+fn planned(local: &str, agent: &str, scope: &str) -> herd_store::PlannedTask {
+    herd_store::PlannedTask {
+        local_id: local.into(),
+        task: herd_store::NewTask {
+            title: local.into(),
+            prompt: local.into(),
+            scope: vec![scope.into()],
+            agents: vec![common::pid(agent)],
+            verify: None,
+            allow_overlap: false,
+            kind: herd_core::state::TaskKind::Work,
+        },
+        depends_on: vec![],
+    }
+}
+
+const EXEC_E: &str = "[profiles.e]\nkind = \"exec\"\ncommand = [\"true\"]\n";
+
+#[tokio::test]
+async fn answer_all_requires_plan() {
+    let env = TestEnv::with_fake_claudes(&[("c", "")], "");
+    let (store, q) = one_request(&env, RequestKind::Question).await;
+    let e = herd_cli::inbox::answer_all(&env.paths, &store, q, "x", now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        e,
+        format!("request #{q} is not part of a plan; --all needs a plan")
+    );
+    assert_eq!(
+        store.get_request(q).await.unwrap().unwrap().state,
+        RequestState::Pending
+    );
+}
+
+#[tokio::test]
+async fn answer_all_skips_exec() {
+    use herd_core::state::{PlanState, RunState};
+    let env = TestEnv::with_fake_claudes(&[("c", ""), ("d", "")], EXEC_E);
+    let store = env.store().await;
+    let plan = store.create_plan("goal", now_ms()).await.unwrap();
+    store
+        .set_plan_state(&plan, &[PlanState::Drafting], PlanState::Draft, now_ms())
+        .await
+        .unwrap();
+    let ids = store
+        .approve_plan(
+            &plan,
+            &[
+                planned("a", "c", "src/a"),
+                planned("b", "d", "src/b"),
+                planned("x", "e", "src/x"),
+                planned("done", "d", "src/done"),
+            ],
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    let task = |local: &str| ids.iter().find(|(l, _)| l == local).unwrap().1.clone();
+    let asking = store.create_run(&task("a"), &pid("c")).await.unwrap();
+    let other = store.create_run(&task("b"), &pid("d")).await.unwrap();
+    let exec = store.create_run(&task("x"), &pid("e")).await.unwrap();
+    let done = store.create_run(&task("done"), &pid("d")).await.unwrap();
+    store
+        .set_run_state(&done.id, &RunState::Running)
+        .await
+        .unwrap();
+    store
+        .set_run_state(&done.id, &RunState::Aborted)
+        .await
+        .unwrap();
+    // A claude run of a task outside the plan.
+    let outside = env.new_run("d").await;
+    let q = store
+        .create_request(&asking.id, &ask(RequestKind::Question, "Which?"), now_ms())
+        .await
+        .unwrap();
+
+    let report = herd_cli::inbox::answer_all(&env.paths, &store, q, "use ;", now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        report.summary(),
+        "noted for 1 run(s); skipped 1 run(s) that cannot receive notes"
+    );
+    let got = store.get_request(q).await.unwrap().unwrap();
+    assert_eq!(got.state, RequestState::Answered);
+    let notes = store.undelivered_notes(&other.id).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].1,
+        "[herd] The user answered another agent's question in this plan.\nQuestion: Which?\nAnswer: use ;"
+    );
+    for r in [&asking.id, &exec.id, &done.id, &outside] {
+        assert!(store.undelivered_notes(r).await.unwrap().is_empty(), "{r}");
+    }
+}

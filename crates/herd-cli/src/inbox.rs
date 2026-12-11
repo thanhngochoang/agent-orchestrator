@@ -4,8 +4,10 @@ use std::io::BufRead;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use herd_core::config::ProfileKind;
 use herd_core::ids::{ProfileId, TaskId};
 use herd_core::request::{RequestKind, RequestState};
+use herd_core::state::RunState;
 use herd_store::{RequestRecord, Store};
 
 use crate::lifecycle::now_ms;
@@ -69,6 +71,90 @@ pub async fn decide(store: &Store, id: i64, v: Verdict, now_ms: i64) -> Result<(
     }
     store.sync_waiting(&req.run).await?;
     Ok(())
+}
+
+/// What `herd answer --all` did besides answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerAllReport {
+    /// Runs that were given a note.
+    pub noted: usize,
+    /// Unfinished runs of the plan whose agent cannot receive notes.
+    pub skipped: usize,
+}
+
+impl AnswerAllReport {
+    pub fn summary(&self) -> String {
+        let mut s = format!("noted for {} run(s)", self.noted);
+        if self.skipped > 0 {
+            s.push_str(&format!(
+                "; skipped {} run(s) that cannot receive notes",
+                self.skipped
+            ));
+        }
+        s
+    }
+}
+
+/// `herd answer <id> <text> --all` (after the guard): the request must belong to a
+/// task of a plan (checked before anything is decided); it is answered as usual,
+/// then every unfinished `claude` run of the plan's other tasks and of the plan's
+/// other runs gets a note with the question and the answer. Other kinds of
+/// agent are counted as skipped.
+pub async fn answer_all(
+    paths: &HerdPaths,
+    store: &Store,
+    id: i64,
+    text: &str,
+    now_ms: i64,
+) -> Result<AnswerAllReport> {
+    let req = store
+        .get_request(id)
+        .await?
+        .ok_or_else(|| anyhow!("no such request #{id}"))?;
+    let asking = store
+        .get_run(&req.run)
+        .await?
+        .ok_or_else(|| anyhow!("request #{id} refers to unknown run {}", req.run))?;
+    let plan = store
+        .get_task(&asking.task)
+        .await?
+        .and_then(|t| t.plan)
+        .ok_or_else(|| anyhow!("request #{id} is not part of a plan; --all needs a plan"))?;
+    decide(store, id, Verdict::Answer(text.to_string()), now_ms).await?;
+
+    let cfg = crate::dispatch::load_config(paths)?;
+    let in_plan: std::collections::HashSet<TaskId> = store
+        .list_tasks()
+        .await?
+        .into_iter()
+        .filter(|t| t.plan.as_ref() == Some(&plan))
+        .map(|t| t.id)
+        .collect();
+    let note = herd_adapters::claude::note_text(&req.summary, text);
+    let mut report = AnswerAllReport {
+        noted: 0,
+        skipped: 0,
+    };
+    for run in store.list_runs(None).await? {
+        let live = matches!(
+            run.state,
+            RunState::Starting | RunState::Running | RunState::Waiting
+        );
+        if !live || run.id == asking.id || !in_plan.contains(&run.task) {
+            continue;
+        }
+        let is_claude = cfg
+            .profiles
+            .get(run.profile.as_str())
+            .is_some_and(|p| p.kind == ProfileKind::Claude);
+        if is_claude {
+            store.add_note(&run.id, &note, now_ms).await?;
+            report.noted += 1;
+        } else {
+            report.skipped += 1;
+        }
+    }
+    Ok(report)
 }
 
 /// Unicode format characters (general category Cf: bidi overrides and
@@ -206,6 +292,15 @@ pub async fn decide_command(paths: &HerdPaths, id: i64, v: Verdict) -> Result<()
         .await?
         .ok_or_else(|| anyhow!("no such request #{id}"))?;
     decide(&store, id, v, now_ms()).await
+}
+
+/// `herd answer --all`: guard, then [`answer_all`].
+pub async fn answer_all_command(paths: &HerdPaths, id: i64, text: &str) -> Result<AnswerAllReport> {
+    guard_from_env()?;
+    let store = open_existing_store(paths)
+        .await?
+        .ok_or_else(|| anyhow!("no such request #{id}"))?;
+    answer_all(paths, &store, id, text, now_ms()).await
 }
 
 /// Reads one line from stdin without blocking the runtime; `None` on EOF.

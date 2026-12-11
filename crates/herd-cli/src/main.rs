@@ -91,7 +91,13 @@ enum Cmd {
     /// Deny a pending request
     Deny { id: i64, reason: Option<String> },
     /// Answer a pending question
-    Answer { id: i64, text: String },
+    Answer {
+        id: i64,
+        text: String,
+        /// Also tell the other running claude agents of the same plan
+        #[arg(long)]
+        all: bool,
+    },
     /// Print pending requests as they arrive (prompts to decide on a terminal)
     Watch {
         /// Only print; never read stdin
@@ -384,9 +390,14 @@ fn run(cli: Cli) -> Result<i32> {
             println!("denied #{id}");
             Ok(0)
         }
-        Cmd::Answer { id, text } => {
-            block_on(inbox::decide_command(&paths()?, id, Verdict::Answer(text)))?;
-            println!("answered #{id}");
+        Cmd::Answer { id, text, all } => {
+            if all {
+                let report = block_on(inbox::answer_all_command(&paths()?, id, &text))?;
+                println!("answered #{id}; {}", report.summary());
+            } else {
+                block_on(inbox::decide_command(&paths()?, id, Verdict::Answer(text)))?;
+                println!("answered #{id}");
+            }
             Ok(0)
         }
         Cmd::Watch { no_prompt } => {

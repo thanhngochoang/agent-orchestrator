@@ -137,6 +137,7 @@ pub fn spawn_supervisor_with_exe(exe: &Path, paths: &HerdPaths, run: &RunId) -> 
 }
 
 /// Appends timestamped lines to `supervisor.log`; never fails the caller.
+#[derive(Clone)]
 pub(crate) struct SupLog(PathBuf);
 
 impl SupLog {
@@ -553,10 +554,18 @@ async fn monitor(
     let is_claude = claude.is_some();
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
+    let mut note_poller = None;
     let (mut driver, forward) = match claude {
         Some(c) => {
             let (tx, rx) = mpsc::channel(256);
-            let h = claude_run::spawn_drive(store, run, c, rx, &transcript);
+            let (note_tx, note_rx) = mpsc::channel(16);
+            let h = claude_run::spawn_drive(store, run, c, rx, note_rx, &transcript);
+            note_poller = Some(claude_run::spawn_note_poller(
+                store.clone(),
+                run.clone(),
+                note_tx,
+                log.clone(),
+            ));
             (Some(h), Some(tx))
         }
         None => (None, None),
@@ -626,6 +635,9 @@ async fn monitor(
                 }
             }
         }
+    }
+    if let Some(p) = note_poller.take() {
+        p.abort();
     }
     // Stdio-detached leftovers (e.g. `nohup x >/dev/null &`) must not touch the
     // worktree after the diff is taken. ESRCH (group already gone) is ignored.

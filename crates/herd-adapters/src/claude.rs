@@ -331,6 +331,38 @@ async fn handle<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+/// The note sent to the other agents of a plan when the user answers a question.
+pub fn note_text(question: &str, answer: &str) -> String {
+    format!(
+        "[herd] The user answered another agent's question in this plan.\nQuestion: {question}\nAnswer: {answer}"
+    )
+}
+
+/// Next note, or never when there is no (longer a) notes channel.
+async fn recv_note(notes: &mut Option<mpsc::Receiver<String>>) -> Option<String> {
+    match notes {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends a note as a `user` message; a closed channel (`None`) stops note
+/// delivery without ending the drive. A failed write is ignored like other
+/// writes outside the initial prompt: `lines` will close.
+async fn forward_note<W: AsyncWrite + Unpin>(
+    note: Option<String>,
+    notes: &mut Option<mpsc::Receiver<String>>,
+    stdin: &SharedWriter<W>,
+    on_sent: &OnSent,
+) {
+    match note {
+        Some(text) => {
+            let _ = send(stdin, on_sent, &user_line(&text)).await;
+        }
+        None => *notes = None,
+    }
+}
+
 /// Runs the protocol until a final `result` arrives or `lines` closes. `prompt`
 /// already includes [`PROMPT_SUFFIX`].
 ///
@@ -343,6 +375,8 @@ async fn handle<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
 /// - On the final `Result` / `EndOfOutput`, in-flight `broker.decide` futures are
 ///   dropped (not completed); the caller (supervisor) must expire any requests
 ///   the broker left pending.
+/// - With `notes`, each received string is sent at once as a `user` message (also
+///   while a question is pending); a closed channel just stops note delivery.
 /// - Before returning, stdin is shut down (closed) deterministically.
 pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     prompt: &str,
@@ -351,10 +385,8 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     broker: Arc<B>,
     on_sent: impl Fn(&str) + Send + Sync + 'static,
     opts: DriveOptions,
-    notes: Option<mpsc::Receiver<String>>,
+    mut notes: Option<mpsc::Receiver<String>>,
 ) -> Outcome {
-    // Task 8 forwards these as `user` messages.
-    let _ = notes;
     let stdin: SharedWriter<W> = Arc::new(Mutex::new(stdin));
     let on_sent: OnSent = Arc::new(on_sent);
     if send(&stdin, &on_sent, &initialize_line()).await.is_err()
@@ -366,7 +398,14 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     let mut tasks = JoinSet::new();
     let outcome = 'outer: loop {
         let mut r = loop {
-            let Some(line) = lines.recv().await else {
+            let line = tokio::select! {
+                line = lines.recv() => line,
+                note = recv_note(&mut notes) => {
+                    forward_note(note, &mut notes, &stdin, &on_sent).await;
+                    continue;
+                }
+            };
+            let Some(line) = line else {
                 break 'outer Outcome::EndOfOutput;
             };
             match parse_line(&line) {
@@ -390,6 +429,9 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
             loop {
                 tokio::select! {
                     d = &mut decide => break d,
+                    note = recv_note(&mut notes) => {
+                        forward_note(note, &mut notes, &stdin, &on_sent).await;
+                    }
                     line = lines.recv() => {
                         let Some(line) = line else { break 'outer Outcome::EndOfOutput };
                         match parse_line(&line) {
@@ -886,6 +928,33 @@ mod tests {
     const FOLLOW: DriveOptions = DriveOptions {
         follow_up_questions: true,
     };
+
+    #[tokio::test]
+    async fn drive_sends_notes() {
+        let (tx, rx) = mpsc::channel(16);
+        let (ntx, nrx) = mpsc::channel(16);
+        let (w, r) = tokio::io::duplex(1 << 16);
+        let broker = Arc::new(AnswerBroker(
+            Default::default(),
+            Decision::Answer { text: ";".into() },
+        ));
+        let h =
+            tokio::spawn(async move { drive("p", rx, w, broker, |_| {}, FOLLOW, Some(nrx)).await });
+        let mut rd = BufReader::new(r).lines();
+        rd.next_line().await.unwrap().unwrap();
+        rd.next_line().await.unwrap().unwrap();
+        ntx.send("note one".into()).await.unwrap();
+        assert_eq!(
+            rd.next_line().await.unwrap().unwrap(),
+            user_line("note one")
+        );
+        // A closed notes channel does not end the drive.
+        drop(ntx);
+        tx.send(result_line("done")).await.unwrap();
+        let out = h.await.unwrap();
+        assert!(matches!(out, Outcome::Result(ref r) if r.result.as_deref() == Some("done")));
+        assert_eq!(rd.next_line().await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn drive_follow_up_round_trip() {

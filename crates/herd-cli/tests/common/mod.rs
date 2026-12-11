@@ -347,6 +347,31 @@ impl TestEnv {
         env
     }
 
+    /// Like [`TestEnv::with_fake_claude`] for several `claude` profiles, each
+    /// with its own config dir and scenario, plus raw `extra_toml` appended
+    /// (after the profile tables, so use it for more tables only).
+    pub fn with_fake_claudes(profiles: &[(&str, &str)], extra_toml: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let env = Self::new();
+        let bin = env.root().join("fake-claude");
+        write_executable(&bin, &fake_claude_script());
+        let q = |p: &Path| toml_edit::Value::from(p.to_str().unwrap()).to_string();
+        let mut toml = String::new();
+        for (profile, scenario) in profiles {
+            let dir = env.claude_dir(profile);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            std::fs::write(dir.join("scenario"), scenario).unwrap();
+            toml.push_str(&format!(
+                "[profiles.{profile}]\nkind = \"claude\"\nconfig_dir = {}\nbinary = {}\n\n",
+                q(&dir),
+                q(&bin)
+            ));
+        }
+        toml.push_str(extra_toml);
+        std::fs::write(&env.paths.config, toml).unwrap();
+        env
+    }
+
     /// Lines the fake claude read from its stdin, parsed as JSON.
     pub fn claude_received(&self, profile: &str) -> Vec<serde_json::Value> {
         let text = std::fs::read_to_string(self.claude_dir(profile).join("received.jsonl"))

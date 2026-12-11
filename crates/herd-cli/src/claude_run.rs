@@ -73,11 +73,12 @@ pub(crate) fn spawn_drive(
     run: &RunId,
     driver: ClaudeDriver,
     lines: mpsc::Receiver<String>,
+    notes: mpsc::Receiver<String>,
     transcript: &Transcript,
 ) -> JoinHandle<Outcome> {
-    let notes = transcript.clone();
+    let herd_log = transcript.clone();
     let note: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
-        let _ = notes.record("herd", line);
+        let _ = herd_log.record("herd", line);
     });
     let broker = Arc::new(StoreBroker::new(
         store.clone(),
@@ -100,9 +101,42 @@ pub(crate) fn spawn_drive(
             claude::DriveOptions {
                 follow_up_questions: true,
             },
-            None,
+            Some(notes),
         )
         .await
+    })
+}
+
+/// How often the notes of a run are looked up.
+const NOTE_POLL: Duration = Duration::from_millis(500);
+
+/// Feeds the undelivered notes of `run` (from `herd answer --all`) to `tx`, in
+/// id order, and marks each delivered once the channel took it. Ends when the
+/// channel is closed (drive finished); store errors are logged and retried.
+/// No database transaction is held across a send.
+pub(crate) fn spawn_note_poller(
+    store: Store,
+    run: RunId,
+    tx: mpsc::Sender<String>,
+    log: SupLog,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match store.undelivered_notes(&run).await {
+                Ok(notes) => {
+                    for (id, text) in notes {
+                        if tx.send(text).await.is_err() {
+                            return;
+                        }
+                        if let Err(e) = store.mark_note_delivered(id, now_ms()).await {
+                            log.line(format_args!("cannot mark note {id} delivered: {e}"));
+                        }
+                    }
+                }
+                Err(e) => log.line(format_args!("cannot read notes: {e}")),
+            }
+            tokio::time::sleep(NOTE_POLL).await;
+        }
     })
 }
 
