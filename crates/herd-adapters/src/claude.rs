@@ -375,8 +375,11 @@ async fn forward_note<W: AsyncWrite + Unpin>(
 /// - On the final `Result` / `EndOfOutput`, in-flight `broker.decide` futures are
 ///   dropped (not completed); the caller (supervisor) must expire any requests
 ///   the broker left pending.
-/// - With `notes`, each received string is sent at once as a `user` message (also
-///   while a question is pending); a closed channel just stops note delivery.
+/// - With `notes`, a note is never written mid-turn: notes are buffered and, when a
+///   `result` arrives, sent joined as ONE `user` message (starting one new turn;
+///   that result is neither final nor asked about). While an end-of-turn question
+///   is pending Claude is idle, so a note is sent at once. A closed channel just
+///   stops note delivery.
 /// - Before returning, stdin is shut down (closed) deterministically.
 pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     prompt: &str,
@@ -396,12 +399,17 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     }
 
     let mut tasks = JoinSet::new();
+    // Notes that arrived while Claude was mid-turn; sent when it goes idle.
+    let mut pending_notes: Vec<String> = Vec::new();
     let outcome = 'outer: loop {
         let mut r = loop {
             let line = tokio::select! {
                 line = lines.recv() => line,
                 note = recv_note(&mut notes) => {
-                    forward_note(note, &mut notes, &stdin, &on_sent).await;
+                    match note {
+                        Some(n) => pending_notes.push(n),
+                        None => notes = None,
+                    }
                     continue;
                 }
             };
@@ -413,6 +421,21 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
                 other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
             }
         };
+        // Claude is idle now: deliver buffered notes as one message, which starts
+        // exactly one new turn, instead of ending or asking about this result.
+        if let Some(rx) = notes.as_mut() {
+            while let Ok(n) = rx.try_recv() {
+                pending_notes.push(n);
+            }
+        }
+        if !pending_notes.is_empty() {
+            let text = pending_notes.join("\n\n");
+            pending_notes.clear();
+            if send(&stdin, &on_sent, &user_line(&text)).await.is_err() {
+                break Outcome::Result(r);
+            }
+            continue;
+        }
         let Some(ask) = opts
             .follow_up_questions
             .then(|| follow_up_ask(&r))
@@ -929,8 +952,12 @@ mod tests {
         follow_up_questions: true,
     };
 
-    #[tokio::test]
-    async fn drive_sends_notes() {
+    async fn notes_drive() -> (
+        mpsc::Sender<String>,
+        mpsc::Sender<String>,
+        tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        tokio::task::JoinHandle<Outcome>,
+    ) {
         let (tx, rx) = mpsc::channel(16);
         let (ntx, nrx) = mpsc::channel(16);
         let (w, r) = tokio::io::duplex(1 << 16);
@@ -943,17 +970,62 @@ mod tests {
         let mut rd = BufReader::new(r).lines();
         rd.next_line().await.unwrap().unwrap();
         rd.next_line().await.unwrap().unwrap();
+        (tx, ntx, rd, h)
+    }
+
+    async fn nothing_written(rd: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>) {
+        let r = tokio::time::timeout(std::time::Duration::from_millis(150), rd.next_line()).await;
+        assert!(r.is_err(), "unexpected write: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn drive_sends_notes() {
+        let (tx, ntx, mut rd, h) = notes_drive().await;
         ntx.send("note one".into()).await.unwrap();
+        nothing_written(&mut rd).await; // mid-turn: buffered
+        tx.send(result_line("first")).await.unwrap();
         assert_eq!(
             rd.next_line().await.unwrap().unwrap(),
             user_line("note one")
         );
-        // A closed notes channel does not end the drive.
+        // The first result did not end the drive; a closed notes channel does not either.
         drop(ntx);
-        tx.send(result_line("done")).await.unwrap();
+        tx.send(result_line("second")).await.unwrap();
         let out = h.await.unwrap();
-        assert!(matches!(out, Outcome::Result(ref r) if r.result.as_deref() == Some("done")));
+        assert!(matches!(out, Outcome::Result(ref r) if r.result.as_deref() == Some("second")));
         assert_eq!(rd.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn drive_joins_notes() {
+        let (tx, ntx, mut rd, h) = notes_drive().await;
+        ntx.send("one".into()).await.unwrap();
+        ntx.send("two".into()).await.unwrap();
+        nothing_written(&mut rd).await;
+        tx.send(result_line("first")).await.unwrap();
+        assert_eq!(
+            rd.next_line().await.unwrap().unwrap(),
+            user_line("one\n\ntwo")
+        );
+        tx.send(result_line("second")).await.unwrap();
+        assert!(
+            matches!(h.await.unwrap(), Outcome::Result(ref r) if r.result.as_deref() == Some("second"))
+        );
+        assert_eq!(rd.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn drive_sends_note_already_queued_at_result() {
+        let (tx, ntx, mut rd, h) = notes_drive().await;
+        // Queue the note and the result back to back: the note may still be in
+        // the channel when the result is handled.
+        ntx.send("late".into()).await.unwrap();
+        tx.send(result_line("first")).await.unwrap();
+        assert_eq!(rd.next_line().await.unwrap().unwrap(), user_line("late"));
+        tx.send(result_line("second")).await.unwrap();
+        assert!(
+            matches!(h.await.unwrap(), Outcome::Result(ref r) if r.result.as_deref() == Some("second"))
+        );
     }
 
     #[tokio::test]

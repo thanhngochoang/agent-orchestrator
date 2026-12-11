@@ -120,8 +120,6 @@ pub async fn answer_all(
         .await?
         .and_then(|t| t.plan)
         .ok_or_else(|| anyhow!("request #{id} is not part of a plan; --all needs a plan"))?;
-    decide(store, id, Verdict::Answer(text.to_string()), now_ms).await?;
-
     let cfg = crate::dispatch::load_config(paths)?;
     let in_plan: std::collections::HashSet<TaskId> = store
         .list_tasks()
@@ -130,11 +128,9 @@ pub async fn answer_all(
         .filter(|t| t.plan.as_ref() == Some(&plan))
         .map(|t| t.id)
         .collect();
-    let note = herd_adapters::claude::note_text(&req.summary, text);
-    let mut report = AnswerAllReport {
-        noted: 0,
-        skipped: 0,
-    };
+    // Recipients are chosen before deciding, so a failure here leaves the request pending.
+    let mut recipients = Vec::new();
+    let mut skipped = 0;
     for run in store.list_runs(None).await? {
         let live = matches!(
             run.state,
@@ -148,12 +144,23 @@ pub async fn answer_all(
             .get(run.profile.as_str())
             .is_some_and(|p| p.kind == ProfileKind::Claude);
         if is_claude {
-            store.add_note(&run.id, &note, now_ms).await?;
-            report.noted += 1;
+            recipients.push(run.id);
         } else {
-            report.skipped += 1;
+            skipped += 1;
         }
     }
+    decide(store, id, Verdict::Answer(text.to_string()), now_ms).await?;
+    let note = herd_adapters::claude::note_text(&req.summary, text);
+    for run in &recipients {
+        store
+            .add_note(run, &note, now_ms)
+            .await
+            .map_err(|e| anyhow!("answered #{id}, but noting failed: {e}"))?;
+    }
+    let report = AnswerAllReport {
+        noted: recipients.len(),
+        skipped,
+    };
     Ok(report)
 }
 

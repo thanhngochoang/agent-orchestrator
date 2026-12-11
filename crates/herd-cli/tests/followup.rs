@@ -87,8 +87,16 @@ async fn answer_all_notes_other_runs() {
         result("Which separator should I use?"),
         result("done")
     );
-    // B and C read the init line, the prompt and then the note.
-    let waiter = format!("read\nread\nread\nemit {}\nwait-eof\n", result("done"));
+    // B and C stay mid-turn until the gate opens, so the note must wait for
+    // their first result and then start one more turn.
+    let gate = std::env::temp_dir().join(format!("herd-gate-{}", std::process::id()));
+    let _ = std::fs::remove_file(&gate);
+    let waiter = format!(
+        "read\nread\nsh while [ ! -e '{}' ]; do sleep 0.05; done\nemit {}\nread\nemit {}\nwait-eof\n",
+        gate.display(),
+        result("first"),
+        result("done")
+    );
     let env = TestEnv::with_fake_claudes(
         &[
             ("a", &asker),
@@ -160,6 +168,15 @@ async fn answer_all_notes_other_runs() {
             .unwrap();
     assert_eq!((report.noted, report.skipped), (2, 0));
 
+    // Open the gate only once both notes sit in the supervisors' channels.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(store.undelivered_notes(&rb).await.unwrap().is_empty()
+        && store.undelivered_notes(&rc).await.unwrap().is_empty())
+    {
+        assert!(std::time::Instant::now() < deadline, "notes not picked up");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    std::fs::write(&gate, "").unwrap();
     for r in [&ra, &rb, &rc] {
         let t = env.wait_terminal(r).await;
         assert_eq!(t.state, DONE_NO_VERIFY, "{}", env.supervisor_log(r));
@@ -184,4 +201,5 @@ async fn answer_all_notes_other_runs() {
     for r in [&rb, &rc, &rd, &ra] {
         assert!(store.undelivered_notes(r).await.unwrap().is_empty());
     }
+    let _ = std::fs::remove_file(&gate);
 }
