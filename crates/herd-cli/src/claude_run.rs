@@ -89,9 +89,19 @@ pub(crate) fn spawn_drive(
     let sent = transcript.clone();
     let prompt = format!("{}{}", driver.prompt, claude::PROMPT_SUFFIX);
     tokio::spawn(async move {
-        claude::drive(&prompt, lines, driver.stdin, broker, move |line| {
-            let _ = sent.record("stdin", line);
-        })
+        claude::drive(
+            &prompt,
+            lines,
+            driver.stdin,
+            broker,
+            move |line| {
+                let _ = sent.record("stdin", line);
+            },
+            claude::DriveOptions {
+                follow_up_questions: true,
+            },
+            None,
+        )
         .await
     })
 }

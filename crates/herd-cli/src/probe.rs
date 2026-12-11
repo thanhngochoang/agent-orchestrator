@@ -147,7 +147,17 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
     });
     let outcome = tokio::time::timeout(
         timeout,
-        claude::drive(PROBE_PROMPT, rx, stdin, broker, |_| {}),
+        claude::drive(
+            PROBE_PROMPT,
+            rx,
+            stdin,
+            broker,
+            |_| {},
+            claude::DriveOptions {
+                follow_up_questions: false,
+            },
+            None,
+        ),
     )
     .await;
 

@@ -255,15 +255,94 @@ async fn send<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Runs the protocol until a `result` arrives or `lines` closes. `prompt` already
-/// includes [`PROMPT_SUFFIX`].
+/// Longest question text (chars) sent to the user.
+const QUESTION_MAX_CHARS: usize = 2000;
+
+/// `Some(question)` when the last non-empty line of `text`, after trailing
+/// whitespace and any of `*` `_` `` ` `` `"` `'` `)` are stripped, ends with `?` or `？`.
+/// The question is the last paragraph (after the last blank line), trimmed and
+/// cut to 2000 chars.
+pub fn ends_with_question(text: &str) -> Option<String> {
+    let trimmed = text.trim_end();
+    let last = trimmed.lines().next_back()?;
+    let core = last.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '*' | '_' | '`' | '"' | '\'' | ')')
+    });
+    if !(core.ends_with('?') || core.ends_with('？')) {
+        return None;
+    }
+    let mut start = 0;
+    let mut pos = 0;
+    for line in trimmed.split_inclusive('\n') {
+        pos += line.len();
+        if line.trim().is_empty() {
+            start = pos;
+        }
+    }
+    let para = trimmed[start..].trim();
+    Some(para.chars().take(QUESTION_MAX_CHARS).collect())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DriveOptions {
+    /// Turn a final `result` that ends with a question into a `question`
+    /// request, and continue the session with the answer.
+    pub follow_up_questions: bool,
+}
+
+fn follow_up_ask(r: &ResultMsg) -> Option<Ask> {
+    let t = r.result.as_deref().filter(|_| !r.is_error)?;
+    let q = ends_with_question(t)?;
+    Some(Ask {
+        kind: RequestKind::Question,
+        summary: q,
+        detail: json!({"source": "end_of_turn", "result": t}),
+        command: None,
+        paths: vec![],
+    })
+}
+
+/// Serves a non-result inbound line: tool requests run in `tasks`, unusable
+/// control requests get an error reply right away.
+async fn handle<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
+    inbound: Inbound,
+    stdin: &SharedWriter<W>,
+    on_sent: &OnSent,
+    broker: &Arc<B>,
+    tasks: &mut JoinSet<()>,
+) {
+    match inbound {
+        Inbound::CanUseTool {
+            request_id,
+            tool_name,
+            input,
+        } => {
+            let (stdin, on_sent, broker) = (stdin.clone(), on_sent.clone(), broker.clone());
+            tasks.spawn(async move {
+                let decision = broker.decide(ask_for(&tool_name, &input)).await;
+                let out = response_line(&request_id, &decision, &input);
+                let _ = send(&stdin, &on_sent, &out).await;
+            });
+        }
+        Inbound::Control { request_id, .. } => {
+            let _ = send(stdin, on_sent, &error_line(&request_id)).await;
+        }
+        Inbound::Result(_) | Inbound::Other => {}
+    }
+}
+
+/// Runs the protocol until a final `result` arrives or `lines` closes. `prompt`
+/// already includes [`PROMPT_SUFFIX`].
 ///
 /// - If writing the initialize or user line fails, returns `EndOfOutput` at once.
 /// - A failed write of a response inside a request task is ignored: the child's
 ///   stdin is gone and `lines` will close.
-/// - On `Result` / `EndOfOutput`, in-flight `broker.decide` futures are dropped
-///   (not completed); the caller (supervisor) must expire any requests the broker
-///   left pending.
+/// - With `opts.follow_up_questions`, a successful `result` ending in a question
+///   is put to the broker; an `Answer` is sent as a new `user` message and the
+///   loop goes on to the next `result`. Anything else ends with that result.
+/// - On the final `Result` / `EndOfOutput`, in-flight `broker.decide` futures are
+///   dropped (not completed); the caller (supervisor) must expire any requests
+///   the broker left pending.
 /// - Before returning, stdin is shut down (closed) deterministically.
 pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     prompt: &str,
@@ -271,7 +350,11 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     stdin: W,
     broker: Arc<B>,
     on_sent: impl Fn(&str) + Send + Sync + 'static,
+    opts: DriveOptions,
+    notes: Option<mpsc::Receiver<String>>,
 ) -> Outcome {
+    // Task 8 forwards these as `user` messages.
+    let _ = notes;
     let stdin: SharedWriter<W> = Arc::new(Mutex::new(stdin));
     let on_sent: OnSent = Arc::new(on_sent);
     if send(&stdin, &on_sent, &initialize_line()).await.is_err()
@@ -281,28 +364,52 @@ pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     }
 
     let mut tasks = JoinSet::new();
-    let outcome = loop {
-        let Some(line) = lines.recv().await else {
-            break Outcome::EndOfOutput;
+    let mut pending: Option<ResultMsg> = None;
+    let outcome = 'outer: loop {
+        let r = match pending.take() {
+            Some(r) => r,
+            None => loop {
+                let Some(line) = lines.recv().await else {
+                    break 'outer Outcome::EndOfOutput;
+                };
+                match parse_line(&line) {
+                    Inbound::Result(r) => break r,
+                    other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
+                }
+            },
         };
-        match parse_line(&line) {
-            Inbound::CanUseTool {
-                request_id,
-                tool_name,
-                input,
-            } => {
-                let (stdin, on_sent, broker) = (stdin.clone(), on_sent.clone(), broker.clone());
-                tasks.spawn(async move {
-                    let decision = broker.decide(ask_for(&tool_name, &input)).await;
-                    let out = response_line(&request_id, &decision, &input);
-                    let _ = send(&stdin, &on_sent, &out).await;
-                });
+        let Some(ask) = opts
+            .follow_up_questions
+            .then(|| follow_up_ask(&r))
+            .flatten()
+        else {
+            break Outcome::Result(r);
+        };
+        // The agent is idle while the question is open; keep serving its lines.
+        let decision = {
+            let decide = broker.decide(ask);
+            tokio::pin!(decide);
+            loop {
+                tokio::select! {
+                    d = &mut decide => break Some(d),
+                    line = lines.recv() => {
+                        let Some(line) = line else { break 'outer Outcome::EndOfOutput };
+                        match parse_line(&line) {
+                            Inbound::Result(r2) => { pending = Some(r2); break None; }
+                            other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
+                        }
+                    }
+                }
             }
-            Inbound::Control { request_id, .. } => {
-                let _ = send(&stdin, &on_sent, &error_line(&request_id)).await;
+        };
+        match decision {
+            None => continue, // a newer result superseded the question
+            Some(Decision::Answer { text }) => {
+                if send(&stdin, &on_sent, &user_line(&text)).await.is_err() {
+                    break Outcome::EndOfOutput;
+                }
             }
-            Inbound::Result(r) => break Outcome::Result(r),
-            Inbound::Other => {}
+            Some(_) => break Outcome::Result(r),
         }
     };
     tasks.abort_all();
@@ -562,9 +669,17 @@ mod tests {
         let h = tokio::spawn({
             let prompt = prompt.clone();
             async move {
-                drive(&prompt, rx, w, Arc::new(DenyBroker), move |l| {
-                    sent2.lock().unwrap().push(l.to_string())
-                })
+                drive(
+                    &prompt,
+                    rx,
+                    w,
+                    Arc::new(DenyBroker),
+                    move |l| sent2.lock().unwrap().push(l.to_string()),
+                    DriveOptions {
+                        follow_up_questions: false,
+                    },
+                    None,
+                )
                 .await
             }
         });
@@ -609,7 +724,18 @@ mod tests {
         let (w, _r) = tokio::io::duplex(1 << 16);
         tx.send("junk".into()).await.unwrap();
         drop(tx);
-        let out = drive("p", rx, w, Arc::new(DenyBroker), |_| {}).await;
+        let out = drive(
+            "p",
+            rx,
+            w,
+            Arc::new(DenyBroker),
+            |_| {},
+            DriveOptions {
+                follow_up_questions: false,
+            },
+            None,
+        )
+        .await;
         assert!(matches!(out, Outcome::EndOfOutput));
     }
 
@@ -641,7 +767,17 @@ mod tests {
         let (_tx, rx) = mpsc::channel(4);
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            drive("p", rx, FailWriter, Arc::new(DenyBroker), |_| {}),
+            drive(
+                "p",
+                rx,
+                FailWriter,
+                Arc::new(DenyBroker),
+                |_| {},
+                DriveOptions {
+                    follow_up_questions: false,
+                },
+                None,
+            ),
         )
         .await
         .unwrap();
@@ -664,7 +800,17 @@ mod tests {
         tx.send(f.last().unwrap().to_string()).await.unwrap();
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            drive("p", rx, w, Arc::new(HangBroker), |_| {}),
+            drive(
+                "p",
+                rx,
+                w,
+                Arc::new(HangBroker),
+                |_| {},
+                DriveOptions {
+                    follow_up_questions: false,
+                },
+                None,
+            ),
         )
         .await
         .unwrap();
@@ -684,7 +830,18 @@ mod tests {
             .await
             .unwrap();
         drop(tx);
-        let out = drive("p", rx, w, Arc::new(DenyBroker), |_| {}).await;
+        let out = drive(
+            "p",
+            rx,
+            w,
+            Arc::new(DenyBroker),
+            |_| {},
+            DriveOptions {
+                follow_up_questions: false,
+            },
+            None,
+        )
+        .await;
         assert_eq!(out, Outcome::EndOfOutput);
         let mut buf = String::new();
         let mut r = r;
@@ -692,5 +849,157 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(buf.lines().last().unwrap(), error_line("q"));
+    }
+
+    #[test]
+    fn question_detection() {
+        assert_eq!(
+            ends_with_question("Done.\n\nUse ; or , as separator?").as_deref(),
+            Some("Use ; or , as separator?")
+        );
+        assert_eq!(
+            ends_with_question("**Which one?**").as_deref(),
+            Some("**Which one?**")
+        );
+        assert_eq!(ends_with_question("All done."), None);
+        assert_eq!(ends_with_question("Is it ok? I went ahead."), None);
+        assert_eq!(
+            ends_with_question("Chọn cái nào？").as_deref(),
+            Some("Chọn cái nào？")
+        );
+        assert_eq!(ends_with_question("ok?\n\n  \n"), Some("ok?".into()));
+        assert_eq!(ends_with_question(""), None);
+        let long = format!("{}?", "é".repeat(3000));
+        assert_eq!(ends_with_question(&long).unwrap().chars().count(), 2000);
+    }
+
+    struct AnswerBroker(std::sync::Mutex<Vec<Ask>>, Decision);
+    impl Broker for AnswerBroker {
+        async fn decide(&self, ask: Ask) -> Decision {
+            self.0.lock().unwrap().push(ask);
+            self.1.clone()
+        }
+    }
+
+    fn result_line(text: &str) -> String {
+        json!({"type":"result","subtype":"success","is_error":false,"result":text,"session_id":"s"})
+            .to_string()
+    }
+
+    const FOLLOW: DriveOptions = DriveOptions {
+        follow_up_questions: true,
+    };
+
+    #[tokio::test]
+    async fn drive_follow_up_round_trip() {
+        let (tx, rx) = mpsc::channel(16);
+        let (w, r) = tokio::io::duplex(1 << 16);
+        let broker = Arc::new(AnswerBroker(
+            Default::default(),
+            Decision::Answer { text: ";".into() },
+        ));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sent2 = sent.clone();
+        let h = tokio::spawn({
+            let b = broker.clone();
+            async move {
+                drive(
+                    "p",
+                    rx,
+                    w,
+                    b,
+                    move |l| sent2.lock().unwrap().push(l.into()),
+                    FOLLOW,
+                    None,
+                )
+                .await
+            }
+        });
+        tx.send(result_line("Which separator?")).await.unwrap();
+        let mut rd = BufReader::new(r).lines();
+        rd.next_line().await.unwrap().unwrap();
+        rd.next_line().await.unwrap().unwrap();
+        assert_eq!(rd.next_line().await.unwrap().unwrap(), user_line(";"));
+        tx.send(result_line("done")).await.unwrap();
+        let out = h.await.unwrap();
+        assert!(matches!(out, Outcome::Result(ref r) if r.result.as_deref() == Some("done")));
+        {
+            let asks = broker.0.lock().unwrap();
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].kind, RequestKind::Question);
+            assert_eq!(asks[0].summary, "Which separator?");
+            assert_eq!(
+                asks[0].detail,
+                json!({"source":"end_of_turn","result":"Which separator?"})
+            );
+            assert!(asks[0].command.is_none() && asks[0].paths.is_empty());
+            assert!(sent.lock().unwrap().contains(&user_line(";")));
+        }
+        assert_eq!(rd.next_line().await.unwrap(), None); // stdin closed
+    }
+
+    #[tokio::test]
+    async fn drive_follow_up_denied_ends() {
+        for d in [
+            Decision::Deny {
+                message: "no".into(),
+            },
+            Decision::Allow,
+        ] {
+            let (tx, rx) = mpsc::channel(16);
+            let (w, r) = tokio::io::duplex(1 << 16);
+            let broker = Arc::new(AnswerBroker(Default::default(), d));
+            tx.send(result_line("Which separator?")).await.unwrap();
+            let out = drive("p", rx, w, broker, |_| {}, FOLLOW, None).await;
+            assert!(
+                matches!(out, Outcome::Result(ref r) if r.result.as_deref() == Some("Which separator?"))
+            );
+            let mut buf = String::new();
+            let mut r = r;
+            tokio::io::AsyncReadExt::read_to_string(&mut r, &mut buf)
+                .await
+                .unwrap();
+            assert_eq!(buf.lines().count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_follow_up_disabled() {
+        let (tx, rx) = mpsc::channel(16);
+        let (w, _r) = tokio::io::duplex(1 << 16);
+        let broker = Arc::new(AnswerBroker(
+            Default::default(),
+            Decision::Answer { text: "x".into() },
+        ));
+        tx.send(result_line("Which separator?")).await.unwrap();
+        let out = drive(
+            "p",
+            rx,
+            w,
+            broker.clone(),
+            |_| {},
+            DriveOptions {
+                follow_up_questions: false,
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(out, Outcome::Result(_)));
+        assert!(broker.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn drive_follow_up_end_of_output_while_waiting() {
+        let (tx, rx) = mpsc::channel(16);
+        let (w, _r) = tokio::io::duplex(1 << 16);
+        tx.send(result_line("Which?")).await.unwrap();
+        drop(tx);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive("p", rx, w, Arc::new(HangBroker), |_| {}, FOLLOW, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, Outcome::EndOfOutput);
     }
 }
