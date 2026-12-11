@@ -32,7 +32,7 @@ cargo clippy --all-targets -- -D warnings
 
 Single test: `cargo test -p <crate> <test_name>` (e.g. `cargo test -p herd-cli --test lifecycle abort`). Install: `cargo install --path crates/herd-cli`. The default `[verify].commands` in a generated `herd.toml` is empty — the user fills it in.
 
-CLI surface: `herd profile add|list|login|check [--no-probe]`, `herd task add <title> --agents a,b [--prompt] [--scope]`, `herd status`, `herd logs <task> [--agent] [-f]`, `herd abort <task> [--agent]`, `herd clean`, `herd approvals|approve <id>|deny <id> [reason]|answer <id> <text>|watch [--no-prompt]`, `herd compare <task>`, `herd diff <task> [--agent]`, `herd pick <task> <agent> [--force]`, `herd merge <task> [--yes]`, hidden `herd __supervise <run-id>`.
+CLI surface: `herd profile add|list|login|check [--no-probe]`, `herd task add <title> --agents a,b [--prompt] [--scope]`, `herd status`, `herd logs <task> [--agent] [-f]`, `herd abort <task> [--agent]`, `herd clean`, `herd approvals|show <id>|approve <id>|deny <id> [reason]|answer <id> <text>|watch [--no-prompt]`, `herd compare <task>`, `herd diff <task> [--agent]`, `herd pick <task> <agent> [--force]`, `herd merge <task> [--yes]`, hidden `herd __supervise <run-id>`.
 
 On macOS in a sandboxed shell, cargo and git writes to `.git` need the sandbox disabled (`~/.cargo` is not writable inside it).
 
@@ -51,7 +51,7 @@ Implemented behavior worth knowing before changing it:
 - A run is reaped as `SupervisorLost` only when its heartbeat is > 30 s old **and** the supervisor PID is dead; a run recorded under a different `boot_id` is treated as dead and never signalled (PID reuse after reboot). `abort` = SIGTERM to the agent process group, 10 s, SIGKILL, 5 s.
 - `clean` removes worktrees of `Aborted` runs and of the unpicked runs of `Picked`/`Merged` tasks; branches are kept.
 - herd's own git writes (end-of-run and manual-changes commits, rebase, fast-forward, branch delete) run with `-c core.hooksPath=/dev/null` (commits also `--no-verify`) and `LC_ALL=C`: hooks are repo-shared and an agent may have changed them.
-- `merge`: `Picked` task → strategy must be `rebase` → commit leftover worktree changes → rebase herd's branch onto main (conflict: abort, `conflict = true`, stays `Picked`) → verify into `runs/<run>/verify-merge.json` → confirm (`--yes`, or a `[y/N]` on a TTY; neither → refuse up front) → fast-forward main (`merge --ff-only` if main is checked out in the main tree, refused when it has uncommitted tracked changes; else `fetch . <branch>:<main>`) → `Merged`. Any failure before the fast-forward leaves main and the main working tree untouched.
+- `merge`: `Picked` task → strategy must be `rebase` → list (sanitised) and commit leftover worktree changes (incl. files verify left behind; the prompt mentions them) → rebase herd's branch onto main (conflict: abort, `conflict = true`, stays `Picked`) → verify into `runs/<run>/verify-merge.json` → confirm (`--yes`, or a `[y/N]` on a TTY; neither → refuse up front) → fast-forward main (`merge --ff-only` if main is checked out in the main tree, refused when it has uncommitted tracked changes; else `fetch . <sha>:<main>`), to exactly the confirmed sha and refused if the branch moved since → `Merged` (store guards: picked only from Ready|Picked, merged only from Picked). Any failure before the fast-forward leaves main and the main working tree untouched.
 - Store: SQLite WAL, `busy_timeout` 10 s, writes in `BEGIN IMMEDIATE`; migrations in `crates/herd-store/migrations/`. Task state is recomputed from runs only while the task is pending/running/ready.
 - Profile `config_dir`/`home` must be absolute (no `~`); claude requires `config_dir`, codex/local require `home`. `worktree_root` must be relative with no `..`.
 
@@ -71,9 +71,10 @@ Crates today: `herd-core` (config, ids, states, requests, env allow-list), `herd
 
 ### Approval rules
 
-- Auto-approved: file edits inside the run's worktree; commands matching profile `auto_approve` argv-prefixes. Never auto-approve commands containing `; && || | \` $( > <` or invoking `herd`.
+- Auto-approved: file edits inside the run's worktree, except any path with a `.git` or `.claude` component (case-insensitive, raw or after symlink resolution); commands matching profile `auto_approve` argv-prefixes. Never auto-approve commands containing `; && || | \` $( > <` or invoking `herd`. Path rules cover edit requests only, not what an approved command's code writes.
 - Pending requests expire (deny) after `approval_timeout` (default 30 min).
-- `herd approve/deny/answer` refuse to run when `HERD_RUN_ID` is set and require a TTY.
+- `herd approve/deny/answer` refuse to run when `HERD_RUN_ID` is set and require a TTY (an agent with a pty can bypass this via `env -u HERD_RUN_ID`; design limit). `herd show <id>` prints one request in full, read-only. Agent text is sanitised before printing (control chars and Unicode format chars → U+FFFD).
+- herd's own git calls on a run worktree use an explicit `GIT_DIR`/`GIT_WORK_TREE` (git dir looked up from the main repo's `<common-dir>/worktrees/`, never the worktree's `.git` file), `core.fsmonitor=false`, scrubbed `GIT_*` env, and commit only when HEAD is `refs/heads/herd/<task>/<profile>`.
 - Plan-supplied verify commands not in `herd.toml` need explicit user confirmation at `plan approve`.
 
 ## Design invariants (do not violate)

@@ -120,12 +120,15 @@ Mọi request của mọi run về một chỗ: lệnh cần chạy, sửa file 
 
 ```
 herd watch
-  #33  task-12  codex-plus   HỎI:   File CSV dùng dấu ; hay , ?
-  #34  task-13  claude-max   LỆNH:  cargo add csv
+#33  task-12  codex-plus  QUESTION  File CSV dùng dấu ; hay , ?
+#34  task-13  claude-max  COMMAND  cargo add csv
 herd answer 33 "dùng ;"     herd approve 34     herd deny 35 "lý do"
+herd show 34                # xem đầy đủ một request (summary không cắt, detail JSON)
 ```
 
-- **Tự duyệt:** sửa file trong worktree của run; lệnh khớp `auto_approve` (argv-prefix, không bao giờ khi lệnh chứa `;` `&&` `||` `|` `` ` `` `$(` `>` `<`, không bao giờ khi gọi `herd`).
+Nhãn loại request: `COMMAND`, `FILE`, `PERMISSION`, `QUESTION`, `NOTICE`. Văn bản do agent viết được làm sạch trước khi in (ký tự điều khiển, ký tự định dạng Unicode như bidi override / zero-width → `�`); summary dài bị cắt ở 120 ký tự trong danh sách, `herd show <id>` in đầy đủ.
+
+- **Tự duyệt:** sửa file trong worktree của run, **trừ** mọi đường dẫn có thành phần `.git` hoặc `.claude` (so không phân biệt hoa thường, cả đường dẫn gốc lẫn sau khi resolve symlink) — những file đó luôn hỏi bạn; lệnh khớp `auto_approve` (argv-prefix, không bao giờ khi lệnh chứa `;` `&&` `||` `|` `` ` `` `$(` `>` `<`, không bao giờ khi gọi `herd`). Quy tắc đường dẫn chỉ áp cho **yêu cầu sửa file**; code chạy bởi một lệnh đã được duyệt (hoặc khớp `auto_approve`) có thể ghi bất kỳ đâu nó có quyền.
 - **Hết hạn:** request chờ quá `approval_timeout` (mặc định 30 phút) → tự từ chối.
 - **Câu trả lời** chỉ gửi cho agent đã hỏi; `--all` gửi thêm như ghi chú cho mọi run đang chạy cùng plan (M2, cần plan).
 - Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). Nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool, run vào `Waiting` và `herd` resume phiên khi bạn trả lời (M2/M3; M1 chưa có resume).
@@ -135,7 +138,7 @@ herd answer 33 "dùng ;"     herd approve 34     herd deny 35 "lý do"
 Yêu cầu:
 
 - Rust stable (edition 2024)
-- `git` ≥ 2.20
+- `git` ≥ 2.36
 - Tùy agent dùng: Claude Code CLI (`claude`), Codex CLI (`codex`), Antigravity CLI (`agy`), và cho local model: một server OpenAI-compatible (Ollama, llama.cpp `llama-server`, vLLM, LM Studio) cùng CLI agent sẽ trỏ vào nó
 
 ```bash
@@ -275,7 +278,11 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 - **Không lưu token.** `herd` chỉ lưu đường dẫn config dir; không xử lý bất kỳ yêu cầu làm mới token nào từ CLI.
 - `~/.herd/profiles/` tạo với quyền `0700`.
 - Biến môi trường truyền vào agent và verify theo **allow-list**.
-- Hộp duyệt một chiều: agent chỉ tạo request; token riêng mỗi run; `herd approve/deny/answer` từ chối chạy bên trong agent (`HERD_RUN_ID`) và cần TTY.
+- Hộp duyệt một chiều: agent chỉ tạo request; `herd approve/deny/answer` từ chối chạy bên trong agent (`HERD_RUN_ID`) và cần TTY. (Token riêng mỗi run cho `herd __mcp` là kế hoạch của M3.) **Giới hạn thiết kế:** một agent có pty có thể vượt qua chặn `HERD_RUN_ID` bằng `env -u HERD_RUN_ID herd approve …`; chặn này chỉ ngăn lỗi vô tình, không phải ranh giới bảo mật.
+- **Verify chạy code do agent viết mà không hỏi.** `[verify].commands` (cả lần verify lại trong `herd merge`) chạy trong worktree với code agent vừa viết (build script, test, ...). Chỉ verify run của agent bạn tin ở mức đó. Sau mỗi lệnh, herd kill cả process group của lệnh đó.
+- **Quy tắc đường dẫn chỉ chặn yêu cầu sửa file**, không chặn code do lệnh được duyệt chạy.
+- **Profile chưa từng probe được coi là dùng được.** Chạy `herd profile check` trước khi giao việc. Lượt probe chạy trong một thư mục rỗng tạm thời, nên quy tắc trong `.claude/settings*.json` của **project** không được probe kiểm tra.
+- herd tự gọi git trên worktree của run với git dir lấy từ repo chính (không tin file `.git` trong worktree, agent có thể sửa nó), tắt hook và `core.fsmonitor`, và chỉ commit khi HEAD của worktree đúng là branch `herd/<task>/<profile>`.
 - **Cấu hình của người dùng có thể âm thầm duyệt thay herd** (M-1 đã gặp: Claude `defaultMode = auto`, hook `PreToolUse` trả allow, sandbox tự duyệt Bash; agy nạp MCP toàn cục). herd cô lập cấu hình của từng CLI, và `herd profile check` chạy một lượt thử có trả **deny**: không nhận được yêu cầu duyệt → profile bị đánh dấu `unsafe-auto-approve` và không được dùng.
 - Lệnh verify do planner viết vào plan mà không có trong `herd.toml` phải được xác nhận riêng khi duyệt plan.
 - Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
