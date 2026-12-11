@@ -4,12 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project state
 
-`herd` is a Rust tool that coordinates several AI coding agents (Claude Code, Codex, Antigravity CLI `agy`, local models via an existing agent CLI) on **one repo**, each run in its own git worktree. The project is **documentation-first**: no code exists yet. Specs are in Vietnamese:
+`herd` is a Rust tool that coordinates several AI coding agents (Claude Code, Codex, Antigravity CLI `agy`, local models via an existing agent CLI) on **one repo**, each run in its own git worktree.
+
+**M0 (foundation) is implemented** on `main`: profiles, the `exec` profile kind, task/run lifecycle with detached supervisors, transcripts, diffs, abort/clean. The real agent adapters (claude M1, codex/local and agy M3), the approval inbox, verify and merge are **not built yet** — profiles of those kinds report "not implemented" when a task runs. Specs are in Vietnamese:
 
 - `docs/superpowers/specs/2026-12-11-herd-redesign-design.md` — **approved design, the source of truth**. Sections marked "quyết định của người viết" are the designer's calls, not user decisions.
-- `README.md` — user-facing summary of that design.
-
+- `README.md` — user-facing summary of that design, with the milestone checklist.
 - `docs/PLAN.md` — M-1 survey results (real CLI behavior). Fixtures for adapter/`classify_failure` tests are in `docs/m1/fixtures/`; the Python scripts that produced them (useful to re-probe a new CLI version) are in `docs/m1/probes/`.
+- `docs/superpowers/plans/2026-12-11-herd-m0-foundation.md` — the M0 implementation plan. Items deferred from M0 to the start of M1 (boot id via `kern.bootsessionuuid`, probe join deadline, zombie reaping, diff-failure marker, atomic `herd.toml` write, capped `Store::open` retries, no `HERD_PROMPT` env) are listed in the git-ignored `.superpowers/sdd/2026-12-11-herd-m0-foundation/progress.md` if it still exists locally.
 
 When code, README and the design doc diverge, flag it rather than silently picking one.
 
@@ -17,29 +19,42 @@ When code, README and the design doc diverge, flag it rather than silently picki
 
 A planner agent (default Claude) drafts a plan → user edits/approves → herd dispatches tasks, each to one agent or fanned out to several → agents ask questions / request permissions through a **shared approval inbox** while running → herd runs verify in each worktree → user compares **test results + diff**, picks one, confirms merge. herd never auto-merges, auto-reviews, auto-reassigns on quota, or runs its own agent loop.
 
-## Commands (planned)
+## Commands
 
-Rust stable, edition 2024, Cargo workspace. Verify gate (also the default `[verify]` in `herd.toml`):
+Rust stable, edition 2024, Cargo workspace (`crates/*`). Verify gate for this repo:
 
 ```bash
 cargo build --all-targets
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
-Single test: `cargo test -p <crate> <test_name>`. Install: `cargo install --path crates/herd-cli`.
+Single test: `cargo test -p <crate> <test_name>` (e.g. `cargo test -p herd-cli --test lifecycle abort`). Install: `cargo install --path crates/herd-cli`. The default `[verify].commands` in a generated `herd.toml` is empty — the user fills it in.
 
-## Planned architecture
+CLI surface in M0: `herd profile add|list|login|check`, `herd task add <title> --agents a,b [--prompt] [--scope]`, `herd status`, `herd logs <task> [--agent] [-f]`, `herd abort <task> [--agent]`, `herd clean`, hidden `herd __supervise <run-id>`. `profile check` is static only (version + required flags); the deny-probe below is M1.
+
+On macOS in a sandboxed shell, cargo and git writes to `.git` need the sandbox disabled (`~/.cargo` is not writable inside it).
+
+## Architecture
 
 No daemon. Processes share `.herd/herd.db` (SQLite, WAL) and files under `.herd/runs/<run-id>/` (`transcript.jsonl`, `diff.patch`, `verify.json`):
 
 - `herd <cmd>` — short-lived CLI; reads/writes DB, spawns supervisors.
 - `herd __supervise <run-id>` — detached (setsid) per run; owns the agent process group and its stdin/stdout, speaks each CLI's approval protocol directly, brokers decisions by polling the DB, runs verify, writes a heartbeat every 5 s.
-- `herd __mcp --run <run-id>` — stdio MCP server exposing only `ask_user`, for agents without a native ask channel (currently agy). **One-way**: it can only create requests and read answers for its own run (per-run token via env).
+- `herd __mcp --run <run-id>` — *(planned)* stdio MCP server exposing only `ask_user`, for agents without a native ask channel (currently agy). **One-way**: it can only create requests and read answers for its own run (per-run token via env).
+
+Implemented M0 behavior worth knowing before changing it:
+
+- `.herd/` lives in the **main** repo (found via `git rev-parse --git-common-dir`, so running from inside a linked worktree still works) and contains a `.gitignore` of `*`. Read-only commands (`status`, `logs`) never create state.
+- Transcript lines are JSONL `{"t_ms","stream","line"}`; `diff.patch` is byte-exact (`herd_git::worktree_diff` returns `Vec<u8>`, run with `LC_ALL=C` and config-independent diff flags).
+- A run is reaped as `SupervisorLost` only when its heartbeat is > 30 s old **and** the supervisor PID is dead; a run recorded under a different `boot_id` is treated as dead and never signalled (PID reuse after reboot). `abort` = SIGTERM to the agent process group, 10 s, SIGKILL, 5 s.
+- `clean` removes worktrees of `Aborted` runs and keeps their branches.
+- Store: SQLite WAL, `busy_timeout` 10 s, writes in `BEGIN IMMEDIATE`; migrations in `crates/herd-store/migrations/`. Task state is recomputed from runs only while the task is pending/running/ready.
+- Profile `config_dir`/`home` must be absolute (no `~`); claude requires `config_dir`, codex/local require `home`. `worktree_root` must be relative with no `..`.
 
 Entities: Plan (`Drafting → Draft → Approved|Rejected`), Task (`Pending → Running → Ready → Picked → Merged`, plus `Discarded`, `Blocked`), Run = task × profile (`Starting → Running ⇄ Waiting → Verifying → Done{pass|fail}` or `Failed{kind}`/`Aborted`; worktree `.herd/worktrees/<task>-<profile>`, branch `herd/<task>/<profile>`), Request (`command | file_change | permission | question | notice`).
 
-Planned crates: `herd-core`, `herd-git` (shells out to `git`), `herd-adapters/{claude,codex,antigravity,local}`, `herd-approvals`, `herd-verify`, `herd-store` (`sqlx`), `herd-cli` (`clap`).
+Crates today: `herd-core` (config, ids, states, env allow-list), `herd-store` (`sqlx` SQLite), `herd-git` (shells out to `git`), `herd-cli` (`clap`; `lib.rs` holds the logic, `main.rs` is thin; integration tests in `crates/herd-cli/tests/` use a fake CLI fixture and `tests/common/mod.rs`). Still planned: `herd-adapters/{claude,codex,antigravity,local}`, `herd-approvals`, `herd-verify`. Dependencies: `libc` for process groups/signals (not `nix`), no `tracing` yet.
 
 ### Adapter specifics
 
