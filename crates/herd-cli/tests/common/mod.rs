@@ -279,3 +279,13 @@ pub fn pid(s: &str) -> ProfileId {
 pub fn tid(n: u64) -> TaskId {
     TaskId::from_seq(n)
 }
+
+/// Writes an executable script atomically (temp file + rename) so a concurrent
+/// `exec` never sees a file still open for writing (`ETXTBSY`).
+pub fn write_executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, body).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}

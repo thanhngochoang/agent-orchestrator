@@ -25,8 +25,7 @@ fn fake_cli(version: &str, help: &str) -> Fake {
         "#!/bin/sh\ncase \"$1\" in\n  --version) echo '{version}' ;;\n  --help) cat '{}' ;;\nesac\n",
         help_file.display()
     );
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&bin, &script);
     Fake { _dir: dir, bin }
 }
 
@@ -146,4 +145,22 @@ fn cli_exit_code_reflects_status() {
     assert!(stdout.contains("approval probe: not yet implemented (M1)"));
     env.herd(["profile", "check", "good"]).assert().code(0);
     env.herd(["profile", "check", "nope"]).assert().failure();
+}
+
+#[test]
+fn probe_returns_when_grandchild_holds_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("fakecli");
+    common::write_executable(
+        &bin,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) sleep 30 & echo 1.0 ;;\n  --help) echo help ;;\nesac\n",
+    );
+    let d = dir_0700();
+    let started = std::time::Instant::now();
+    let _ = check_profile(&pid("c"), &claude_profile(Some(bin), &d));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "took {:?}",
+        started.elapsed()
+    );
 }

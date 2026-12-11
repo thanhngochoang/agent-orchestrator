@@ -347,13 +347,19 @@ async fn run_from_previous_boot_is_reaped_without_signalling() {
     let mut bystander = Bystander::spawn();
     record_previous_boot(&env, &run, bystander.pgid()).await;
     let store = env.store().await;
-    assert_eq!(reap_stale(&store, now_ms()).await.unwrap(), vec![run.clone()]);
+    assert_eq!(
+        reap_stale(&store, now_ms()).await.unwrap(),
+        vec![run.clone()]
+    );
     assert_eq!(
         store.get_run(&run).await.unwrap().unwrap().state,
         RunState::Failed(FailureKind::SupervisorLost)
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(bystander.alive(), "a reused pgid from a previous boot was signalled");
+    assert!(
+        bystander.alive(),
+        "a reused pgid from a previous boot was signalled"
+    );
 }
 
 #[tokio::test]
@@ -376,5 +382,8 @@ async fn abort_of_run_from_previous_boot_marks_aborted_without_signalling() {
         RunState::Aborted
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(bystander.alive(), "a reused pgid from a previous boot was signalled");
+    assert!(
+        bystander.alive(),
+        "a reused pgid from a previous boot was signalled"
+    );
 }

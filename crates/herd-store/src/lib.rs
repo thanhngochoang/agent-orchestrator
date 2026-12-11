@@ -218,6 +218,9 @@ fn task_seq(id: &TaskId) -> Result<i64> {
         .ok_or_else(|| corrupt("task id", id))
 }
 
+/// Total time `Store::open` keeps retrying a racing open before giving up.
+const OPEN_RETRY_BUDGET: Duration = Duration::from_secs(30);
+
 impl Store {
     pub async fn open(db_path: &Path) -> Result<Store> {
         // Several processes may open a brand-new database at the same moment:
@@ -227,11 +230,12 @@ impl Store {
         // Each migration runs in its own transaction, so the loser's attempt
         // rolls back; retry, and once the winner has finished the loser's migrate
         // run is a no-op.
+        let started = std::time::Instant::now();
         let mut attempt = 0u32;
         loop {
             match Self::try_open(db_path).await {
                 Ok(store) => return Ok(store),
-                Err(e) if attempt < 100 && Self::is_open_race(&e) => {
+                Err(e) if started.elapsed() < OPEN_RETRY_BUDGET && Self::is_open_race(&e) => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(20 + u64::from(attempt % 5) * 10))
                         .await;

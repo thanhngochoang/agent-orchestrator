@@ -357,6 +357,26 @@ impl Tail {
 }
 
 pub async fn logs(paths: &HerdPaths, task: &str, agent: Option<&str>, follow: bool) -> Result<()> {
+    match logs_inner(paths, task, agent, follow).await {
+        // A closed pipe (`herd logs | head`) is a normal end.
+        Err(e)
+            if e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            }) =>
+        {
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+async fn logs_inner(
+    paths: &HerdPaths,
+    task: &str,
+    agent: Option<&str>,
+    follow: bool,
+) -> Result<()> {
     let task_id = TaskId::parse(task)?;
     let store = require_store(paths).await?;
     if store.get_task(&task_id).await?.is_none() {

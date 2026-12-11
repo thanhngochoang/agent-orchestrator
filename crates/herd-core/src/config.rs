@@ -320,7 +320,10 @@ mod tests {
             match HerdConfig::from_toml_str(bad) {
                 Err(ConfigError::Invalid(m)) => {
                     assert!(m.contains(key), "{m}");
-                    assert!(m.contains("must be an absolute path (no ~ expansion)"), "{m}");
+                    assert!(
+                        m.contains("must be an absolute path (no ~ expansion)"),
+                        "{m}"
+                    );
                 }
                 other => panic!("{bad}: {other:?}"),
             }

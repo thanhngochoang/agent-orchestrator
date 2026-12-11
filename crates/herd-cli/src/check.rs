@@ -86,18 +86,20 @@ fn run_probe(bin: &Path, arg: &str) -> Option<String> {
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    // Drain pipes on threads so a chatty CLI cannot block on a full pipe.
     let mut out = child.stdout.take()?;
     let mut err = child.stderr.take()?;
-    let t_out = std::thread::spawn(move || {
+    // Drain pipes on threads so a chatty CLI cannot block on a full pipe.
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let tx_err = tx.clone();
+    std::thread::spawn(move || {
         let mut b = Vec::new();
         let _ = out.read_to_end(&mut b);
-        b
+        let _ = tx.send((true, b));
     });
-    let t_err = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut b = Vec::new();
         let _ = err.read_to_end(&mut b);
-        b
+        let _ = tx_err.send((false, b));
     });
     let start = Instant::now();
     loop {
@@ -109,16 +111,24 @@ fn run_probe(bin: &Path, arg: &str) -> Option<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // Grandchildren may keep the pipes open; do not join the readers.
                 return None;
             }
         }
     }
-    let o = t_out.join().ok()?;
-    let e = t_err.join().ok()?;
-    let o = String::from_utf8_lossy(&o).into_owned();
+    // A grandchild may keep the pipes open after the child exited: wait for the
+    // readers only until the overall deadline, and never join them.
+    let (mut o, mut e) = (None, None);
+    while o.is_none() || e.is_none() {
+        let left = PROBE_TIMEOUT.checked_sub(start.elapsed())?;
+        match rx.recv_timeout(left) {
+            Ok((true, b)) => o = Some(b),
+            Ok((false, b)) => e = Some(b),
+            Err(_) => return None,
+        }
+    }
+    let o = String::from_utf8_lossy(&o?).into_owned();
     Some(if o.trim().is_empty() {
-        String::from_utf8_lossy(&e).into_owned()
+        String::from_utf8_lossy(&e?).into_owned()
     } else {
         o
     })

@@ -116,8 +116,16 @@ pub fn add_profile(
         mkdir_0700(&paths.herd_home.join("profiles"))?;
         mkdir_0700(&profile_dir)?;
     }
-    std::fs::write(&paths.config, doc.to_string())
-        .with_context(|| format!("cannot write {}", paths.config.display()))?;
+    // Write beside the target and rename: a crash never leaves a half-written herd.toml.
+    let mut tmp_name = paths.config.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let written =
+        std::fs::write(&tmp, doc.to_string()).and_then(|()| std::fs::rename(&tmp, &paths.config));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write {}", paths.config.display()));
+    }
     Ok(())
 }
 

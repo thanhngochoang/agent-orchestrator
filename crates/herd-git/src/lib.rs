@@ -211,6 +211,10 @@ pub fn remove_worktree(
 /// Stages everything inside the worktree (never the main tree) and returns the
 /// binary-safe diff (raw bytes, may be non-UTF-8) against `base_commit`.
 pub fn worktree_diff(worktree: &Path, base_commit: &str) -> Result<Vec<u8>, GitError> {
+    // Without its own `.git`, git would walk up and stage the *enclosing* repo.
+    if !worktree.join(".git").exists() {
+        return Err(GitError::NotARepo);
+    }
     run_ok(worktree, &["add", "-A"])?;
     run_ok(
         worktree,

@@ -188,8 +188,14 @@ fn main_repo_root_from_main_tree_linked_worktree_and_bare() {
     let sub = repo.join("sub");
     std::fs::create_dir(&sub).unwrap();
     assert_eq!(main_repo_root(&sub).unwrap(), repo);
-    let wt = create_worktree(&repo, Path::new(".herd/worktrees"), &tid(1), &pid("a"), "main")
-        .unwrap();
+    let wt = create_worktree(
+        &repo,
+        Path::new(".herd/worktrees"),
+        &tid(1),
+        &pid("a"),
+        "main",
+    )
+    .unwrap();
     assert_eq!(repo_root(&wt.path).unwrap(), wt.path);
     assert_eq!(main_repo_root(&wt.path).unwrap(), repo);
     assert!(matches!(

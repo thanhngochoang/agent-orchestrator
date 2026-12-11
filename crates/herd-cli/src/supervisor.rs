@@ -54,6 +54,8 @@ const DRAIN_GRACE_ENV: &str = "HERD_TEST_DRAIN_GRACE_MS";
 const SUPERVISOR_LOG: &str = "supervisor.log";
 const TRANSCRIPT: &str = "transcript.jsonl";
 const DIFF: &str = "diff.patch";
+/// Written next to `supervisor.log` when the diff could not be computed or stored.
+pub const DIFF_ERROR: &str = "diff.error";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -104,7 +106,13 @@ pub fn spawn_supervisor_with_exe(exe: &Path, paths: &HerdPaths, run: &RunId) -> 
     let child = cmd
         .spawn()
         .with_context(|| format!("cannot start supervisor {}", exe.display()))?;
-    Ok(child.id())
+    let pid = child.id();
+    // Reap the supervisor when it exits so a long-lived caller keeps no zombie.
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 /// Appends timestamped lines to `supervisor.log`; never fails the caller.
@@ -410,14 +418,20 @@ async fn monitor(
     let diff_path = dir.join(DIFF);
     let wt_path = worktree.path.clone();
     let base = worktree.base_commit.clone();
-    match tokio::task::spawn_blocking(move || herd_git::worktree_diff(&wt_path, &base)).await {
-        Ok(Ok(bytes)) => {
-            if let Err(e) = std::fs::write(&diff_path, bytes) {
-                log.line(format_args!("cannot write {}: {e}", diff_path.display()));
-            }
+    let diff_error =
+        match tokio::task::spawn_blocking(move || herd_git::worktree_diff(&wt_path, &base)).await {
+            Ok(Ok(bytes)) => std::fs::write(&diff_path, bytes)
+                .err()
+                .map(|e| format!("cannot write {}: {e}", diff_path.display())),
+            Ok(Err(e)) => Some(format!("cannot compute diff: {e}")),
+            Err(e) => Some(format!("diff task crashed: {e}")),
+        };
+    if let Some(msg) = diff_error {
+        log.line(&msg);
+        let one_line = msg.replace(['\n', '\r'], " ");
+        if let Err(e) = std::fs::write(dir.join(DIFF_ERROR), format!("{one_line}\n")) {
+            log.line(format_args!("cannot write {DIFF_ERROR}: {e}"));
         }
-        Ok(Err(e)) => log.line(format_args!("cannot compute diff: {e}")),
-        Err(e) => log.line(format_args!("diff task crashed: {e}")),
     }
 
     let abort_requested = match store.get_run(run).await {

@@ -287,3 +287,44 @@ async fn detached_leftover_is_killed_before_diff() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!r.worktree.unwrap().join("late.txt").exists());
 }
+
+#[tokio::test]
+async fn diff_failure_leaves_marker() {
+    let env = TestEnv::with_exec_profile("e", &["sh", "-c", "rm .git"]);
+    let run = env.new_run("e").await;
+    spawn(&env, &run);
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(
+        r.state,
+        RunState::Done {
+            verify_passed: None
+        },
+        "{}",
+        env.supervisor_log(&run)
+    );
+    let dir = env.run_dir(&run);
+    let marker = std::fs::read_to_string(dir.join(herd_cli::supervisor::DIFF_ERROR)).unwrap();
+    assert!(!marker.trim().is_empty());
+    assert!(!dir.join("diff.patch").exists());
+}
+
+#[tokio::test]
+async fn finished_supervisor_is_reaped() {
+    let env = TestEnv::with_exec_profile("e", &["sh", "-c", "true"]);
+    let run = env.new_run("e").await;
+    let pid = spawn(&env, &run) as i32;
+    env.wait_terminal(&run).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: signal 0 only probes for existence; a zombie still succeeds.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "supervisor {pid} still exists (zombie?)"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

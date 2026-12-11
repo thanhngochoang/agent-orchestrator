@@ -176,3 +176,17 @@ fn existing_herd_home_mode_is_untouched() {
     assert_eq!(mode(&env.herd_home), 0o755);
     assert_eq!(mode(&env.herd_home.join("profiles")), 0o700);
 }
+
+#[test]
+fn add_leaves_no_temp_files() {
+    let env = TestEnv::new();
+    env.herd(["profile", "add", "claude-max", "--kind", "claude"])
+        .assert()
+        .success();
+    let stray: Vec<_> = std::fs::read_dir(&env.repo)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("herd.toml."))
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+}

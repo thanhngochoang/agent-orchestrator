@@ -174,7 +174,10 @@ async fn status_inside_a_run_worktree_uses_the_main_repo() {
         .assert()
         .success()
         .stdout(contains("task-1-e").and(contains("Ready")));
-    assert!(!wt.join(".herd").exists(), "stray .herd/ inside the worktree");
+    assert!(
+        !wt.join(".herd").exists(),
+        "stray .herd/ inside the worktree"
+    );
 }
 
 #[tokio::test]
