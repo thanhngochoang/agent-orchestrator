@@ -5,9 +5,10 @@ edition.workspace = true
 
 [dependencies]
 herd-core = { path = "../herd-core" }
+herd-approvals = { path = "../herd-approvals" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "io-util", "rt"] }
 
 [dev-dependencies]
-herd-approvals = { path = "../herd-approvals" }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "io-util", "rt", "macros", "time"] }

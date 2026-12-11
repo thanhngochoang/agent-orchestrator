@@ -45,12 +45,20 @@ fn turn_completed() -> String {
     .to_string()
 }
 
-/// Handshake, one command approval, its answer read, a message, the turn end.
+/// The command approval fixture run in `cwd`.
+fn command_in(cwd: &str) -> Value {
+    let mut v = fixture("command_approval.json");
+    v["params"]["cwd"] = json!(cwd);
+    v
+}
+
+/// Handshake, one command approval (cwd `.`, the worktree), its answer read,
+/// a message, the turn end.
 fn command_scenario() -> String {
     format!(
         "{}emit {}\nread\nemit {}\nemit {}\nwait-eof\n",
         handshake(),
-        fixture("command_approval.json"),
+        command_in("."),
         agent_message("done"),
         turn_completed()
     )
@@ -118,6 +126,34 @@ async fn codex_decline() {
     assert_eq!(r.state, DONE_NO_VERIFY, "{}", env.supervisor_log(&run));
     let got = env.received("cx");
     assert_eq!(got[4], json!({"id":0,"result":{"decision":"decline"}}));
+}
+
+#[tokio::test]
+async fn auto_approve_ignored_outside_worktree() {
+    // `echo` is auto-approved, but this one runs in the main repo: it asks.
+    let env = TestEnv::with_fake_cli("cx", "codex", "", "auto_approve = [\"echo\"]");
+    let scenario = format!(
+        "{}emit {}\nread\nemit {}\nemit {}\nwait-eof\n",
+        handshake(),
+        command_in(env.repo.to_str().unwrap()),
+        agent_message("done"),
+        turn_completed()
+    );
+    std::fs::write(env.cli_dir("cx").join("scenario"), scenario).unwrap();
+    let run = env.start_run("cx").await;
+    let reqs = env.wait_requests(&run, 1).await;
+    assert_eq!(reqs[0].kind, RequestKind::Permission);
+    assert_eq!(reqs[0].state, herd_core::request::RequestState::Pending);
+    let store = env.store().await;
+    decide(&store, reqs[0].id, Verdict::Deny(None), common::now_ms())
+        .await
+        .unwrap();
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, DONE_NO_VERIFY, "{}", env.supervisor_log(&run));
+    assert_eq!(
+        env.received("cx")[4],
+        json!({"id":0,"result":{"decision":"decline"}})
+    );
 }
 
 #[tokio::test]
@@ -223,11 +259,10 @@ async fn codex_home_env_passed() {
 
 #[tokio::test]
 async fn usage_limit_cools_profile_down() {
-    let scenario = format!(
-        "{}emit {}\nwait-eof\n",
-        handshake(),
-        fixture("turn_completed_usage_limit.json")
-    );
+    // The fixture's turn, renamed to the turn the fake's turn/start named.
+    let mut limit = fixture("turn_completed_usage_limit.json");
+    limit["params"]["turn"]["id"] = json!("turn_1");
+    let scenario = format!("{}emit {}\nwait-eof\n", handshake(), limit);
     let env = TestEnv::with_fake_cli("cx", "codex", &scenario, "");
     let run = env.start_run("cx").await;
     let r = env.wait_terminal(&run).await;

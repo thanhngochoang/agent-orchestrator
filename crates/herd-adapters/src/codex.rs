@@ -12,8 +12,9 @@
 //! or `sandbox: "danger-full-access"`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use herd_approvals::policy::path_inside;
 use herd_core::request::{Ask, Decision, RequestKind};
 use herd_core::state::FailureKind;
 use serde_json::{Value, json};
@@ -146,6 +147,8 @@ pub struct CodexProtocol {
     thread_req_id: Option<u64>,
     /// The `turn/start` request whose response is still due.
     turn_req_id: Option<u64>,
+    /// The current turn's id, once the `turn/start` response named it.
+    turn_id: Option<String>,
     thread_id: Option<String>,
     /// The first prompt, sent once the thread exists.
     first_prompt: Option<String>,
@@ -167,6 +170,7 @@ impl CodexProtocol {
             init_id: None,
             thread_req_id: None,
             turn_req_id: None,
+            turn_id: None,
             thread_id: None,
             first_prompt: None,
             in_turn: false,
@@ -185,6 +189,7 @@ impl CodexProtocol {
     fn turn_line(&mut self, text: &str) -> String {
         let id = self.id();
         self.turn_req_id = Some(id);
+        self.turn_id = None;
         self.in_turn = true;
         self.last_text = None;
         request(
@@ -208,15 +213,27 @@ impl CodexProtocol {
             "item/commandExecution/requestApproval" => {
                 let command = command_text(params.get("command"));
                 let reason = str_at(params, "reason").map(String::from);
-                let ask = match command {
-                    Some(cmd) => Ask {
+                // A command run outside the worktree is never auto-approved:
+                // the policy only matches the argv prefix.
+                let outside = str_at(params, "cwd")
+                    .filter(|c| !path_inside(&self.cwd, Path::new(c)))
+                    .map(String::from);
+                let ask = match (command, outside) {
+                    (Some(cmd), Some(cwd)) => Ask {
+                        kind: RequestKind::Permission,
+                        summary: format!("{cmd} (in {cwd})"),
+                        detail: params.clone(),
+                        command: None,
+                        paths: vec![],
+                    },
+                    (Some(cmd), None) => Ask {
                         kind: RequestKind::Command,
                         summary: reason.unwrap_or_else(|| cmd.clone()),
                         detail: params.clone(),
                         command: Some(cmd),
                         paths: vec![],
                     },
-                    None => Ask {
+                    (None, _) => Ask {
                         kind: RequestKind::Permission,
                         summary: reason.unwrap_or_else(|| "run a command".into()),
                         detail: params.clone(),
@@ -327,6 +344,7 @@ impl CodexProtocol {
             // A refused `turn/start` never gets a `turn/completed`.
             if let Some(e) = error {
                 self.in_turn = false;
+                self.turn_id = None;
                 let msg = error_message(e);
                 return vec![Event::TurnEnded(TurnEnd {
                     ok: false,
@@ -334,6 +352,11 @@ impl CodexProtocol {
                     text: Some(msg),
                 })];
             }
+            self.turn_id = v
+                .get("result")
+                .and_then(|r| r.get("turn"))
+                .and_then(|t| str_at(t, "id"))
+                .map(String::from);
         }
         vec![]
     }
@@ -359,9 +382,16 @@ impl CodexProtocol {
                 vec![]
             }
             "turn/completed" if self.in_turn => {
+                let turn = params.get("turn").unwrap_or(&Value::Null);
+                // Once the current turn's id is known, another turn's end is ignored.
+                if let Some(cur) = &self.turn_id
+                    && str_at(turn, "id") != Some(cur.as_str())
+                {
+                    return vec![];
+                }
                 self.in_turn = false;
                 self.turn_req_id = None;
-                let turn = params.get("turn").unwrap_or(&Value::Null);
+                self.turn_id = None;
                 let text = self.last_text.take();
                 let end = match str_at(turn, "status") {
                     Some("completed") => TurnEnd {
@@ -634,10 +664,121 @@ mod tests {
         }
     }
 
+    /// The command fixture without its `cwd` (the thread's cwd applies).
+    fn cmd_no_cwd() -> Value {
+        let mut v = fixture("command_approval.json").remove(0);
+        v["params"].as_object_mut().unwrap().remove("cwd");
+        v
+    }
+
+    /// A protocol past the handshake whose worktree is `dir`.
+    fn started_in(dir: &std::path::Path) -> CodexProtocol {
+        let mut p = CodexProtocol::new(dir.to_path_buf(), None);
+        p.open("go");
+        p.on_line(r#"{"id":1,"result":{}}"#);
+        p.on_line(r#"{"id":2,"result":{"thread":{"id":"thr_123"}}}"#);
+        p
+    }
+
+    fn cmd_in(cwd: &str) -> String {
+        let mut v = fixture("command_approval.json").remove(0);
+        v["params"]["cwd"] = json!(cwd);
+        v["params"]["command"] = json!("cargo build");
+        v.to_string()
+    }
+
+    fn cargo_policy(worktree: &std::path::Path) -> herd_approvals::Policy {
+        herd_approvals::Policy {
+            worktree: worktree.to_path_buf(),
+            auto_approve: vec!["cargo build".into()],
+        }
+    }
+
+    #[test]
+    fn command_outside_worktree_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        let wt = repo.join(".herd/worktrees/task-1-cx");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::os::unix::fs::symlink("/etc", wt.join("etc-link")).unwrap();
+        let policy = cargo_policy(&wt);
+        let outside = [
+            repo.to_str().unwrap().to_string(),
+            "/etc".into(),
+            "..".into(),
+            "../../..".into(),
+            "etc-link".into(),
+            wt.join("sub/../..").to_str().unwrap().to_string(),
+        ];
+        for cwd in outside {
+            let mut p = started_in(&wt);
+            let (key, ask) = ask_of(p.on_line(&cmd_in(&cwd)));
+            assert_eq!(ask.kind, RequestKind::Permission, "{cwd}");
+            assert!(ask.command.is_none(), "{cwd}");
+            assert_eq!(ask.summary, format!("cargo build (in {cwd})"));
+            assert_eq!(ask.detail["cwd"], cwd.as_str());
+            assert!(!policy.auto_allows(&ask), "{cwd}");
+            assert_eq!(
+                sent_one(p.answer(&key, &Decision::Allow)),
+                json!({"id":0,"result":{"decision":"accept"}})
+            );
+        }
+        // A worktree that does not exist: nothing is inside it.
+        let mut p = started_in(&repo.join("missing"));
+        let (_, ask) = ask_of(p.on_line(&cmd_in(repo.join("missing").to_str().unwrap())));
+        assert_eq!(ask.kind, RequestKind::Permission);
+    }
+
+    #[test]
+    fn command_inside_worktree_is_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap().join("wt");
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        let policy = cargo_policy(&wt);
+        for cwd in [
+            wt.to_str().unwrap().to_string(),
+            wt.join("sub").to_str().unwrap().to_string(),
+            "sub".into(),
+            ".".into(),
+            wt.join("new-dir").to_str().unwrap().to_string(),
+        ] {
+            let mut p = started_in(&wt);
+            let (_, ask) = ask_of(p.on_line(&cmd_in(&cwd)));
+            assert_eq!(ask.kind, RequestKind::Command, "{cwd}");
+            assert_eq!(ask.command.as_deref(), Some("cargo build"));
+            assert!(policy.auto_allows(&ask), "{cwd}");
+        }
+        // No cwd: the thread's cwd (the worktree) applies.
+        let mut p = started_in(&wt);
+        let (_, ask) = ask_of(p.on_line(&cmd_no_cwd().to_string()));
+        assert_eq!(ask.kind, RequestKind::Command);
+    }
+
+    #[test]
+    fn turn_completed_matches_current_turn_id() {
+        let done = |id: &str| {
+            json!({"method":"turn/completed","params":{"threadId":"thr_123",
+                "turn":{"id":id,"items":[],"status":"completed","error":null}}})
+            .to_string()
+        };
+        let mut p = started();
+        p.on_line(r#"{"id":3,"result":{"turn":{"id":"turn_456","status":"inProgress"}}}"#);
+        assert!(p.on_line(&done("turn_old")).is_empty());
+        assert!(end(&mut p, &done("turn_456")).ok);
+        // The next turn: its own id once known; the old id no longer ends it.
+        p.user_message("more");
+        p.on_line(r#"{"id":4,"result":{"turn":{"id":"turn_789","status":"inProgress"}}}"#);
+        assert!(p.on_line(&done("turn_456")).is_empty());
+        assert!(end(&mut p, &done("turn_789")).ok);
+        // Id not known yet (no turn/start response): any completion ends the turn.
+        let mut p = started();
+        assert!(end(&mut p, &done("whatever")).ok);
+    }
+
     #[test]
     fn command_approval_maps() {
         let mut p = started();
-        let (key, ask) = ask_of(p.on_line(&line("command_approval.json")));
+        let (key, ask) = ask_of(p.on_line(&cmd_no_cwd().to_string()));
         assert_eq!(key, "0");
         assert_eq!(ask.kind, RequestKind::Command);
         assert_eq!(ask.command.as_deref(), Some("echo herd-probe > probe.txt"));
@@ -650,7 +791,7 @@ mod tests {
         // Answered once only.
         assert!(p.answer(&key, &Decision::Allow).is_empty());
         // Deny → decline.
-        let (key, _) = ask_of(p.on_line(&line("command_approval.json")));
+        let (key, _) = ask_of(p.on_line(&cmd_no_cwd().to_string()));
         let deny = Decision::Deny {
             message: "no".into(),
         };
@@ -659,7 +800,7 @@ mod tests {
             json!({"id":0,"result":{"decision":"decline"}})
         );
         // argv array, no reason: joined by single spaces, summary = command.
-        let mut v = fixture("command_approval.json").remove(0);
+        let mut v = cmd_no_cwd();
         v["params"]["command"] = json!(["cargo", "test", "-p", "x"]);
         v["params"].as_object_mut().unwrap().remove("reason");
         let (_, ask) = ask_of(p.on_line(&v.to_string()));
