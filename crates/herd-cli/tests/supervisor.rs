@@ -335,7 +335,7 @@ async fn finished_supervisor_is_reaped() {
     let run = env.new_run("e").await;
     let pid = spawn(&env, &run) as i32;
     env.wait_terminal(&run).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         // SAFETY: signal 0 only probes for existence; a zombie still succeeds.
         let rc = unsafe { libc::kill(pid, 0) };

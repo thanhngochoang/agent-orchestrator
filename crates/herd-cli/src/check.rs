@@ -15,7 +15,33 @@ use crate::paths::HerdPaths;
 use crate::probe::{ProbeResult, probe_claude, probe_timeout};
 use crate::profile::{default_binary, kind_str};
 
+/// Default limit for `--version` / `--help`. Not raised further: a CLI whose
+/// grandchild keeps the pipes open makes `herd profile check` wait this long.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The `--version`/`--help` limit: `HERD_TEST_STATIC_PROBE_TIMEOUT_MS` if set,
+/// else [`PROBE_TIMEOUT`].
+fn static_probe_timeout() -> Duration {
+    std::env::var("HERD_TEST_STATIC_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(PROBE_TIMEOUT, Duration::from_millis)
+}
+
+/// Runs `spawn` and retries once after a short pause when exec fails with
+/// ETXTBSY (the binary was just written and another fork still holds its
+/// write descriptor; seen with freshly written CLIs).
+pub(crate) fn spawn_retrying<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    match spawn() {
+        Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+            std::thread::sleep(Duration::from_millis(100));
+            spawn()
+        }
+        r => r,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -81,13 +107,13 @@ fn resolve_binary(bin: &Path) -> Option<PathBuf> {
 
 /// Run `bin arg` with a timeout; stdout, falling back to stderr when stdout is empty.
 fn run_probe(bin: &Path, arg: &str) -> Option<String> {
-    let mut child = Command::new(bin)
-        .arg(arg)
+    let limit = static_probe_timeout();
+    let mut cmd = Command::new(bin);
+    cmd.arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_retrying(|| cmd.spawn()).ok()?;
     let mut out = child.stdout.take()?;
     let mut err = child.stderr.take()?;
     // Drain pipes on threads so a chatty CLI cannot block on a full pipe.
@@ -107,7 +133,7 @@ fn run_probe(bin: &Path, arg: &str) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < PROBE_TIMEOUT => {
+            Ok(None) if start.elapsed() < limit => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
@@ -121,7 +147,7 @@ fn run_probe(bin: &Path, arg: &str) -> Option<String> {
     // readers only until the overall deadline, and never join them.
     let (mut o, mut e) = (None, None);
     while o.is_none() || e.is_none() {
-        let left = PROBE_TIMEOUT.checked_sub(start.elapsed())?;
+        let left = limit.checked_sub(start.elapsed())?;
         match rx.recv_timeout(left) {
             Ok((true, b)) => o = Some(b),
             Ok((false, b)) => e = Some(b),
@@ -319,4 +345,34 @@ pub async fn check_command(
         ));
     }
     Ok((out, all_ok))
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::spawn_retrying;
+
+    #[test]
+    fn retries_once_on_etxtbsy_only() {
+        let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        let mut calls = 0;
+        let r = spawn_retrying(|| {
+            calls += 1;
+            if calls == 1 { Err(busy()) } else { Ok(calls) }
+        });
+        assert_eq!(r.unwrap(), 2);
+        let mut calls = 0;
+        let r: std::io::Result<()> = spawn_retrying(|| {
+            calls += 1;
+            Err(busy())
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        let r: std::io::Result<()> = spawn_retrying(|| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
+    }
 }

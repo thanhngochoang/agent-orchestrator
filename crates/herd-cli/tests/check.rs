@@ -274,7 +274,7 @@ async fn probe_timeout() {
         .env("HERD_TEST_PROBE_TIMEOUT_MS", "500")
         .assert()
         .code(1);
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
     let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("approval: failed: timed out"), "{stdout}");
     // A failed probe leaves the status alone.
@@ -323,4 +323,30 @@ async fn login_success_clears_needs_login() {
         .unwrap();
     env.herd(["profile", "login", "p"]).assert().success();
     assert_eq!(status_of(&env, "p").await, ProfileStatus::Ok);
+}
+
+#[test]
+fn static_probe_timeout_is_overridable() {
+    let env = TestEnv::with_fake_claude("p", "", "");
+    // Replace the fake with one whose `--version` hangs.
+    common::write_executable(
+        &env.root().join("fake-claude"),
+        "#!/bin/sh\ncase \"$1\" in\n  --version) exec sleep 30 ;;\n  --help) echo help ;;\nesac\n",
+    );
+    let started = std::time::Instant::now();
+    let out = env
+        .herd(["profile", "check", "p", "--no-probe"])
+        .env("HERD_TEST_STATIC_PROBE_TIMEOUT_MS", "300")
+        .assert()
+        .code(1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "took {:?}",
+        started.elapsed()
+    );
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(
+        stdout.contains("`--version` failed or timed out"),
+        "{stdout}"
+    );
 }

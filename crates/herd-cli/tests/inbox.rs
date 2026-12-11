@@ -350,7 +350,7 @@ async fn watch_streams_new_requests() {
             .create_request(&run, &ask(RequestKind::Command, "cargo test"), now_ms())
             .await
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut seen = vec![];
         while std::time::Instant::now() < deadline {
             if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {

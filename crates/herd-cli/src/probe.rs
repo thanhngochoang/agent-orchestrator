@@ -122,7 +122,7 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
-    let mut child = match cmd.spawn() {
+    let mut child = match crate::check::spawn_retrying(|| cmd.spawn()) {
         Ok(c) => c,
         Err(e) => return ProbeResult::Failed(format!("cannot run {}: {e}", binary.display())),
     };

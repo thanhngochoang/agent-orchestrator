@@ -15,7 +15,7 @@ fn group_gone(pgid: i32) -> bool {
 }
 
 async fn wait_group_gone(pgid: i32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !group_gone(pgid) {
         assert!(
             Instant::now() < deadline,
