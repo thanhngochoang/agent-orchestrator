@@ -1,0 +1,14 @@
+{
+ "_source": "https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md (and codex-rs/app-server-protocol/src/protocol/common.rs, v2)",
+ "_verified": false,
+ "messages": [
+  {"id": 2, "method": "item/tool/requestUserInput", "params": {
+   "threadId": "thr_123", "turnId": "turn_456", "itemId": "call_q1",
+   "questions": [
+    {"id": "sep", "header": "Separator", "question": "Which separator should I use?", "isOther": true,
+     "options": [{"label": "Comma", "description": "a,b"}, {"label": "Semicolon", "description": "a;b"}]},
+    {"id": "enc", "header": "Encoding", "question": "Which encoding?", "isOther": true, "options": null}
+   ]
+  }}
+ ]
+}

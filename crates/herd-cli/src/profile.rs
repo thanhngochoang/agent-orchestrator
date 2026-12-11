@@ -34,13 +34,49 @@ fn mkdir_0700(path: &Path) -> Result<()> {
         .with_context(|| format!("cannot chmod {}", path.display()))
 }
 
+/// `<home>/config.toml` of a `local` profile: Codex pointed at the local
+/// server through a `herd-local` provider. Values are TOML-escaped.
+pub(crate) fn local_config(endpoint: &str, model: &str) -> String {
+    let q = |s: &str| toml_edit::Value::from(s).to_string();
+    format!(
+        "model = {}\nmodel_provider = \"herd-local\"\n\n[model_providers.herd-local]\nname = \"herd local\"\nbase_url = {}\nwire_api = \"responses\"\n",
+        q(model),
+        q(endpoint)
+    )
+}
+
+/// Writes `text` to `path` only if nothing is there (never through a
+/// symlink), mode 0600. Returns the line to print.
+fn write_new_file(path: &Path, text: &str) -> Result<String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(mut f) => {
+            f.write_all(text.as_bytes())
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            Ok(format!("wrote {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(format!("kept existing {}", path.display()))
+        }
+        Err(e) => Err(e).with_context(|| format!("cannot create {}", path.display())),
+    }
+}
+
+/// Adds the profile to `herd.toml`. Returns lines to print after it (a
+/// `local` profile: whether its `config.toml` was written or kept).
 pub fn add_profile(
     paths: &HerdPaths,
     id: &ProfileId,
     kind: ProfileKind,
     endpoint: Option<&str>,
     model: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     match kind {
         ProfileKind::Exec => {
             bail!("profiles of kind \"exec\" must be written in herd.toml by hand")
@@ -117,6 +153,13 @@ pub fn add_profile(
         mkdir_0700(&paths.herd_home.join("profiles"))?;
         mkdir_0700(&profile_dir)?;
     }
+    let mut notes = Vec::new();
+    if let (ProfileKind::Local, Some(e), Some(m)) = (kind, endpoint, model) {
+        notes.push(write_new_file(
+            &profile_dir.join("config.toml"),
+            &local_config(e, m),
+        )?);
+    }
     // Write beside the target and rename: a crash never leaves a half-written herd.toml.
     let mut tmp_name = paths.config.as_os_str().to_owned();
     tmp_name.push(format!(".tmp-{}", std::process::id()));
@@ -127,7 +170,7 @@ pub fn add_profile(
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("cannot write {}", paths.config.display()));
     }
-    Ok(())
+    Ok(notes)
 }
 
 /// Status column text for `profile list`.

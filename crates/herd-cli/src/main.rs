@@ -229,7 +229,7 @@ fn run(cli: Cli) -> Result<i32> {
             model,
         }) => {
             let id = ProfileId::parse(&id)?;
-            profile::add_profile(
+            let notes = profile::add_profile(
                 &paths()?,
                 &id,
                 kind.into(),
@@ -237,6 +237,9 @@ fn run(cli: Cli) -> Result<i32> {
                 model.as_deref(),
             )?;
             println!("added profile {id}");
+            for n in notes {
+                println!("{n}");
+            }
             Ok(0)
         }
         Cmd::Profile(ProfileCmd::List) => {

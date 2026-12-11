@@ -84,7 +84,7 @@ pub fn required_features(kind: ProfileKind) -> &'static [&'static str] {
             "--permission-prompt-tool",
         ],
         ProfileKind::Antigravity => &["acp"],
-        // Provisional, unverified: confirm at M3.
+        // From the documented CLI, not yet checked against a real codex.
         ProfileKind::Codex | ProfileKind::Local => &["app-server"],
         ProfileKind::Exec => &[],
     }

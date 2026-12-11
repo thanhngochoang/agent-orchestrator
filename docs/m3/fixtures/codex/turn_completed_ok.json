@@ -1,0 +1,14 @@
+{
+ "_source": "https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md (and codex-rs/app-server-protocol/src/protocol/common.rs, v2)",
+ "_verified": false,
+ "messages": [
+  {"method": "item/completed", "params": {"threadId": "thr_123", "turnId": "turn_456",
+   "item": {"type": "agentMessage", "id": "msg_1", "text": "Looking at the code."}}},
+  {"method": "item/completed", "params": {"threadId": "thr_123", "turnId": "turn_456",
+   "item": {"type": "commandExecution", "id": "call_cmd1", "command": "ls", "status": "completed", "aggregatedOutput": "README.md\n"}}},
+  {"method": "item/completed", "params": {"threadId": "thr_123", "turnId": "turn_456",
+   "item": {"type": "agentMessage", "id": "msg_2", "text": "Done: probe.txt written."}}},
+  {"method": "turn/completed", "params": {"threadId": "thr_123",
+   "turn": {"id": "turn_456", "items": [], "status": "completed", "error": null}}}
+ ]
+}

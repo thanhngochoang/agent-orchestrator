@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use herd_adapters::acp::{self, AcpProtocol};
 use herd_adapters::classify;
 use herd_adapters::claude::{self, ClaudeProtocol};
+use herd_adapters::codex::{self, CodexProtocol};
 use herd_adapters::session::{self, DriveOptions, Outcome, Protocol};
 use herd_approvals::{Policy, StoreBroker};
 use herd_core::config::{ProfileConfig, ProfileKind};
@@ -33,7 +34,8 @@ const DEFAULT_COOLDOWN_SECS: u64 = 3600;
 /// [`profile_env`] entries (and never `HERD_PROMPT`).
 ///
 /// - claude: `claude <claude::argv>`;
-/// - antigravity: `agy acp`.
+/// - antigravity: `agy acp`;
+/// - codex and local: `codex app-server`.
 pub(crate) fn command(
     profile: &ProfileConfig,
     worktree: &Path,
@@ -42,6 +44,7 @@ pub(crate) fn command(
     let (default_bin, args) = match profile.kind {
         ProfileKind::Claude => ("claude", claude::argv(profile.model.as_deref())),
         ProfileKind::Antigravity => ("agy", acp::argv()),
+        ProfileKind::Codex | ProfileKind::Local => ("codex", codex::argv()),
         k => unreachable!("no command for kind {k:?}: checked by start_agent"),
     };
     let binary = profile.binary.clone().unwrap_or_else(|| default_bin.into());
@@ -58,7 +61,8 @@ pub(crate) fn command(
 }
 
 /// The profile-specific env of a driven profile (claude: `CLAUDE_CONFIG_DIR`;
-/// antigravity: nothing, agy uses the OS user's own config).
+/// codex and local: `CODEX_HOME`; antigravity: nothing, agy uses the OS
+/// user's own config).
 pub(crate) fn profile_env(
     id: &ProfileId,
     profile: &ProfileConfig,
@@ -74,8 +78,17 @@ pub(crate) fn profile_env(
                 dir.to_string_lossy().into_owned(),
             )])
         }
-        ProfileKind::Antigravity => Ok(Vec::new()),
-        _ => Ok(Vec::new()),
+        ProfileKind::Codex | ProfileKind::Local => {
+            let home = profile
+                .home
+                .as_ref()
+                .ok_or_else(|| anyhow!("profile \"{id}\" has no home"))?;
+            Ok(vec![(
+                "CODEX_HOME".into(),
+                home.to_string_lossy().into_owned(),
+            )])
+        }
+        ProfileKind::Antigravity | ProfileKind::Exec => Ok(Vec::new()),
     }
 }
 
@@ -97,6 +110,8 @@ pub(crate) struct AgentDriver {
     pub approval_timeout: Duration,
     /// Set for antigravity runs.
     pub mcp: Option<McpSetup>,
+    /// The profile's `model` (codex/local send it in `thread/start`).
+    pub model: Option<String>,
 }
 
 /// Runs [`session::drive`] with the kind's protocol in its own task with a
@@ -122,6 +137,7 @@ pub(crate) fn spawn_drive(
         policy,
         approval_timeout,
         mcp,
+        model,
     } = driver;
     let worktree = policy.worktree.clone();
     let broker = Arc::new(StoreBroker::new(
@@ -146,6 +162,16 @@ pub(crate) fn spawn_drive(
             kind,
             AcpProtocol::new(worktree, mcp.server, mcp.name),
             format!("{prompt}{}", acp::PROMPT_SUFFIX),
+            stdin,
+            broker,
+            lines,
+            notes,
+            transcript,
+        ),
+        (ProfileKind::Codex | ProfileKind::Local, _) => spawn_protocol(
+            kind,
+            CodexProtocol::new(worktree, model),
+            format!("{prompt}{}", codex::PROMPT_SUFFIX),
             stdin,
             broker,
             lines,

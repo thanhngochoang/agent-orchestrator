@@ -1,0 +1,12 @@
+{
+ "_source": "https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md (and codex-rs/app-server-protocol/src/protocol/common.rs, v2)",
+ "_verified": false,
+ "messages": [
+  {"id": 0, "method": "item/commandExecution/requestApproval", "params": {
+   "threadId": "thr_123", "turnId": "turn_456", "itemId": "call_cmd1",
+   "reason": "Write the probe file",
+   "command": "echo herd-probe > probe.txt",
+   "cwd": "/work/wt"
+  }}
+ ]
+}

@@ -8,6 +8,7 @@ use herd_cli::planner::planner_prompt;
 use herd_core::ids::PlanId;
 use herd_core::state::{PlanState, RunState, TaskKind};
 use herd_store::RunRecord;
+use predicates::prelude::*;
 use predicates::str::contains;
 
 const RESULT_OK: &str =
@@ -309,15 +310,17 @@ fn no_planner_profile() {
     assert!(!env.paths.db.exists());
 }
 
-#[test]
-fn planner_profile_kind_checked() {
-    let env = TestEnv::with_config("[profiles.x]\nkind = \"codex\"\nhome = \"/nonexistent/x\"\n");
+#[tokio::test]
+async fn planner_may_be_a_codex_profile() {
+    // Every kind can plan since M3; the fake codex exits at once.
+    let env = TestEnv::with_fake_cli("x", "codex", "exit 0\n", "");
     env.herd(["plan", "Add CSV", "--agent", "x"])
         .assert()
-        .failure()
-        .stderr(contains(
-            "planner profile x: kind \"codex\" adapter not implemented yet",
-        ));
+        .success();
+    let store = env.store().await;
+    let task = store.get_task(&tid(1)).await.unwrap().unwrap();
+    assert_eq!(task.agents, [pid("x")]);
+    env.kill_runs().await;
 }
 
 #[test]
@@ -603,10 +606,10 @@ async fn approve_invalid_lists_errors() {
 }
 
 #[tokio::test]
-async fn approve_refuses_unusable_and_unimplemented_profiles() {
+async fn approve_refuses_unusable_profiles() {
     let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
-        "[project]\nmax_parallel = 1\n[profiles.c]\nkind = \"codex\"\nhome = \"/h\"\n",
-        &[("p", "exit 0")],
+        "[project]\nmax_parallel = 1\n",
+        &[("p", "exit 0"), ("c", "exit 0")],
     ));
     draft_plan(
         &env,
@@ -617,7 +620,7 @@ async fn approve_refuses_unusable_and_unimplemented_profiles() {
         .assert()
         .failure()
         .stderr(contains("needs 2 agents but max_parallel is 1"))
-        .stderr(contains("profile \"c\" (codex) is not implemented yet"));
+        .stderr(contains("not implemented").not());
     // needs-login profile is refused with the same list.
     let env = exec_env();
     draft_plan(&env, &two_task_plan()).await;
@@ -860,7 +863,7 @@ async fn titles_and_goal_are_sanitised_in_show_and_status() {
 }
 
 #[tokio::test]
-async fn planner_prompt_lists_only_runnable_profiles() {
+async fn planner_prompt_lists_every_profile_kind() {
     let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
         "[routing]\nplanner = \"p\"\n[profiles.cx]\nkind = \"codex\"\nhome = \"/x/cx\"\n",
         &[("p", "true")],
@@ -868,7 +871,10 @@ async fn planner_prompt_lists_only_runnable_profiles() {
     env.herd(["plan", "goal"]).assert().success();
     let store = env.store().await;
     let task = store.get_task(&tid(1)).await.unwrap().unwrap();
-    assert!(task.prompt.contains("choose from: p\n"), "{}", task.prompt);
-    assert!(!task.prompt.contains("cx"), "{}", task.prompt);
+    assert!(
+        task.prompt.contains("choose from: cx, p\n"),
+        "{}",
+        task.prompt
+    );
     env.kill_runs().await;
 }

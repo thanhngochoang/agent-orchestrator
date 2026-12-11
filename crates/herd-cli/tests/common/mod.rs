@@ -335,6 +335,19 @@ D='{q}'
     )
 }
 
+/// Fake `codex` CLI driven by `$CODEX_HOME/scenario` (see [`FAKE_CLI_LOOP`]).
+pub fn fake_codex_script() -> String {
+    format!(
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 'codex-cli 0.0.0-fake'; exit 0 ;;
+  --help) echo 'Usage: codex [OPTIONS] [PROMPT]'; echo '  app-server  [experimental] Run the app server'; exit 0 ;;
+esac
+D="$CODEX_HOME"
+{FAKE_CLI_LOOP}"#
+    )
+}
+
 impl TestEnv {
     /// Temp directory holding the repo, `HERD_HOME` and fake CLI state.
     pub fn root(&self) -> PathBuf {
@@ -352,7 +365,8 @@ impl TestEnv {
         self.claude_dir(profile)
     }
 
-    /// Sets up the fake CLI of `kind` (`"claude"` or `"antigravity"`) for
+    /// Sets up the fake CLI of `kind` (`"claude"`, `"antigravity"`, `"codex"`
+    /// or `"local"`; codex/local use the state dir as `home`) for
     /// `profile` running `scenario`, and returns its `herd.toml` table.
     fn fake_profile_toml(&self, profile: &str, kind: &str, scenario: &str) -> String {
         use std::os::unix::fs::DirBuilderExt;
@@ -377,6 +391,22 @@ impl TestEnv {
                 write_executable(&bin, &fake_agy_script(&dir));
                 format!(
                     "[profiles.{profile}]\nkind = \"antigravity\"\nbinary = {}\n",
+                    q(&bin)
+                )
+            }
+            "codex" | "local" => {
+                let bin = self.root().join("fake-codex");
+                if !bin.exists() {
+                    write_executable(&bin, &fake_codex_script());
+                }
+                let local = if kind == "local" {
+                    "endpoint = \"http://127.0.0.1:9/v1\"\nmodel = \"fake-model\"\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "[profiles.{profile}]\nkind = \"{kind}\"\nhome = {}\nbinary = {}\n{local}",
+                    q(&dir),
                     q(&bin)
                 )
             }

@@ -1,0 +1,16 @@
+{
+ "_source": "https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md (and codex-rs/app-server-protocol/src/protocol/common.rs, v2)",
+ "_verified": false,
+ "messages": [
+  {"method": "item/started", "params": {
+   "threadId": "thr_123", "turnId": "turn_456",
+   "item": {
+    "type": "fileChange", "id": "call_fc1", "status": "inProgress",
+    "changes": [
+     {"path": "/work/wt/src/lib.rs", "kind": {"type": "update", "move_path": null}, "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+     {"path": "notes.md", "kind": {"type": "add"}, "diff": "+hello\n"}
+    ]
+   }
+  }}
+ ]
+}

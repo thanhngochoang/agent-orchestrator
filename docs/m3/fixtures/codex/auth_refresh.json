@@ -1,0 +1,9 @@
+{
+ "_source": "https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md (and codex-rs/app-server-protocol/src/protocol/common.rs, v2)",
+ "_verified": false,
+ "messages": [
+  {"id": 3, "method": "account/chatgptAuthTokens/refresh", "params": {
+   "reason": "unauthorized", "previousAccountId": "acct_SECRET_ACCOUNT_ID"
+  }}
+ ]
+}

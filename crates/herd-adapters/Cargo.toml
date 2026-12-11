@@ -9,4 +9,5 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "io-util", "rt"] }
 
 [dev-dependencies]
+herd-approvals = { path = "../herd-approvals" }
 tokio = { workspace = true, features = ["sync", "io-util", "rt", "macros", "time"] }

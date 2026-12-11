@@ -166,14 +166,16 @@ async fn heartbeat_advances_while_running() {
 }
 
 #[tokio::test]
-async fn unimplemented_kind_fails_cleanly() {
-    // claude is implemented since M1; codex stays unimplemented until M3.
-    let env = TestEnv::with_config("[profiles.c]\nkind = \"codex\"\nhome = \"/nonexistent\"\n");
+async fn missing_agent_binary_fails_cleanly() {
+    let env = TestEnv::with_config(
+        "[profiles.c]\nkind = \"codex\"\nhome = \"/nonexistent\"\nbinary = \"/nonexistent/codex\"\n",
+    );
     let run = env.new_run("c").await;
     spawn(&env, &run);
     let r = env.wait_terminal(&run).await;
     assert_eq!(r.state, RunState::Failed(FailureKind::Unknown));
-    assert!(env.supervisor_log(&run).contains("not implemented"));
+    let log = env.supervisor_log(&run);
+    assert!(log.contains("cannot start codex binary"), "{log}");
 }
 
 #[tokio::test]

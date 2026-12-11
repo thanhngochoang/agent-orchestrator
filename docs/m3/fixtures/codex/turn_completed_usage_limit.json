@@ -1,0 +1,9 @@
+{
+ "_source": "https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md (and codex-rs/app-server-protocol/src/protocol/common.rs, v2)",
+ "_verified": false,
+ "messages": [
+  {"method": "turn/completed", "params": {"threadId": "thr_123",
+   "turn": {"id": "turn_456", "items": [], "status": "failed",
+    "error": {"message": "You've hit your usage limit. Try again later.", "codexErrorInfo": "usageLimitExceeded", "additionalDetails": null}}}}
+ ]
+}

@@ -428,13 +428,18 @@ async fn start_agent(
             },
             approval_timeout: cfg.project.approval_timeout,
             mcp,
+            model: profile.model.clone(),
         }),
     };
     Ok(Some(Started {
         child,
         pgid,
         worktree,
-        transcript: Transcript::new(transcript, secrets),
+        transcript: Transcript::new(transcript, secrets).with_filter(match profile.kind {
+            // `account/*` lines (either direction) are never recorded in full.
+            ProfileKind::Codex | ProfileKind::Local => Some(herd_adapters::codex::redact_line),
+            _ => None,
+        }),
         commit_message: format!("herd: {} ({}, {})", task.title, rec.task, id),
         verify: task_verify(&task, &cfg.verify),
         driver,
@@ -480,6 +485,8 @@ struct TranscriptLine<'a> {
 pub(crate) struct Transcript {
     file: Arc<Mutex<File>>,
     secrets: Arc<Vec<String>>,
+    /// Applied to every recorded line before the secrets are scrubbed.
+    filter: Option<fn(&str) -> String>,
 }
 
 impl Transcript {
@@ -487,7 +494,14 @@ impl Transcript {
         Transcript {
             file: Arc::new(Mutex::new(file)),
             secrets: Arc::new(secrets.into_iter().filter(|s| !s.is_empty()).collect()),
+            filter: None,
         }
+    }
+
+    /// Every recorded line (any stream) goes through `filter` first.
+    pub(crate) fn with_filter(mut self, filter: Option<fn(&str) -> String>) -> Self {
+        self.filter = filter;
+        self
     }
 
     /// `text` with every secret replaced by `<redacted>`.
@@ -498,7 +512,10 @@ impl Transcript {
     }
 
     pub(crate) fn record(&self, stream: &str, line: &str) -> io::Result<()> {
-        let line = self.scrub(line);
+        let line = match self.filter {
+            Some(f) => self.scrub(&f(line)),
+            None => self.scrub(line),
+        };
         let mut rec = serde_json::to_vec(&TranscriptLine {
             t_ms: now_ms(),
             stream,

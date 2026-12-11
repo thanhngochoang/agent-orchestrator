@@ -401,21 +401,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_profiles_that_cannot_run_yet() {
+    fn accepts_every_profile_kind() {
         let cfg = HerdConfig::from_toml_str(
-            "[profiles.a]\nkind = \"exec\"\ncommand = [\"x\"]\n\
-             [profiles.c]\nkind = \"codex\"\nhome = \"/h\"\n",
+            "[project]\nmax_parallel = 5\n\
+             [profiles.a]\nkind = \"exec\"\ncommand = [\"x\"]\n\
+             [profiles.c]\nkind = \"codex\"\nhome = \"/h\"\n\
+             [profiles.l]\nkind = \"local\"\nhome = \"/l\"\nendpoint = \"http://x\"\nmodel = \"m\"\n\
+             [profiles.g]\nkind = \"antigravity\"\n\
+             [profiles.k]\nkind = \"claude\"\nconfig_dir = \"/k\"\n",
         )
         .unwrap();
-        let errs = parse_plan(
-            "[[task]]\nid=\"t\"\ntitle=\"t\"\nagents=[\"a\",\"c\"]\n",
+        let t = parse_plan(
+            "[[task]]\nid=\"t\"\ntitle=\"t\"\nagents=[\"a\",\"c\",\"l\",\"g\",\"k\"]\n",
             &cfg,
         )
-        .unwrap_err();
-        assert_eq!(
-            errs,
-            ["task \"t\": profile \"c\" (codex) is not implemented yet"]
-        );
+        .unwrap();
+        assert_eq!(t[0].agents.len(), 5);
     }
 
     #[test]
