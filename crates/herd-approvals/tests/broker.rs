@@ -218,4 +218,10 @@ async fn store_error_fails_closed() {
         }
         d => panic!("{d:?}"),
     }
+    let pending = f
+        .store
+        .list_requests(Some(RequestState::Pending), 0)
+        .await
+        .unwrap();
+    assert!(pending.is_empty(), "orphaned pending request: {pending:?}");
 }

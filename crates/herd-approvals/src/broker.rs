@@ -60,6 +60,24 @@ impl StoreBroker {
 
     async fn wait_for_user(&self, ask: &Ask) -> Result<Decision, herd_store::StoreError> {
         let id = self.store.create_request(&self.run, ask, now_ms()).await?;
+        match self.wait_for_request(id, ask).await {
+            Ok(d) => Ok(d),
+            Err(e) => {
+                // Do not leave an orphaned pending request behind.
+                let _ = self
+                    .store
+                    .decide_request(id, RequestState::Expired, None, now_ms())
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn wait_for_request(
+        &self,
+        id: i64,
+        ask: &Ask,
+    ) -> Result<Decision, herd_store::StoreError> {
         self.store.sync_waiting(&self.run).await?;
         (self.note)(&format!(
             "request #{id} {}: {}",

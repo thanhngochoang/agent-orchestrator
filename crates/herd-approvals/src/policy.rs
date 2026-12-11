@@ -33,72 +33,56 @@ pub fn command_matches(command: &str, prefixes: &[String]) -> bool {
 }
 
 fn is_herd(token: &str) -> bool {
-    Path::new(token).file_name().is_some_and(|n| n == "herd")
-}
-
-/// Lexically removes `.` and `..`; `None` if `..` climbs above the start.
-fn normalize(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    let mut depth = 0usize; // normal components pushed after the prefix/root
-    for c in path.components() {
-        match c {
-            Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if depth == 0 {
-                    return None;
-                }
-                out.pop();
-                depth -= 1;
-            }
-            Component::Normal(n) => {
-                out.push(n);
-                depth += 1;
-            }
-        }
-    }
-    Some(out)
+    Path::new(token)
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("herd"))
 }
 
 /// True when `path` (relative paths are taken from `root`) stays inside
-/// `root`, also after resolving symlinks. The leaf need not exist: the
-/// nearest existing ancestor is canonicalised and the rest re-appended.
+/// `root`, also after resolving symlinks. `..` is NOT removed lexically: the
+/// kernel resolves `link/..` physically, so the raw path is walked up to the
+/// nearest existing ancestor, which is canonicalised (resolving `..` and
+/// symlinks). What remains below it does not exist and may only consist of
+/// plain names.
 pub fn path_inside(root: &Path, path: &Path) -> bool {
     let Ok(root) = root.canonicalize() else {
         return false;
     };
     let full = if path.is_absolute() {
-        match normalize(path) {
-            Some(p) => p,
-            None => return false,
-        }
+        path.to_path_buf()
     } else {
-        match normalize(path) {
-            Some(rel) => root.join(rel),
-            None => return false,
-        }
+        root.join(path)
     };
-    let mut existing = full.as_path();
-    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
+    let comps: Vec<Component> = full.components().collect();
+    let mut n = comps.len();
+    while n > 0 {
+        let prefix: PathBuf = comps[..n].iter().collect();
         // symlink_metadata also sees dangling symlinks, which `canonicalize`
-        // cannot resolve: those must not be treated as "not existing".
-        if existing.symlink_metadata().is_ok() {
+        // cannot resolve: those must not count as "not existing".
+        if prefix.symlink_metadata().is_ok() {
             break;
         }
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name);
-                existing = parent;
-            }
-            _ => return false,
-        }
+        n -= 1;
     }
+    if n == 0 {
+        return false;
+    }
+    if !comps[n..].iter().all(|c| matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    let existing: PathBuf = comps[..n].iter().collect();
     let Ok(mut resolved) = existing.canonicalize() else {
         return false;
     };
-    resolved.extend(tail.iter().rev());
+    resolved.extend(comps[n..].iter().map(|c| c.as_os_str()));
     resolved.starts_with(&root)
+}
+
+/// Any `.git` component (ASCII case-insensitive: APFS) is never auto-approved:
+/// it holds the worktree's gitdir pointer and hooks.
+fn touches_git(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +100,11 @@ impl Policy {
                 .as_deref()
                 .is_some_and(|c| command_matches(c, &self.auto_approve)),
             RequestKind::FileChange => {
-                !ask.paths.is_empty() && ask.paths.iter().all(|p| path_inside(&self.worktree, p))
+                !ask.paths.is_empty()
+                    && ask
+                        .paths
+                        .iter()
+                        .all(|p| !touches_git(p) && path_inside(&self.worktree, p))
             }
             _ => false,
         }
@@ -165,6 +153,10 @@ mod tests {
                 assert!(!command_matches(c, &p), "{prefix} / {c}");
             }
         }
+        let p = s(&["env"]);
+        for c in ["env HERD approve 3", "env ./Herd approve 3"] {
+            assert!(!command_matches(c, &p), "{c}");
+        }
         assert!(!command_matches("cargo test", &s(&[""])));
         assert!(!command_matches("cargo test", &[]));
     }
@@ -187,6 +179,13 @@ mod tests {
         assert!(!path_inside(root, Path::new("sub/../../x")));
         assert!(!path_inside(root, Path::new("/etc/passwd")));
         assert!(!path_inside(root, &root.join("link/x")));
+        assert!(!path_inside(root, Path::new("link/../x")));
+        assert!(!path_inside(root, &root.join("link/../x")));
+        std::fs::create_dir(root.join("sub/deep")).unwrap();
+        std::os::unix::fs::symlink("/tmp", root.join("sub/deep/link2")).unwrap();
+        assert!(!path_inside(root, Path::new("sub/deep/link2/../../x")));
+        assert!(!path_inside(root, Path::new("sub/missing/../x")));
+        assert!(path_inside(root, Path::new("sub/deep/../a.txt")));
         assert!(!path_inside(root, &root.join("link/new/deeper")));
         assert!(!path_inside(root, &root.join("link")));
         assert!(!path_inside(root, &root.join("dangling")));
