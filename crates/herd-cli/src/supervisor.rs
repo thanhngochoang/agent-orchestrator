@@ -215,7 +215,10 @@ async fn run_to_end(
             log.line("abort requested before the agent started; not starting it");
             if let Some(plan) = planner {
                 let contents = planner_skeleton(&RunState::Aborted);
-                crate::planner::finish_planner(paths, store, rec, plan, &contents, log).await;
+                crate::planner::finish_planner(paths, store, rec, plan, &contents, &|m: &str| {
+                    log.line(m)
+                })
+                .await;
             }
             store
                 .set_run_state(run, &RunState::Aborted)
@@ -227,7 +230,10 @@ async fn run_to_end(
             log.line(format_args!("run failed before the agent started: {e:#}"));
             if let Some(plan) = planner {
                 let contents = planner_skeleton(&RunState::Failed(FailureKind::Unknown));
-                crate::planner::finish_planner(paths, store, rec, plan, &contents, log).await;
+                crate::planner::finish_planner(paths, store, rec, plan, &contents, &|m: &str| {
+                    log.line(m)
+                })
+                .await;
             }
             if let Err(e2) = store
                 .set_run_state(run, &RunState::Failed(FailureKind::Unknown))
@@ -247,13 +253,8 @@ async fn run_to_end(
     monitor(store, run, started, dir, log, drain_grace, planner).await
 }
 
-/// Plan file of a planner run that did not succeed.
 fn planner_skeleton(state: &RunState) -> String {
-    let word = match state {
-        RunState::Aborted => "aborted",
-        _ => "failed",
-    };
-    herd_core::plan::skeleton(&format!("planner run {word}"))
+    crate::planner::failed_planner_skeleton(state)
 }
 
 struct Started {
@@ -720,7 +721,8 @@ async fn monitor(
         };
         // Not under `heartbeat_while`: a heartbeat write while this future
         // is suspended inside its own write transaction would wait on it.
-        crate::planner::finish_planner(paths, store, rec, plan, &contents, log).await;
+        crate::planner::finish_planner(paths, store, rec, plan, &contents, &|m: &str| log.line(m))
+            .await;
         log.line(format_args!("planner run finished: {next:?}"));
         let result = store
             .set_run_state(run, &next)

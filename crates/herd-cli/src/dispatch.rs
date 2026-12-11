@@ -85,7 +85,7 @@ fn decide(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> (Vec<TaskId>, Vec<(Tas
 pub async fn dispatch(paths: &HerdPaths, store: &Store) -> Result<Vec<RunRecord>> {
     let cfg = load_config(paths)?;
     // A dead supervisor's run would hold its slot forever.
-    crate::lifecycle::reap_stale(store, now_ms()).await?;
+    crate::lifecycle::reap(paths, store, now_ms()).await?;
     let now = now_ms();
     let mut runs = store.claim(|s| decide(s, &cfg, now).0).await?;
     for run in &mut runs {

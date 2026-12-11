@@ -10,12 +10,12 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use herd_core::ids::{PlanId, ProfileId};
-use herd_core::state::PlanState;
+use herd_core::ids::{PlanId, ProfileId, RunId};
+use herd_core::state::{PlanState, RunState, TaskKind};
 use herd_store::{RunRecord, Store};
 
 use crate::paths::HerdPaths;
-use crate::supervisor::{SupLog, now_ms};
+use crate::supervisor::now_ms;
 
 /// Prompt of the planner run; `{goal}` and `{profiles}` are replaced.
 pub const PLANNER_PROMPT: &str = r#"You are the planner for herd. Goal: {goal}
@@ -118,33 +118,42 @@ pub fn write_plan_file(paths: &HerdPaths, plan: &PlanId, contents: &str) -> io::
     written.map(|()| path)
 }
 
-/// End of a planner run, whatever its outcome: store `contents` as the plan
-/// file, move the plan to `Draft`, then remove the planner's worktree and
-/// branch. Every failure is only logged.
+/// End of a planner run, whatever its outcome: if the plan is still
+/// `Drafting`, store `contents` as the plan file and move the plan to
+/// `Draft`; then remove the planner's worktree and branch. Every failure is
+/// only passed to `log`.
 pub(crate) async fn finish_planner(
     paths: &HerdPaths,
     store: &Store,
     rec: &RunRecord,
     plan: &PlanId,
     contents: &str,
-    log: &SupLog,
+    log: &(dyn Fn(&str) + Sync),
 ) {
-    match write_plan_file(paths, plan, contents) {
-        Ok(p) => log.line(format_args!("wrote plan file {}", p.display())),
-        Err(e) => log.line(format_args!("cannot write the plan file of {plan}: {e}")),
-    }
-    if let Err(e) = store
-        .set_plan_state(plan, &[PlanState::Drafting], PlanState::Draft, now_ms())
-        .await
-    {
-        log.line(format_args!("cannot mark {plan} as draft: {e}"));
+    match store.get_plan(plan).await {
+        Ok(Some(p)) if p.state == PlanState::Drafting => {
+            match write_plan_file(paths, plan, contents) {
+                Ok(p) => log(&format!("wrote plan file {}", p.display())),
+                Err(e) => log(&format!("cannot write the plan file of {plan}: {e}")),
+            }
+            if let Err(e) = store
+                .set_plan_state(plan, &[PlanState::Drafting], PlanState::Draft, now_ms())
+                .await
+            {
+                log(&format!("cannot mark {plan} as draft: {e}"));
+            }
+        }
+        // Already drafted (or decided): never overwrite the plan file.
+        Ok(Some(_)) => {}
+        Ok(None) => log(&format!("plan {plan} does not exist")),
+        Err(e) => log(&format!("cannot read plan {plan}: {e}")),
     }
     // The worktree path as recorded once created; none → nothing was created.
     let worktree = match store.get_run(&rec.id).await {
         Ok(Some(r)) => r.worktree,
         Ok(None) => None,
         Err(e) => {
-            log.line(format_args!("cannot re-read run {}: {e}", rec.id));
+            log(&format!("cannot re-read run {}: {e}", rec.id));
             None
         }
     };
@@ -156,9 +165,42 @@ pub(crate) async fn finish_planner(
         })
         .await;
         match removed {
-            Ok(Ok(())) => log.line("removed the planner worktree and branch"),
-            Ok(Err(e)) => log.line(format_args!("cannot remove the planner worktree: {e}")),
-            Err(e) => log.line(format_args!("worktree removal crashed: {e}")),
+            Ok(Ok(())) => log("removed the planner worktree and branch"),
+            Ok(Err(e)) => log(&format!("cannot remove the planner worktree: {e}")),
+            Err(e) => log(&format!("worktree removal crashed: {e}")),
         }
     }
+}
+
+/// Skeleton plan file of a planner run that did not succeed.
+pub(crate) fn failed_planner_skeleton(state: &RunState) -> String {
+    let word = match state {
+        RunState::Aborted => "aborted",
+        _ => "failed",
+    };
+    herd_core::plan::skeleton(&format!("planner run {word}"))
+}
+
+/// For a run that ended without its supervisor (reaped as lost, or aborted
+/// by `herd abort` / from an earlier boot): when its task is a planner, do
+/// what the supervisor would have done (skeleton plan file, `Draft`,
+/// worktree and branch removed). Call after the terminal run state is
+/// written. Errors are printed as warnings and never fail the caller.
+pub(crate) async fn finish_orphaned_planner(paths: &HerdPaths, store: &Store, run: &RunId) {
+    let warn = |m: &str| eprintln!("herd: warning: {run}: {m}");
+    let rec = match store.get_run(run).await {
+        Ok(Some(r)) if r.state.is_terminal() => r,
+        Ok(_) => return,
+        Err(e) => return warn(&format!("cannot read run: {e}")),
+    };
+    let plan = match store.get_task(&rec.task).await {
+        Ok(Some(t)) if t.kind == TaskKind::Planner => match t.plan {
+            Some(p) => p,
+            None => return,
+        },
+        Ok(_) => return,
+        Err(e) => return warn(&format!("cannot read task {}: {e}", rec.task)),
+    };
+    let contents = failed_planner_skeleton(&rec.state);
+    finish_planner(paths, store, &rec, &plan, &contents, &warn).await;
 }

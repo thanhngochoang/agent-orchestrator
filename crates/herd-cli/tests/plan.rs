@@ -202,9 +202,10 @@ async fn plan_file_symlink_refused() {
         }
     );
     let text = plan_file(&env, "plan-1");
-    assert!(text.contains("HERD_PLAN.toml is a symlink"), "{text}");
-    assert!(text.starts_with(herd_core::plan::SKELETON_HEADER), "{text}");
-    assert!(!text.contains("root"), "{text}");
+    assert_eq!(
+        text,
+        herd_core::plan::skeleton("HERD_PLAN.toml is a symlink")
+    );
     assert_eq!(plan_state(&env, "plan-1").await, PlanState::Draft);
 }
 
@@ -350,4 +351,112 @@ async fn planner_task_not_pickable() {
         .assert()
         .success()
         .stdout("removed 0 worktree(s)\n");
+}
+
+/// Starts a `sleep 30` planner, waits until it runs, then SIGKILLs its
+/// supervisor (not our child: `herd plan` spawned it) and waits until it is
+/// gone. Returns the run as recorded while it was running.
+async fn planner_with_dead_supervisor() -> (TestEnv, RunRecord) {
+    let env = exec_planner("sleep 30");
+    env.herd(["plan", "Add CSV"]).assert().success();
+    let store = env.store().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let run = loop {
+        let runs = store.list_runs(Some(&tid(1))).await.unwrap();
+        if let Some(r) = runs
+            .first()
+            .filter(|r| r.state == RunState::Running && r.agent_pgid.is_some())
+        {
+            break r.clone();
+        }
+        assert!(Instant::now() < deadline, "planner never ran: {runs:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let sup = run.supervisor_pid.unwrap();
+    // SAFETY: plain signals to the supervisor pid recorded by this test's herd.
+    unsafe { libc::kill(sup, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(sup, 0) } == 0 {
+        assert!(Instant::now() < deadline, "supervisor {sup} did not die");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (env, run)
+}
+
+async fn assert_orphan_drafted(env: &TestEnv, run: &RunRecord, word: &str) {
+    assert_eq!(plan_state(env, "plan-1").await, PlanState::Draft);
+    assert_eq!(
+        plan_file(env, "plan-1"),
+        herd_core::plan::skeleton(&format!("planner run {word}"))
+    );
+    let wt = run.worktree.as_ref().unwrap();
+    assert!(
+        !wt.exists(),
+        "planner worktree still exists: {}",
+        wt.display()
+    );
+    assert_eq!(env.git_stdout(&["branch", "--list", "herd/task-1/p"]), "");
+}
+
+#[tokio::test]
+async fn planner_supervisor_lost_still_drafts() {
+    let (env, run) = planner_with_dead_supervisor().await;
+    let store = env.store().await;
+    store
+        .heartbeat(&run.id, common::now_ms() - 31_000)
+        .await
+        .unwrap();
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains("SupervisorLost"));
+    assert_eq!(
+        store.get_run(&run.id).await.unwrap().unwrap().state,
+        RunState::Failed(herd_core::state::FailureKind::SupervisorLost)
+    );
+    assert_orphan_drafted(&env, &run, "failed").await;
+    // A later reap does not touch the drafted plan again.
+    std::fs::write(env.paths.herd_dir.join("plans/plan-1.toml"), "edited\n").unwrap();
+    env.herd(["status"]).assert().success();
+    assert_eq!(plan_file(&env, "plan-1"), "edited\n");
+}
+
+#[tokio::test]
+async fn planner_abort_with_dead_supervisor_still_drafts() {
+    let (env, run) = planner_with_dead_supervisor().await;
+    // Nobody records the end: abort waits its TERM and KILL graces (15 s).
+    env.herd(["abort", "task-1"])
+        .timeout(Duration::from_secs(30))
+        .assert()
+        .success();
+    let store = env.store().await;
+    assert_eq!(
+        store.get_run(&run.id).await.unwrap().unwrap().state,
+        RunState::Aborted
+    );
+    assert_orphan_drafted(&env, &run, "aborted").await;
+}
+
+#[tokio::test]
+async fn planner_from_previous_boot_abort_still_drafts() {
+    let (env, run) = planner_with_dead_supervisor().await;
+    // SAFETY: the agent group recorded by this test's supervisor.
+    unsafe { libc::killpg(run.agent_pgid.unwrap(), libc::SIGKILL) };
+    let store = env.store().await;
+    store
+        .set_processes(
+            &run.id,
+            run.supervisor_pid.unwrap(),
+            None,
+            Some("boot-that-is-not-this-one"),
+        )
+        .await
+        .unwrap();
+    store.heartbeat(&run.id, common::now_ms()).await.unwrap();
+    env.herd(["abort", "task-1"]).assert().success();
+    assert_eq!(
+        store.get_run(&run.id).await.unwrap().unwrap().state,
+        RunState::Aborted
+    );
+    assert_orphan_drafted(&env, &run, "aborted").await;
 }

@@ -296,7 +296,7 @@ pub async fn abort_task(
     profile: Option<&ProfileId>,
 ) -> Result<Vec<herd_core::ids::RunId>> {
     let store = require_store(paths).await?;
-    crate::lifecycle::abort_runs(&store, task, profile).await
+    crate::lifecycle::abort_runs(paths, &store, task, profile).await
 }
 
 pub async fn clean_worktrees(paths: &HerdPaths) -> Result<usize> {
@@ -310,7 +310,7 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
     let Some(store) = open_existing_store(paths).await? else {
         return Ok(format!("{NO_STATE}\n"));
     };
-    crate::lifecycle::reap_stale(&store, now_ms()).await?;
+    crate::lifecycle::reap(paths, &store, now_ms()).await?;
     let tasks = store.list_tasks().await?;
     let runs = store.list_runs(None).await?;
     let mut pending: std::collections::HashMap<herd_core::ids::RunId, usize> =
@@ -468,7 +468,7 @@ async fn logs_inner(
     let mut done = vec![false; tails.len()];
     while done.iter().any(|d| !d) {
         // A dead supervisor never ends its run; reap so -f cannot wait forever.
-        crate::lifecycle::reap_stale(&store, now_ms()).await?;
+        crate::lifecycle::reap(paths, &store, now_ms()).await?;
         let mut any = false;
         for (i, t) in tails.iter_mut().enumerate() {
             if done[i] {

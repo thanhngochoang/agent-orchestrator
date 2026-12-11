@@ -119,6 +119,16 @@ pub async fn reap_stale(store: &Store, now_ms: i64) -> Result<Vec<RunId>> {
     Ok(reaped)
 }
 
+/// [`reap_stale`], then finishes the reaped planner runs (skeleton plan
+/// file, `Draft`, worktree and branch removed) as their supervisor would have.
+pub async fn reap(paths: &HerdPaths, store: &Store, now_ms: i64) -> Result<Vec<RunId>> {
+    let reaped = reap_stale(store, now_ms).await?;
+    for id in &reaped {
+        crate::planner::finish_orphaned_planner(paths, store, id).await;
+    }
+    Ok(reaped)
+}
+
 /// Expires pending requests that belong to runs which already ended (left by
 /// a crash between ending a run and expiring its requests). Best effort.
 async fn sweep_terminal_requests(store: &Store, now_ms: i64) {
@@ -172,6 +182,7 @@ async fn wait_terminal(
 /// `Aborted`; worktree and branch are kept. A run from an earlier boot has
 /// nothing left to signal and is marked `Aborted` directly.
 pub async fn abort_runs(
+    paths: &HerdPaths,
     store: &Store,
     task: &TaskId,
     profile: Option<&ProfileId>,
@@ -206,6 +217,7 @@ pub async fn abort_runs(
             {
                 return Err(e).with_context(|| format!("cannot mark {} as aborted", r.id));
             }
+            crate::planner::finish_orphaned_planner(paths, store, &r.id).await;
             continue;
         }
         if let Some(pg) = r.agent_pgid {
@@ -258,6 +270,7 @@ pub async fn abort_runs(
         };
         let dead = from_previous_boot(&r) || !r.supervisor_pid.is_some_and(pid_alive);
         if dead && store.set_run_state(&id, &RunState::Aborted).await.is_ok() {
+            crate::planner::finish_orphaned_planner(paths, store, &id).await;
             continue;
         }
         if !store
