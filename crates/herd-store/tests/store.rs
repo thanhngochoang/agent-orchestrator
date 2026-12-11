@@ -172,3 +172,11 @@ async fn all_run_states_roundtrip() {
         assert_eq!(&s.get_run(&r.id).await.unwrap().unwrap().state, st);
     }
 }
+
+#[tokio::test]
+async fn get_task_returns_prompt_or_none() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("title", "the prompt", &[]).await.unwrap();
+    assert_eq!(s.get_task(&t).await.unwrap().unwrap().prompt, "the prompt");
+    assert!(s.get_task(&TaskId::from_seq(99)).await.unwrap().is_none());
+}

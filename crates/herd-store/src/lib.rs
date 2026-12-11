@@ -325,6 +325,14 @@ impl Store {
         rows.iter().map(run_from_row).collect()
     }
 
+    pub async fn get_task(&self, id: &TaskId) -> Result<Option<TaskRecord>> {
+        let row = sqlx::query("SELECT * FROM tasks WHERE seq = ?")
+            .bind(task_seq(id)?)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(task_from_row).transpose()
+    }
+
     pub async fn list_tasks(&self) -> Result<Vec<TaskRecord>> {
         let rows = sqlx::query("SELECT * FROM tasks ORDER BY seq")
             .fetch_all(&self.pool)

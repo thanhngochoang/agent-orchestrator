@@ -2,9 +2,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use herd_cli::paths::HerdPaths;
-use herd_core::ids::{ProfileId, TaskId};
+use herd_core::ids::{ProfileId, RunId, TaskId};
+use herd_store::{RunRecord, Store};
 use tempfile::TempDir;
 
 pub struct TestEnv {
@@ -70,6 +72,84 @@ impl TestEnv {
         c.current_dir(&self.repo).env("HERD_HOME", &self.herd_home);
         c.args(args);
         c
+    }
+}
+
+impl TestEnv {
+    /// A repo whose `herd.toml` holds one `exec` profile running `argv`.
+    pub fn with_exec_profile(id: &str, argv: &[&str]) -> Self {
+        let mut cmd = toml_edit::Array::new();
+        for a in argv {
+            cmd.push(*a);
+        }
+        Self::with_config(&format!(
+            "[profiles.{id}]\nkind = \"exec\"\ncommand = {cmd}\n"
+        ))
+    }
+
+    /// A repo with the given raw `herd.toml`.
+    pub fn with_config(toml: &str) -> Self {
+        let env = Self::new();
+        std::fs::write(&env.paths.config, toml).unwrap();
+        env
+    }
+
+    pub async fn store(&self) -> Store {
+        self.paths.ensure_dirs().unwrap();
+        Store::open(&self.paths.db).await.unwrap()
+    }
+
+    /// Creates a task and a run (state Starting) for `profile`.
+    pub async fn new_run(&self, profile: &str) -> RunId {
+        let store = self.store().await;
+        let task = store
+            .create_task("test task", "the test prompt", &[])
+            .await
+            .unwrap();
+        store.create_run(&task, &pid(profile)).await.unwrap().id
+    }
+
+    pub fn run_dir(&self, run: &RunId) -> PathBuf {
+        self.paths.runs.join(run.as_str())
+    }
+
+    pub fn supervisor_log(&self, run: &RunId) -> String {
+        std::fs::read_to_string(self.run_dir(run).join("supervisor.log")).unwrap_or_default()
+    }
+
+    /// Polls until `cond` holds for the run; panics with diagnostics after 20 s.
+    pub async fn wait_until(&self, run: &RunId, cond: impl Fn(&RunRecord) -> bool) -> RunRecord {
+        let store = self.store().await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let r = store.get_run(run).await.unwrap().expect("run exists");
+            if cond(&r) {
+                return r;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "timed out waiting for run {run}; last record: {r:?}\nsupervisor.log:\n{}",
+                    self.supervisor_log(run)
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub async fn wait_terminal(&self, run: &RunId) -> RunRecord {
+        self.wait_until(run, |r| r.state.is_terminal()).await
+    }
+
+    pub fn transcript(&self, run: &RunId) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(self.run_dir(run).join("transcript.jsonl")).unwrap();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    pub fn diff(&self, run: &RunId) -> String {
+        String::from_utf8_lossy(&std::fs::read(self.run_dir(run).join("diff.patch")).unwrap())
+            .into_owned()
     }
 }
 

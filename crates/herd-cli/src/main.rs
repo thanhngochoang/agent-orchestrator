@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use herd_cli::paths::HerdPaths;
 use herd_cli::profile;
 use herd_core::config::ProfileKind;
-use herd_core::ids::ProfileId;
+use herd_core::ids::{ProfileId, RunId};
 
 #[derive(Parser)]
 #[command(
@@ -138,7 +138,15 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Logs { .. } => not_implemented("logs"),
         Cmd::Abort { .. } => not_implemented("abort"),
         Cmd::Clean { .. } => not_implemented("clean"),
-        Cmd::Supervise { .. } => not_implemented("__supervise"),
+        Cmd::Supervise { run_id } => {
+            let run = RunId::parse(&run_id)?;
+            let paths = paths()?;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(herd_cli::supervisor::supervise(&paths, &run))?;
+            Ok(0)
+        }
     }
 }
 
