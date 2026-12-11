@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use herd_core::ids::{ProfileId, RunId, TaskId};
 use herd_core::request::RequestState;
-use herd_core::state::{FailureKind, RunState};
+use herd_core::state::{FailureKind, RunState, TaskState};
 use herd_store::{RunRecord, Store};
 
 use crate::paths::HerdPaths;
@@ -277,12 +277,23 @@ pub async fn abort_runs(
     Ok(ids)
 }
 
-/// Removes the worktrees of `Aborted` runs (branches are kept); returns how many.
+/// Removes the worktrees of `Aborted` runs and of the runs not picked in a
+/// task that is `Picked` or `Merged` (branches are kept); returns how many.
 /// Worktrees that are already gone are skipped.
 pub async fn clean(paths: &HerdPaths, store: &Store) -> Result<usize> {
+    let mut decided = std::collections::HashMap::new();
+    for t in store.list_tasks().await? {
+        if matches!(t.state, TaskState::Picked | TaskState::Merged) {
+            decided.insert(t.id, t.picked_run);
+        }
+    }
     let mut removed = 0;
     for r in store.list_runs(None).await? {
-        if r.state != RunState::Aborted {
+        let unpicked = r.state.is_terminal()
+            && decided
+                .get(&r.task)
+                .is_some_and(|picked| picked.as_ref() != Some(&r.id));
+        if r.state != RunState::Aborted && !unpicked {
             continue;
         }
         let Some(wt) = r.worktree else { continue };

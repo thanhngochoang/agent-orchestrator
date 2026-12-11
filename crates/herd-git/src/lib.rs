@@ -16,6 +16,9 @@ pub enum GitError {
     Command { args: String, stderr: String },
     #[error("{0}")]
     Unsupported(String),
+    /// herd refused to touch the repository (e.g. uncommitted changes).
+    #[error("{0}")]
+    Refused(String),
     #[error("failed to run git: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -41,6 +44,7 @@ fn run(dir: &Path, args: &[&str]) -> Result<Out, GitError> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -268,4 +272,154 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
         ],
     )?;
     Ok(true)
+}
+
+/// `git -c core.hooksPath=/dev/null <args>`: for herd's own operations on
+/// branches. Hooks are repo-shared (an agent may have changed them), and
+/// herd must not run that code.
+fn run_nohooks(dir: &Path, args: &[&str]) -> Result<Out, GitError> {
+    let mut all = vec!["-c", "core.hooksPath=/dev/null"];
+    all.extend_from_slice(args);
+    run(dir, &all)
+}
+
+fn run_nohooks_ok(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let o = run_nohooks(dir, args)?;
+    if o.ok {
+        Ok(o.stdout)
+    } else {
+        Err(GitError::Command {
+            args: o.args,
+            stderr: o.stderr,
+        })
+    }
+}
+
+fn stdout_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    Done,
+    /// The rebase was aborted; the conflicting files, joined with ", ".
+    Conflict(String),
+}
+
+/// Whether a rebase is in progress in `worktree` (its own git dir).
+fn rebase_in_progress(worktree: &Path) -> Result<bool, GitError> {
+    for name in ["rebase-merge", "rebase-apply"] {
+        let p = stdout_line(&run_ok(worktree, &["rev-parse", "--git-path", name])?);
+        if worktree.join(p).exists() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Rebases the branch checked out in `worktree` onto `onto`, non-interactively
+/// and without hooks. On a conflict the rebase is aborted (the branch is back
+/// where it was) and the conflicting files are returned.
+pub fn rebase(worktree: &Path, onto: &str) -> Result<RebaseOutcome, GitError> {
+    if !worktree.join(".git").exists() {
+        return Err(GitError::NotARepo);
+    }
+    let o = run_nohooks(
+        worktree,
+        &[
+            // Config, not `--no-update-refs` (git >= 2.38): older git ignores it.
+            "-c",
+            "rebase.updateRefs=false",
+            "rebase",
+            "--no-autostash",
+            "--quiet",
+            onto,
+        ],
+    )?;
+    if o.ok {
+        return Ok(RebaseOutcome::Done);
+    }
+    if !rebase_in_progress(worktree)? {
+        return Err(GitError::Command {
+            args: o.args,
+            stderr: o.stderr,
+        });
+    }
+    let files = run_ok(worktree, &["diff", "--name-only", "--diff-filter=U"]);
+    run_nohooks_ok(worktree, &["rebase", "--abort"])?;
+    let files = String::from_utf8_lossy(&files?)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.is_empty() {
+        // Stopped for another reason (e.g. an empty commit); still aborted.
+        return Err(GitError::Command {
+            args: o.args,
+            stderr: o.stderr,
+        });
+    }
+    Ok(RebaseOutcome::Conflict(files))
+}
+
+/// Full commit id at the tip of local branch `branch`.
+pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
+    resolve_commit(repo, &format!("refs/heads/{branch}"))
+}
+
+/// Number of commits reachable from `to` but not from `from`.
+pub fn count_commits(repo: &Path, from: &str, to: &str) -> Result<u32, GitError> {
+    let range = format!("{from}..{to}");
+    let out = stdout_line(&run_ok(repo, &["rev-list", "--count", &range, "--"])?);
+    out.parse().map_err(|_| GitError::Command {
+        args: format!("rev-list --count {range}"),
+        stderr: format!("unexpected output: {out:?}"),
+    })
+}
+
+/// Moves `main` to `branch`, fast-forward only, without hooks. When the main
+/// working tree has `main` checked out, the merge happens there and is refused
+/// while tracked files have uncommitted changes; otherwise only the ref moves
+/// (`git fetch . <branch>:<main>`, which refuses a non-fast-forward).
+pub fn fast_forward(repo: &Path, main: &str, branch: &str) -> Result<(), GitError> {
+    let main_ref = format!("refs/heads/{main}");
+    let branch_ref = format!("refs/heads/{branch}");
+    let head = run(repo, &["symbolic-ref", "-q", "HEAD"])?;
+    if head.ok && stdout_line(&head.stdout) == main_ref {
+        let status = run_ok(repo, &["status", "--porcelain", "--untracked-files=no"])?;
+        if !status.iter().all(u8::is_ascii_whitespace) {
+            return Err(GitError::Refused(
+                "main working tree has uncommitted changes; commit or stash them first".into(),
+            ));
+        }
+        run_nohooks_ok(
+            repo,
+            &["merge", "--ff-only", "--no-edit", "--quiet", &branch_ref],
+        )?;
+    } else {
+        let refspec = format!("{branch_ref}:{main_ref}");
+        run_nohooks_ok(
+            repo,
+            &[
+                // Config, not `--no-write-fetch-head` (git >= 2.29).
+                "-c",
+                "fetch.writeFetchHead=false",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                ".",
+                &refspec,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes local branch `branch` (`git branch -D`, without hooks). Only call
+/// it once the branch has been merged.
+pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
+    run_nohooks_ok(repo, &["branch", "-D", "--", branch])?;
+    Ok(())
 }

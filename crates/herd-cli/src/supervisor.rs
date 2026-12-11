@@ -360,7 +360,7 @@ async fn start_agent(
     }))
 }
 
-fn base_env() -> HashMap<String, String> {
+pub(crate) fn base_env() -> HashMap<String, String> {
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect()

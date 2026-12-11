@@ -48,10 +48,11 @@ enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Remove worktrees of aborted runs (branches are kept)
+    /// Remove worktrees of aborted runs and of runs not picked (branches are kept)
     ///
-    /// Uncommitted changes in those worktrees are discarded: the diff remains in
-    /// .herd/runs/<run>/diff.patch and the branch keeps only commits.
+    /// Covers aborted runs, and the other runs of a task that is picked or
+    /// merged. Uncommitted changes in those worktrees are discarded: the diff
+    /// remains in .herd/runs/<run>/diff.patch and the branch keeps only commits.
     Clean,
     /// Compare a task's runs: state, verify results, diff size and time
     Compare { task: String },
@@ -69,6 +70,13 @@ enum Cmd {
         /// Pick even though verify failed
         #[arg(long)]
         force: bool,
+    },
+    /// Rebase the picked run onto main, verify, confirm, fast-forward main
+    Merge {
+        task: String,
+        /// Do not ask before moving main
+        #[arg(long)]
+        yes: bool,
     },
     /// List pending approval requests
     Approvals,
@@ -259,6 +267,14 @@ fn run(cli: Cli) -> Result<i32> {
             print!(
                 "{}",
                 block_on(review::pick(&paths()?, &task, &agent, force))?
+            );
+            Ok(0)
+        }
+        Cmd::Merge { task, yes } => {
+            let confirm = herd_cli::merge::Confirm::from_env(yes);
+            print!(
+                "{}",
+                block_on(herd_cli::merge::merge(&paths()?, &task, confirm))?
             );
             Ok(0)
         }

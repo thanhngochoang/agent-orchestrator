@@ -2,7 +2,7 @@
 
 > Orchestrator viết bằng Rust, cho nhiều AI coding agent cùng làm việc trên **một repo** — mỗi agent đăng nhập bằng **CLI chính chủ** của nó: **Claude Code**, **Codex**, **Antigravity CLI**, và **local model** (qua một CLI agent có sẵn trỏ vào Ollama, llama.cpp, vLLM, LM Studio).
 
-**Trạng thái:** thiết kế (documentation-first). Code chưa có. Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — khi README và tài liệu đó lệch nhau, tài liệu thiết kế là chuẩn.
+**Trạng thái:** đã có M0 (nền) và M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — khi README và tài liệu đó lệch nhau, tài liệu thiết kế là chuẩn.
 
 ### Ý tưởng
 
@@ -127,8 +127,8 @@ herd answer 33 "dùng ;"     herd approve 34     herd deny 35 "lý do"
 
 - **Tự duyệt:** sửa file trong worktree của run; lệnh khớp `auto_approve` (argv-prefix, không bao giờ khi lệnh chứa `;` `&&` `||` `|` `` ` `` `$(` `>` `<`, không bao giờ khi gọi `herd`).
 - **Hết hạn:** request chờ quá `approval_timeout` (mặc định 30 phút) → tự từ chối.
-- **Câu trả lời** chỉ gửi cho agent đã hỏi; `--all` gửi thêm như ghi chú cho mọi run đang chạy cùng plan.
-- Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). Nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool, run vào `Waiting` và `herd` resume phiên khi bạn trả lời.
+- **Câu trả lời** chỉ gửi cho agent đã hỏi; `--all` gửi thêm như ghi chú cho mọi run đang chạy cùng plan (M2, cần plan).
+- Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). Nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool, run vào `Waiting` và `herd` resume phiên khi bạn trả lời (M2/M3; M1 chưa có resume).
 
 ## Cài đặt
 
@@ -181,7 +181,7 @@ commands = ["cargo build --all-targets", "cargo test", "cargo clippy -- -D warni
 timeout  = "15m"
 
 [merge]
-strategy = "rebase"        # rebase (rồi fast-forward) | merge | squash | pr
+strategy = "rebase"        # rebase (rồi fast-forward) | merge | squash | pr — M1 chỉ có "rebase"
 delete_branch_after_merge = true
 
 [profiles.claude-max]
@@ -200,11 +200,11 @@ auto_approve   = ["cargo test"]
 kind           = "antigravity"
 model          = "default"
 auto_approve   = ["cargo test"]
-timeout        = "20m"
 max_concurrent = 1
 
 [profiles.local-qwen]
 kind           = "local"
+home           = "/Users/you/.herd/profiles/local-qwen"   # đường dẫn tuyệt đối (CODEX_HOME riêng)
 endpoint       = "http://localhost:11434/v1"
 model          = "qwen2.5-coder:32b"
 max_concurrent = 1
@@ -227,31 +227,39 @@ herd task add "Viết unit test cho ContactExporter" --agents codex-plus,local-q
 # Trả lời agent đang chạy
 herd watch
 herd approvals
-herd approve 31 | herd deny 32 "lý do" | herd answer 33 "..." [--all]
+herd approve 31 | herd deny 32 "lý do" | herd answer 33 "..."   # --all: M2
 
 # Theo dõi
 herd status
 herd logs task-12 --agent codex-plus -f
 
 # So sánh, chọn, merge
-herd compare task-12          # agent | verify từng lệnh | diff stat | thời gian
+herd compare task-12          # agent | trạng thái | verify từng lệnh | diff stat | thời gian
 herd diff task-12 --agent codex-plus
 herd pick task-12 codex-plus
-herd merge task-12            # rebase lên main, verify lại, xác nhận, fast-forward
+herd merge task-12 [--yes]    # rebase lên main, verify lại, xác nhận, fast-forward
 
 # Dọn dẹp
 herd abort task-13 [--agent x]   # dừng run, giữ branch
-herd clean
+herd clean                       # xoá worktree của run bị abort và run không được chọn, giữ branch
 ```
 
 Ví dụ `herd compare task-12`:
 
 ```
-AGENT        BUILD  TEST       CLIPPY  DIFF        TIME
-claude-max   ok     ok 42/42   ok      +188 -12    7m10s
-codex-plus   ok     fail 40/42 ok      +143 -9     5m02s
-local-qwen   fail   —          —       +96 -4      3m48s
+AGENT       STATE               #1  #2    #3  DIFF      TIME
+claude-max  done                ok  ok    ok  +188 -12  7m10s
+codex-plus  done                ok  fail  —   +143 -9   5m02s
+local-qwen  failed:task-failed  —   —     —   +96 -4    3m48s
+
+#1  cargo build --all-targets
+#2  cargo test
+#3  cargo clippy -- -D warnings
 ```
+
+Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dưới bảng): `ok`, `fail`, `timeout`, hoặc `—` khi lệnh không chạy (bị bỏ qua sau lệnh fail đầu tiên, hoặc run không tới bước verify). herd không đếm số test.
+
+`herd merge` (M1 chỉ có `merge.strategy = "rebase"`; strategy khác báo `not implemented yet`): commit thay đổi bạn tự sửa trong worktree (nếu có), rebase branch của run lên `main` (xung đột → task giữ `Picked`, đánh dấu conflict), chạy lại verify (`verify-merge.json`), hỏi `Fast-forward main to <sha> (...)? [y/N]`, rồi mới fast-forward `main`. Không có TTY thì phải truyền `--yes`. Lỗi ở bất kỳ bước nào trước fast-forward thì `main` và working tree chính không đổi.
 
 ## Hết quota & lỗi
 
@@ -322,11 +330,12 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [x] Worktree manager, SQLite store, supervisor tách rời + heartbeat
 
 **M1 — Một agent mỗi task**
-- [ ] Adapter `claude` + hộp duyệt (`watch` / `approve` / `deny` / `answer`)
-- [ ] Verify, `compare` / `diff` / `pick` / `merge`
+- [x] Adapter `claude` + hộp duyệt (`watch` / `approve` / `deny` / `answer`)
+- [x] Verify, `compare` / `diff` / `pick` / `merge` (`merge.strategy = "rebase"`)
 
 **M2 — Plan**
 - [ ] `herd plan` / `edit` / `approve`, phụ thuộc giữa task, kiểm tra scope
+- [ ] `herd answer --all`; resume phiên khi agent kết thúc lượt bằng câu hỏi (M2/M3)
 
 **M3 — Nhiều agent**
 - [ ] Adapter `codex` (app-server), `antigravity`, `local`

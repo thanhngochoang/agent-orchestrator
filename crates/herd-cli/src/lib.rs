@@ -3,6 +3,7 @@ pub mod check;
 mod claude_run;
 pub mod inbox;
 pub mod lifecycle;
+pub mod merge;
 pub mod paths;
 pub mod probe;
 pub mod profile;

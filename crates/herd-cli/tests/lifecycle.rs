@@ -451,3 +451,33 @@ async fn status_expires_pending_requests_of_terminal_runs() {
         RequestState::Expired
     );
 }
+
+#[tokio::test]
+async fn clean_removes_unpicked_worktrees() {
+    let env = TestEnv::with_exec_profiles(&[("a", "echo 1 > x"), ("b", "echo 2 > y")]);
+    env.herd(["task", "add", "T", "--agents", "a,b"])
+        .assert()
+        .success();
+    env.wait_task_ready("task-1").await;
+    let (wt_a, wt_b) = (
+        env.repo.join(".herd/worktrees/task-1-a"),
+        env.repo.join(".herd/worktrees/task-1-b"),
+    );
+    assert!(wt_a.exists() && wt_b.exists());
+    // Ready, nothing picked yet: nothing to clean.
+    env.herd(["clean"])
+        .assert()
+        .success()
+        .stdout(contains("removed 0 worktree"));
+    env.herd(["pick", "task-1", "a"]).assert().success();
+    env.herd(["clean"])
+        .assert()
+        .success()
+        .stdout(contains("removed 1 worktree"));
+    assert!(wt_a.exists());
+    assert!(!wt_b.exists());
+    assert!(
+        !env.git_stdout(&["branch", "--list", "herd/task-1/b"])
+            .is_empty()
+    );
+}
