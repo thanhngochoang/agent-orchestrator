@@ -8,9 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use herd_adapters::claude::{self, Outcome};
-use herd_core::config::ProfileConfig;
+use herd_adapters::acp::AcpProtocol;
+use herd_adapters::classify;
+use herd_adapters::claude;
+use herd_adapters::codex::CodexProtocol;
+use herd_adapters::session::{self, DriveOptions, Outcome};
+use herd_core::config::{ProfileConfig, ProfileKind};
 use herd_core::env::agent_env;
+use herd_core::ids::ProfileId;
 use herd_core::request::{Ask, Broker, Decision, RequestKind};
 use herd_core::state::FailureKind;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -168,8 +173,10 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
 
     match outcome {
         Err(_) => ProbeResult::Failed(format!("timed out after {}s", timeout.as_secs().max(1))),
-        Ok(Outcome::EndOfOutput) => ProbeResult::Failed("claude exited without a result".into()),
-        Ok(Outcome::Result(r)) => {
+        Ok(claude::Outcome::EndOfOutput) => {
+            ProbeResult::Failed("claude exited without a result".into())
+        }
+        Ok(claude::Outcome::Result(r)) => {
             if saw_command.load(Ordering::SeqCst) {
                 ProbeResult::Verified
             } else if claude::classify_failure(&r) == FailureKind::AuthExpired {
@@ -187,5 +194,138 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
                 ProbeResult::UnsafeAutoApprove
             }
         }
+    }
+}
+
+/// Probes a profile of any runnable kind except `exec`.
+pub async fn probe_profile(id: &ProfileId, p: &ProfileConfig, timeout: Duration) -> ProbeResult {
+    match p.kind {
+        ProfileKind::Claude => {
+            let binary = p.binary.clone().unwrap_or_else(|| "claude".into());
+            probe_claude(&binary, p, timeout).await
+        }
+        ProfileKind::Antigravity | ProfileKind::Codex | ProfileKind::Local => {
+            probe_server(id, p, timeout).await
+        }
+        ProfileKind::Exec => ProbeResult::Failed("exec profiles have no approval probe".into()),
+    }
+}
+
+/// What a finished drive means. `Verified` only when a `command` request
+/// reached the broker: any other request (permission, file change, a global
+/// MCP call) is denied but proves nothing about commands. A turn that ends
+/// without one (ok or failed) means the CLI's own config would have run the
+/// command, unless the failure is an expired login.
+fn server_verdict(outcome: &Outcome, saw_command: bool) -> ProbeResult {
+    if saw_command {
+        return ProbeResult::Verified;
+    }
+    match outcome {
+        Outcome::Turn(t) if t.failure == Some(FailureKind::AuthExpired) => ProbeResult::NeedsLogin,
+        Outcome::Turn(_) => ProbeResult::UnsafeAutoApprove,
+        Outcome::ProtocolError(msg) if classify::from_message(msg) == FailureKind::AuthExpired => {
+            ProbeResult::NeedsLogin
+        }
+        Outcome::ProtocolError(msg) => ProbeResult::Failed(format!(
+            "protocol error: {}",
+            msg.chars().take(200).collect::<String>()
+        )),
+        Outcome::EndOfOutput => {
+            ProbeResult::Failed("the CLI exited without ending the turn".into())
+        }
+    }
+}
+
+/// Runs the probe for an antigravity, codex or local profile through the
+/// protocol-neutral driver. The CLI is a server that does not exit after the
+/// turn: once the outcome is known stdin is closed, the process gets a short
+/// grace period and its group is then killed; the scratch directory is
+/// removed before this returns.
+pub async fn probe_server(id: &ProfileId, p: &ProfileConfig, timeout: Duration) -> ProbeResult {
+    let extra = match crate::agent_run::profile_env(id, p) {
+        Ok(e) => e,
+        Err(e) => return ProbeResult::Failed(e.to_string()),
+    };
+    let scratch = match ScratchDir::create() {
+        Ok(s) => s,
+        Err(e) => return ProbeResult::Failed(format!("cannot create probe directory: {e}")),
+    };
+    let base = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let env = agent_env(&base, &extra);
+    let mut cmd = crate::agent_run::command(p, &scratch.0, env);
+    // Nobody reads stderr here: it must not fill a pipe.
+    cmd.stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut child = match crate::check::spawn_retrying(|| cmd.spawn()) {
+        Ok(c) => c,
+        Err(e) => return ProbeResult::Failed(format!("cannot run the CLI: {e}")),
+    };
+    let killer = GroupKiller(child.id().and_then(|i| i32::try_from(i).ok()));
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return ProbeResult::Failed("the CLI's stdio is not piped".into());
+    };
+    let (tx, rx) = mpsc::channel::<String>(64);
+    let reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let saw_command = Arc::new(AtomicBool::new(false));
+    let broker = Arc::new(DenyAll {
+        saw_command: saw_command.clone(),
+    });
+    let opts = DriveOptions {
+        follow_up_questions: false,
+    };
+    let cwd = scratch.0.clone();
+    let fut = async {
+        match p.kind {
+            // No herd MCP server: nothing is auto-allowed, every ask is denied.
+            ProfileKind::Antigravity => {
+                session::drive(
+                    AcpProtocol::new(cwd, serde_json::Value::Null, String::new()),
+                    PROBE_PROMPT,
+                    rx,
+                    stdin,
+                    broker,
+                    |_| {},
+                    opts,
+                    None,
+                )
+                .await
+            }
+            _ => {
+                session::drive(
+                    CodexProtocol::new(cwd, p.model.clone()),
+                    PROBE_PROMPT,
+                    rx,
+                    stdin,
+                    broker,
+                    |_| {},
+                    opts,
+                    None,
+                )
+                .await
+            }
+        }
+    };
+    let outcome = tokio::time::timeout(timeout, fut).await;
+
+    // drive closed stdin (or the future was dropped with it): give the server
+    // a moment to exit, then kill its group; never leave it running.
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+    reader.abort();
+    drop(killer);
+    let _ = child.wait().await;
+    drop(scratch);
+
+    match outcome {
+        Err(_) => ProbeResult::Failed(format!("timed out after {}s", timeout.as_secs().max(1))),
+        Ok(o) => server_verdict(&o, saw_command.load(Ordering::SeqCst)),
     }
 }

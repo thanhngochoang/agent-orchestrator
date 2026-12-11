@@ -350,3 +350,234 @@ fn static_probe_timeout_is_overridable() {
         "{stdout}"
     );
 }
+
+// ---- probes of antigravity, codex and local ----
+
+mod server_probes {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn acp_handshake() -> String {
+        format!(
+            "read\nemit {}\nread\nemit {}\nread\n",
+            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
+            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}),
+        )
+    }
+
+    fn acp_end_turn() -> String {
+        json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}).to_string()
+    }
+
+    fn acp_execute() -> String {
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/m1/fixtures/antigravity/acp_request_permission_execute.json"
+        );
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        v.to_string()
+    }
+
+    fn codex_handshake() -> String {
+        format!(
+            "read\nemit {}\nread\nread\nemit {}\nread\nemit {}\n",
+            json!({"id":1,"result":{"userAgent":"fake"}}),
+            json!({"id":2,"result":{"thread":{"id":"thr_1"}}}),
+            json!({"id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}),
+        )
+    }
+
+    fn codex_command() -> String {
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/m3/fixtures/codex/command_approval.json"
+        );
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let mut m = v["messages"][0].clone();
+        // Inside the (probe) working directory, so it is a `command` request.
+        m["params"]["cwd"] = json!(".");
+        m.to_string()
+    }
+
+    fn codex_completed(status: &str, error: Value) -> String {
+        json!({"method":"turn/completed","params":{"threadId":"thr_1",
+            "turn":{"id":"turn_1","items":[],"status":status,"error":error}}})
+        .to_string()
+    }
+
+    fn stdout(out: &assert_cmd::assert::Assert) -> String {
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    }
+
+    /// Nothing of the fake is left running: its state dir has no live process
+    /// whose cwd is the probe scratch dir.
+    fn scratch_gone(env: &TestEnv, p: &str) {
+        let cwd = std::fs::read_to_string(env.cli_dir(p).join("cwd.txt")).unwrap();
+        assert!(!std::path::Path::new(cwd.trim()).exists(), "{cwd}");
+    }
+
+    #[tokio::test]
+    async fn probe_acp_ok_when_permission_requested() {
+        let sc = format!(
+            "{}emit {}\nread\nemit {}\nwait-eof\n",
+            acp_handshake(),
+            acp_execute(),
+            acp_end_turn()
+        );
+        let env = TestEnv::with_fake_cli("ag", "antigravity", &sc, "");
+        let out = env.herd(["profile", "check", "ag"]).assert().code(0);
+        assert!(
+            stdout(&out).contains("approval: verified"),
+            "{}",
+            stdout(&out)
+        );
+        let got = env.received("ag");
+        // session/new has no MCP server; the request was denied.
+        assert_eq!(got[1]["method"], "session/new");
+        assert_eq!(got[1]["params"]["mcpServers"], json!([]));
+        assert_eq!(
+            got[3]["result"]["outcome"]["outcome"], "selected",
+            "{got:?}"
+        );
+        assert_eq!(
+            status_of(&env, "ag").await,
+            herd_core::request::ProfileStatus::Ok
+        );
+        scratch_gone(&env, "ag");
+    }
+
+    #[tokio::test]
+    async fn probe_acp_unsafe_when_no_request() {
+        let sc = format!("{}emit {}\nwait-eof\n", acp_handshake(), acp_end_turn());
+        let env = TestEnv::with_fake_cli("ag", "antigravity", &sc, "");
+        let out = env.herd(["profile", "check", "ag"]).assert().code(1);
+        assert!(
+            stdout(&out).contains("unsafe-auto-approve"),
+            "{}",
+            stdout(&out)
+        );
+        assert_eq!(
+            status_of(&env, "ag").await,
+            herd_core::request::ProfileStatus::UnsafeAutoApprove
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_acp_non_command_ask_does_not_verify() {
+        let mut v: Value = serde_json::from_str(&acp_execute()).unwrap();
+        v["params"]["toolCall"]["kind"] = json!("edit");
+        let sc = format!(
+            "{}emit {}\nread\nemit {}\nwait-eof\n",
+            acp_handshake(),
+            v,
+            acp_end_turn()
+        );
+        let env = TestEnv::with_fake_cli("ag", "antigravity", &sc, "");
+        let out = env.herd(["profile", "check", "ag"]).assert().code(1);
+        assert!(
+            stdout(&out).contains("unsafe-auto-approve"),
+            "{}",
+            stdout(&out)
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_codex_ok() {
+        let sc = format!(
+            "{}emit {}\nread\nemit {}\nwait-eof\n",
+            codex_handshake(),
+            codex_command(),
+            codex_completed("completed", Value::Null)
+        );
+        let env = TestEnv::with_fake_cli("cx", "codex", &sc, "");
+        let out = env.herd(["profile", "check", "cx"]).assert().code(0);
+        assert!(
+            stdout(&out).contains("approval: verified"),
+            "{}",
+            stdout(&out)
+        );
+        let got = env.received("cx");
+        assert_eq!(got[4]["result"]["decision"], "decline", "{got:?}");
+        assert_eq!(
+            status_of(&env, "cx").await,
+            herd_core::request::ProfileStatus::Ok
+        );
+        scratch_gone(&env, "cx");
+    }
+
+    #[tokio::test]
+    async fn probe_local_ok() {
+        let sc = format!(
+            "{}emit {}\nread\nemit {}\nwait-eof\n",
+            codex_handshake(),
+            codex_command(),
+            codex_completed("completed", Value::Null)
+        );
+        let env = TestEnv::with_fake_cli("lo", "local", &sc, "");
+        let out = env.herd(["profile", "check", "lo"]).assert().code(0);
+        assert!(
+            stdout(&out).contains("approval: verified"),
+            "{}",
+            stdout(&out)
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_codex_unsafe() {
+        let sc = format!(
+            "{}emit {}\nwait-eof\n",
+            codex_handshake(),
+            codex_completed("completed", Value::Null)
+        );
+        let env = TestEnv::with_fake_cli("cx", "codex", &sc, "");
+        let out = env.herd(["profile", "check", "cx"]).assert().code(1);
+        assert!(
+            stdout(&out).contains("unsafe-auto-approve"),
+            "{}",
+            stdout(&out)
+        );
+        assert_eq!(
+            status_of(&env, "cx").await,
+            herd_core::request::ProfileStatus::UnsafeAutoApprove
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_codex_needs_login() {
+        let err = json!({"message":"401","codexErrorInfo":"unauthorized"});
+        let sc = format!(
+            "{}emit {}\nwait-eof\n",
+            codex_handshake(),
+            codex_completed("failed", err)
+        );
+        let env = TestEnv::with_fake_cli("cx", "codex", &sc, "");
+        let out = env.herd(["profile", "check", "cx"]).assert().code(1);
+        assert!(
+            stdout(&out).contains("approval: needs-login"),
+            "{}",
+            stdout(&out)
+        );
+        assert_eq!(
+            status_of(&env, "cx").await,
+            herd_core::request::ProfileStatus::NeedsLogin
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_codex_timeout_leaves_status() {
+        let sc = format!("{}sleep 30\n", codex_handshake());
+        let env = TestEnv::with_fake_cli("cx", "codex", &sc, "");
+        let started = std::time::Instant::now();
+        let out = env
+            .herd(["profile", "check", "cx"])
+            .env("HERD_TEST_PROBE_TIMEOUT_MS", "500")
+            .assert()
+            .code(1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(
+            stdout(&out).contains("approval: failed: timed out"),
+            "{}",
+            stdout(&out)
+        );
+    }
+}

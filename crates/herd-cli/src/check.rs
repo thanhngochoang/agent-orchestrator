@@ -12,7 +12,7 @@ use herd_core::ids::ProfileId;
 use herd_core::request::ProfileStatus;
 
 use crate::paths::HerdPaths;
-use crate::probe::{ProbeResult, probe_claude, probe_timeout};
+use crate::probe::{ProbeResult, probe_profile, probe_timeout};
 use crate::profile::{default_binary, kind_str};
 
 /// Default limit for `--version` / `--help`. Not raised further: a CLI whose
@@ -267,7 +267,7 @@ fn describe(s: &CheckStatus) -> (String, &'static str, String) {
 /// Run the check for one profile (or all); returns the table and whether every
 /// profile passed (static checks ok, and approval `verified` or `skipped`).
 ///
-/// With `probe`, claude profiles that pass the static checks also run the
+/// With `probe`, profiles of every runnable kind but `exec` that pass the static checks also run the
 /// approval probe and the outcome is recorded as the profile's status, which
 /// needs the DB (created if missing).
 pub async fn check_command(
@@ -297,9 +297,8 @@ pub async fn check_command(
         let s = check_profile(&pid, p);
         let mut approval = "skipped".to_string();
         let mut approval_ok = true;
-        if probe && p.kind == ProfileKind::Claude && s.is_ok() {
-            let binary = p.binary.clone().unwrap_or_else(|| "claude".into());
-            let result = probe_claude(&binary, p, probe_timeout()).await;
+        if probe && p.kind.is_runnable() && p.kind != ProfileKind::Exec && s.is_ok() {
+            let result = probe_profile(&pid, p, probe_timeout()).await;
             let (status, reason) = match &result {
                 ProbeResult::Verified => {
                     approval = "verified".into();
@@ -310,9 +309,11 @@ pub async fn check_command(
                     approval_ok = false;
                     (
                         Some(ProfileStatus::UnsafeAutoApprove),
-                        "claude ran the probe command without asking herd; check the profile's \
-                         permission mode, hooks and sandbox settings"
-                            .into(),
+                        format!(
+                            "{} ran the probe command without asking herd; check the profile's \
+                             approval and sandbox settings",
+                            kind_str(p.kind)
+                        ),
                     )
                 }
                 ProbeResult::NeedsLogin => {

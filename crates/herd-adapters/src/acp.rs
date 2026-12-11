@@ -194,7 +194,8 @@ pub struct AcpProtocol {
 
 impl AcpProtocol {
     /// `mcp_server` is herd's server entry ([`mcp_server`]); `own_server` its
-    /// name (`herd-<nonce>`).
+    /// name (`herd-<nonce>`). `Value::Null` and `""` mean no herd server:
+    /// `mcpServers` is empty and no MCP call is ever auto-allowed.
     pub fn new(cwd: PathBuf, mcp_server: Value, own_server: String) -> Self {
         let secrets = mcp_server
             .get("env")
@@ -274,8 +275,13 @@ impl AcpProtocol {
             }
             let nid = self.id();
             self.new_id = Some(nid);
-            let params =
-                json!({"cwd": self.cwd.to_string_lossy(), "mcpServers": [self.mcp_server]});
+            // A null server entry means no herd MCP server (the probe).
+            let servers = if self.mcp_server.is_null() {
+                json!([])
+            } else {
+                json!([self.mcp_server])
+            };
+            let params = json!({"cwd": self.cwd.to_string_lossy(), "mcpServers": servers});
             return vec![Event::Send(request(nid, "session/new", params))];
         }
         if Some(id) == self.new_id {
