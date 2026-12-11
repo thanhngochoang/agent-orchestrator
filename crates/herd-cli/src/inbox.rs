@@ -71,9 +71,25 @@ pub async fn decide(store: &Store, id: i64, v: Verdict, now_ms: i64) -> Result<(
     Ok(())
 }
 
+/// Makes agent-controlled text safe to print on the user's terminal: `\n` becomes
+/// `⏎`, every other control character (`\r`, `\t`, ESC, ...) becomes U+FFFD so it
+/// cannot move the cursor or hide text. Done before truncating.
+fn sanitise(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' => '⏎',
+            c if c.is_control() => '\u{FFFD}',
+            c => c,
+        })
+        .collect()
+}
+
 pub fn format_request(r: &RequestRecord, task: &TaskId, profile: &ProfileId) -> String {
-    let flat = r.summary.replace('\n', "⏎");
-    let summary: String = flat.chars().take(SUMMARY_MAX).collect();
+    let flat = sanitise(&r.summary);
+    let mut summary: String = flat.chars().take(SUMMARY_MAX).collect();
+    if flat.chars().count() > SUMMARY_MAX {
+        summary.push('…');
+    }
     format!(
         "#{}  {}  {}  {}  {}",
         r.id,
@@ -166,7 +182,13 @@ pub async fn watch(paths: &HerdPaths, no_prompt: bool) -> Result<()> {
                 if r.state != RequestState::Pending {
                     continue;
                 }
-                println!("{}", line_for(store, &r).await?);
+                match line_for(store, &r).await {
+                    Ok(line) => println!("{line}"),
+                    Err(e) => {
+                        eprintln!("herd: cannot show request #{}: {e:#}", r.id);
+                        continue;
+                    }
+                }
                 if !prompt {
                     continue;
                 }
@@ -179,10 +201,14 @@ pub async fn watch(paths: &HerdPaths, no_prompt: bool) -> Result<()> {
                 let Some(input) = read_line().await? else {
                     return Ok(());
                 };
-                if let Some(v) = verdict_for(r.kind, &input)
-                    && let Err(e) = decide(store, r.id, v, now_ms()).await
-                {
-                    eprintln!("herd: {e}");
+                match verdict_for(r.kind, &input) {
+                    Some(v) => {
+                        if let Err(e) = decide(store, r.id, v, now_ms()).await {
+                            eprintln!("herd: {e}");
+                        }
+                    }
+                    None if input.trim().is_empty() => {}
+                    None => eprintln!("unrecognised input; request #{} left pending", r.id),
                 }
             }
         }

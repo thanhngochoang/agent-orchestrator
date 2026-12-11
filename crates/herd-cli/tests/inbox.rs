@@ -31,6 +31,16 @@ async fn one_request(env: &TestEnv, kind: RequestKind) -> (Store, i64) {
     (store, id)
 }
 
+/// Kills and reaps the child even when an assertion panics.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn guard_rules() {
     let e = guard(true, true).unwrap_err().to_string();
@@ -136,12 +146,38 @@ async fn format_truncates_and_flattens() {
     };
     let line = format_request(&rec("ls\n-la".into()), &tid(1), &pid("claude"));
     assert_eq!(line, "#7  task-1  claude  COMMAND  ls⏎-la");
-    let long = "a".repeat(300);
-    let line = format_request(&rec(long), &tid(1), &pid("claude"));
-    assert_eq!(
-        line.chars().count(),
-        "#7  task-1  claude  COMMAND  ".chars().count() + 120
-    );
+    let prefix = "#7  task-1  claude  COMMAND  ";
+    let line = format_request(&rec("a".repeat(300)), &tid(1), &pid("claude"));
+    assert_eq!(line, format!("{prefix}{}…", "a".repeat(120)));
+    // exactly at the limit: nothing hidden, no marker
+    let line = format_request(&rec("a".repeat(120)), &tid(1), &pid("claude"));
+    assert_eq!(line, format!("{prefix}{}", "a".repeat(120)));
+    let line = format_request(&rec("short".into()), &tid(1), &pid("claude"));
+    assert_eq!(line, format!("{prefix}short"));
+}
+
+#[test]
+fn format_neutralises_control_characters() {
+    let rec = |summary: &str| RequestRecord {
+        id: 7,
+        run: herd_core::ids::RunId::parse("task-1-claude").unwrap(),
+        kind: RequestKind::Command,
+        summary: summary.to_string(),
+        detail: serde_json::json!({}),
+        state: RequestState::Pending,
+        answer: None,
+        created_ms: 0,
+        decided_ms: None,
+    };
+    let prefix = "#7  task-1  claude  COMMAND  ";
+    let f = |s: &str| format_request(&rec(s), &tid(1), &pid("claude"));
+    assert_eq!(f("safe\rrm -rf /"), format!("{prefix}safe\u{FFFD}rm -rf /"));
+    assert_eq!(f("a\tb"), format!("{prefix}a\u{FFFD}b"));
+    assert_eq!(f("x\x1b[2Ky"), format!("{prefix}x\u{FFFD}[2Ky"));
+    // sanitising happens before truncating, so the count is in visible chars
+    let line = f(&"\r".repeat(130));
+    assert_eq!(line, format!("{prefix}{}…", "\u{FFFD}".repeat(120)));
+    assert!(!line.chars().any(|c| c.is_control()));
 }
 
 #[test]
@@ -197,16 +233,18 @@ async fn watch_streams_new_requests() {
     let run = env.new_run("claude").await;
     let store = env.store().await;
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_herd"))
-        .args(["watch", "--no-prompt"])
-        .current_dir(&env.repo)
-        .env("HERD_HOME", &env.herd_home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_herd"))
+            .args(["watch", "--no-prompt"])
+            .current_dir(&env.repo)
+            .env("HERD_HOME", &env.herd_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -236,8 +274,7 @@ async fn watch_streams_new_requests() {
         Err(seen)
     }
     .await;
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     let line = result.unwrap_or_else(|seen| panic!("no #1 COMMAND line; saw {seen:?}"));
     assert!(line.contains("cargo test"), "{line}");
 }
