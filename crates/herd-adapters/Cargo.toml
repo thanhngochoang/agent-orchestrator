@@ -1,0 +1,12 @@
+[package]
+name = "herd-adapters"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+herd-core = { path = "../herd-core" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "io-util", "rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "io-util", "rt", "macros", "time"] }

@@ -1,0 +1,580 @@
+//! Claude Code stream-json host protocol (pure protocol layer, no process spawning).
+//!
+//! The supervisor owns the `claude` process: it feeds stdout lines into [`drive`] and
+//! hands over the child's stdin.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use herd_core::request::{Ask, Broker, Decision, RequestKind};
+use herd_core::state::FailureKind;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex, mpsc};
+
+pub const PROMPT_SUFFIX: &str = "\n\n---\nYou are running under herd. If you are missing information you need, ask the user with the AskUserQuestion tool instead of guessing. Only change files inside the current working directory.";
+
+/// Arguments after the binary.
+pub fn argv(model: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+        "acceptEdits",
+        "--setting-sources",
+        "project,local",
+        "--strict-mcp-config",
+        "--settings",
+        r#"{"sandbox":{"autoAllowBashIfSandboxed":false}}"#,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if let Some(m) = model {
+        v.push("--model".into());
+        v.push(m.into());
+    }
+    v
+}
+
+pub fn initialize_line() -> String {
+    json!({"type":"control_request","request_id":"herd-init","request":{"subtype":"initialize"}})
+        .to_string()
+}
+
+pub fn user_line(prompt: &str) -> String {
+    json!({"type":"user","message":{"role":"user","content":prompt}}).to_string()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultMsg {
+    pub is_error: bool,
+    pub subtype: String,
+    pub result: Option<String>,
+    pub session_id: Option<String>,
+    pub terminal_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inbound {
+    CanUseTool {
+        request_id: String,
+        tool_name: String,
+        input: Value,
+    },
+    Control {
+        request_id: String,
+        subtype: String,
+    },
+    Result(ResultMsg),
+    Other,
+}
+
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(String::from)
+}
+
+/// Malformed JSON or missing fields yield `Other`.
+pub fn parse_line(line: &str) -> Inbound {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return Inbound::Other;
+    };
+    match v.get("type").and_then(Value::as_str) {
+        Some("control_request") => {
+            let (Some(request_id), Some(req)) = (str_field(&v, "request_id"), v.get("request"))
+            else {
+                return Inbound::Other;
+            };
+            let Some(subtype) = str_field(req, "subtype") else {
+                return Inbound::Other;
+            };
+            if subtype == "can_use_tool" {
+                let Some(tool_name) = str_field(req, "tool_name") else {
+                    return Inbound::Other;
+                };
+                let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+                Inbound::CanUseTool {
+                    request_id,
+                    tool_name,
+                    input,
+                }
+            } else {
+                Inbound::Control {
+                    request_id,
+                    subtype,
+                }
+            }
+        }
+        Some("result") => Inbound::Result(ResultMsg {
+            is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+            subtype: str_field(&v, "subtype").unwrap_or_default(),
+            result: str_field(&v, "result"),
+            session_id: str_field(&v, "session_id"),
+            terminal_reason: str_field(&v, "terminal_reason"),
+        }),
+        _ => Inbound::Other,
+    }
+}
+
+pub fn ask_for(tool_name: &str, input: &Value) -> Ask {
+    let detail = json!({"tool_name": tool_name, "input": input});
+    let mut ask = Ask {
+        kind: RequestKind::Permission,
+        summary: String::new(),
+        detail,
+        command: None,
+        paths: Vec::new(),
+    };
+    match tool_name {
+        "Bash" => {
+            let cmd = input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            ask.kind = RequestKind::Command;
+            ask.summary = cmd.clone();
+            ask.command = Some(cmd);
+        }
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            ask.kind = RequestKind::FileChange;
+            let path = ["file_path", "notebook_path"]
+                .iter()
+                .find_map(|k| input.get(*k).and_then(Value::as_str));
+            if let Some(p) = path {
+                ask.summary = p.to_string();
+                ask.paths = vec![PathBuf::from(p)];
+            }
+        }
+        "AskUserQuestion" => {
+            ask.kind = RequestKind::Question;
+            ask.summary = questions(input).join(" / ");
+        }
+        _ => {
+            let json: String = input.to_string().chars().take(200).collect();
+            ask.summary = format!("{tool_name} {json}");
+        }
+    }
+    ask
+}
+
+fn questions(input: &Value) -> Vec<String> {
+    input
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|qs| {
+            qs.iter()
+                .filter_map(|q| q.get("question").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn response_line(request_id: &str, decision: &Decision, input: &Value) -> String {
+    let inner = match decision {
+        Decision::Allow => json!({"behavior":"allow","updatedInput":input}),
+        Decision::Deny { message } => json!({"behavior":"deny","message":message}),
+        Decision::Answer { text } => {
+            let mut updated = input.clone();
+            let answers: Map<String, Value> = questions(input)
+                .into_iter()
+                .map(|q| (q, Value::String(text.clone())))
+                .collect();
+            if let Some(obj) = updated.as_object_mut() {
+                obj.insert("answers".into(), Value::Object(answers));
+            }
+            json!({"behavior":"allow","updatedInput":updated})
+        }
+    };
+    json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":inner}})
+        .to_string()
+}
+
+pub fn error_line(request_id: &str) -> String {
+    json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"unsupported by herd"}})
+        .to_string()
+}
+
+pub fn classify_failure(r: &ResultMsg) -> FailureKind {
+    let text = r.result.as_deref().unwrap_or_default().to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
+    if has(&["failed to authenticate", "auth login"]) {
+        FailureKind::AuthExpired
+    } else if has(&["usage limit", "rate limit"]) {
+        FailureKind::QuotaExhausted {
+            retry_after_secs: None,
+        }
+    } else if has(&["prompt is too long", "context window"]) {
+        FailureKind::ContextOverflow
+    } else if r.terminal_reason.as_deref() == Some("max_turns") {
+        FailureKind::TaskFailed
+    } else {
+        FailureKind::Unknown
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Result(ResultMsg),
+    EndOfOutput,
+}
+
+type SharedWriter<W> = Arc<Mutex<W>>;
+type OnSent = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Writes `line` + `\n`, flushes, and reports it via `on_sent`. Errors are returned
+/// to the caller, which treats them as fatal only for its own request.
+async fn send<W: AsyncWrite + Unpin>(
+    stdin: &SharedWriter<W>,
+    on_sent: &OnSent,
+    line: &str,
+) -> std::io::Result<()> {
+    {
+        let mut w = stdin.lock().await;
+        w.write_all(line.as_bytes()).await?;
+        w.write_all(b"\n").await?;
+        w.flush().await?;
+    }
+    on_sent(line);
+    Ok(())
+}
+
+/// Runs the protocol until a `result` arrives or `lines` closes. `prompt` already
+/// includes [`PROMPT_SUFFIX`].
+pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
+    prompt: &str,
+    mut lines: mpsc::Receiver<String>,
+    stdin: W,
+    broker: Arc<B>,
+    on_sent: impl Fn(&str) + Send + Sync + 'static,
+) -> Outcome {
+    let stdin: SharedWriter<W> = Arc::new(Mutex::new(stdin));
+    let on_sent: OnSent = Arc::new(on_sent);
+    let _ = send(&stdin, &on_sent, &initialize_line()).await;
+    let _ = send(&stdin, &on_sent, &user_line(prompt)).await;
+
+    let mut tasks = Vec::new();
+    let outcome = loop {
+        let Some(line) = lines.recv().await else {
+            break Outcome::EndOfOutput;
+        };
+        match parse_line(&line) {
+            Inbound::CanUseTool {
+                request_id,
+                tool_name,
+                input,
+            } => {
+                let (stdin, on_sent, broker) = (stdin.clone(), on_sent.clone(), broker.clone());
+                tasks.push(tokio::spawn(async move {
+                    let decision = broker.decide(ask_for(&tool_name, &input)).await;
+                    let out = response_line(&request_id, &decision, &input);
+                    let _ = send(&stdin, &on_sent, &out).await;
+                }));
+            }
+            Inbound::Control { request_id, .. } => {
+                let _ = send(&stdin, &on_sent, &error_line(&request_id)).await;
+            }
+            Inbound::Result(r) => break Outcome::Result(r),
+            Inbound::Other => {}
+        }
+    };
+    for t in tasks {
+        t.abort();
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use herd_core::request::{Ask, Broker, Decision, RequestKind};
+    use herd_core::state::FailureKind;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::sync::mpsc;
+
+    fn fixture(name: &str) -> Vec<Value> {
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/m1/fixtures/claude/"
+        );
+        let s = std::fs::read_to_string(format!("{p}{name}")).unwrap();
+        let v: Value = serde_json::from_str(&s).unwrap();
+        match v {
+            Value::Array(a) => a,
+            o => vec![o],
+        }
+    }
+
+    #[test]
+    fn argv_is_exact() {
+        let expect = [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-prompt-tool",
+            "stdio",
+            "--permission-mode",
+            "acceptEdits",
+            "--setting-sources",
+            "project,local",
+            "--strict-mcp-config",
+            "--settings",
+            r#"{"sandbox":{"autoAllowBashIfSandboxed":false}}"#,
+        ];
+        assert_eq!(argv(None), expect);
+        let mut with = expect.map(String::from).to_vec();
+        with.extend(["--model".into(), "opus".into()]);
+        assert_eq!(argv(Some("opus")), with);
+    }
+
+    #[test]
+    fn protocol_lines() {
+        let init: Value = serde_json::from_str(&initialize_line()).unwrap();
+        assert_eq!(
+            init,
+            json!({"type":"control_request","request_id":"herd-init","request":{"subtype":"initialize"}})
+        );
+        let u = user_line("hi\nthere");
+        assert!(!u.contains('\n'));
+        let u: Value = serde_json::from_str(&u).unwrap();
+        assert_eq!(
+            u,
+            json!({"type":"user","message":{"role":"user","content":"hi\nthere"}})
+        );
+        let e: Value = serde_json::from_str(&error_line("x")).unwrap();
+        assert_eq!(
+            e,
+            json!({"type":"control_response","response":{"subtype":"error","request_id":"x","error":"unsupported by herd"}})
+        );
+    }
+
+    #[test]
+    fn parses_fixtures() {
+        let f = fixture("can_use_tool_bash_deny.json");
+        let line = f[0].to_string();
+        let Inbound::CanUseTool {
+            tool_name, input, ..
+        } = parse_line(&line)
+        else {
+            panic!("not can_use_tool");
+        };
+        assert_eq!(tool_name, "Bash");
+        let ask = ask_for(&tool_name, &input);
+        assert_eq!(ask.kind, RequestKind::Command);
+        assert_eq!(ask.command.as_deref(), Some("python3 -c \"print(6*7)\""));
+        assert_eq!(ask.detail["tool_name"], "Bash");
+        let Inbound::Result(r) = parse_line(&f.last().unwrap().to_string()) else {
+            panic!("not result");
+        };
+        assert!(!r.is_error);
+
+        let q = fixture("can_use_tool_ask_user_question.json");
+        let Inbound::CanUseTool {
+            tool_name, input, ..
+        } = parse_line(&q[0].to_string())
+        else {
+            panic!()
+        };
+        let ask = ask_for(&tool_name, &input);
+        assert_eq!(ask.kind, RequestKind::Question);
+        assert!(ask.summary.contains("Which separator"));
+    }
+
+    #[test]
+    fn parse_line_tolerates_garbage() {
+        assert!(matches!(parse_line("not json"), Inbound::Other));
+        assert!(matches!(
+            parse_line(r#"{"type":"control_request"}"#),
+            Inbound::Other
+        ));
+        assert!(matches!(
+            parse_line(r#"{"type":"assistant"}"#),
+            Inbound::Other
+        ));
+        let c = parse_line(
+            r#"{"type":"control_request","request_id":"x","request":{"subtype":"hook_callback"}}"#,
+        );
+        assert!(
+            matches!(c, Inbound::Control { ref request_id, ref subtype } if request_id == "x" && subtype == "hook_callback")
+        );
+    }
+
+    #[test]
+    fn ask_for_variants() {
+        let a = ask_for("Write", &json!({"file_path":"/w/a.txt"}));
+        assert_eq!(a.kind, RequestKind::FileChange);
+        assert_eq!(a.paths, vec![std::path::PathBuf::from("/w/a.txt")]);
+        let a = ask_for("NotebookEdit", &json!({"notebook_path":"n.ipynb"}));
+        assert_eq!(a.paths, vec![std::path::PathBuf::from("n.ipynb")]);
+        let a = ask_for("Edit", &json!({}));
+        assert_eq!(a.kind, RequestKind::FileChange);
+        assert!(a.paths.is_empty());
+        let a = ask_for("WebFetch", &json!({"url":"x".repeat(500)}));
+        assert_eq!(a.kind, RequestKind::Permission);
+        assert!(a.summary.starts_with("WebFetch {"));
+        assert_eq!(a.summary.chars().count(), "WebFetch ".len() + 200);
+    }
+
+    #[test]
+    fn answer_response_matches_fixture() {
+        let q = fixture("can_use_tool_ask_user_question.json");
+        let Inbound::CanUseTool {
+            request_id, input, ..
+        } = parse_line(&q[0].to_string())
+        else {
+            panic!()
+        };
+        let line = response_line(
+            &request_id,
+            &Decision::Answer {
+                text: "Semicolon ;".into(),
+            },
+            &input,
+        );
+        assert!(!line.contains('\n'));
+        let got: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(got, q[1]);
+    }
+
+    #[test]
+    fn allow_and_deny_response_shape() {
+        let input = json!({"command":"ls"});
+        let v: Value =
+            serde_json::from_str(&response_line("r1", &Decision::Allow, &input)).unwrap();
+        assert_eq!(v["response"]["subtype"], "success");
+        assert_eq!(v["response"]["request_id"], "r1");
+        assert_eq!(v["response"]["response"]["behavior"], "allow");
+        assert_eq!(v["response"]["response"]["updatedInput"], input);
+        let v: Value = serde_json::from_str(&response_line(
+            "r1",
+            &Decision::Deny {
+                message: "no".into(),
+            },
+            &input,
+        ))
+        .unwrap();
+        assert_eq!(v["response"]["response"]["behavior"], "deny");
+        assert_eq!(v["response"]["response"]["message"], "no");
+    }
+
+    #[test]
+    fn classify_auth_expired_fixture() {
+        let f = fixture("auth_expired_result.json");
+        let Inbound::Result(r) = parse_line(&f[0].to_string()) else {
+            panic!()
+        };
+        assert!(r.is_error);
+        assert_eq!(classify_failure(&r), FailureKind::AuthExpired);
+    }
+
+    fn rm(result: &str, terminal: Option<&str>) -> ResultMsg {
+        ResultMsg {
+            is_error: true,
+            subtype: "success".into(),
+            result: Some(result.into()),
+            session_id: None,
+            terminal_reason: terminal.map(String::from),
+        }
+    }
+
+    #[test]
+    fn classify_other() {
+        assert_eq!(
+            classify_failure(&rm("Claude AI usage limit reached", None)),
+            FailureKind::QuotaExhausted {
+                retry_after_secs: None
+            }
+        );
+        assert_eq!(
+            classify_failure(&rm("Prompt is too long", None)),
+            FailureKind::ContextOverflow
+        );
+        assert_eq!(
+            classify_failure(&rm("x", Some("max_turns"))),
+            FailureKind::TaskFailed
+        );
+        assert_eq!(classify_failure(&rm("weird", None)), FailureKind::Unknown);
+    }
+
+    struct DenyBroker;
+    impl Broker for DenyBroker {
+        async fn decide(&self, _ask: Ask) -> Decision {
+            Decision::Deny {
+                message: "no".into(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_round_trip() {
+        let f = fixture("can_use_tool_bash_deny.json");
+        let (tx, rx) = mpsc::channel(16);
+        let (w, r) = tokio::io::duplex(1 << 16);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sent2 = sent.clone();
+        let prompt = format!("do it{PROMPT_SUFFIX}");
+        let h = tokio::spawn({
+            let prompt = prompt.clone();
+            async move {
+                drive(&prompt, rx, w, Arc::new(DenyBroker), move |l| {
+                    sent2.lock().unwrap().push(l.to_string())
+                })
+                .await
+            }
+        });
+        tx.send(f[0].to_string()).await.unwrap();
+        // let the can_use_tool answer land before the next lines
+        let mut rd = BufReader::new(r).lines();
+        let l1 = rd.next_line().await.unwrap().unwrap();
+        let l2 = rd.next_line().await.unwrap().unwrap();
+        let l3 = rd.next_line().await.unwrap().unwrap();
+        tx.send(
+            r#"{"type":"control_request","request_id":"x","request":{"subtype":"hook_callback"}}"#
+                .into(),
+        )
+        .await
+        .unwrap();
+        tx.send("not json".into()).await.unwrap();
+        let l4 = rd.next_line().await.unwrap().unwrap();
+        tx.send(f.last().unwrap().to_string()).await.unwrap();
+        let out = h.await.unwrap();
+        assert!(matches!(out, Outcome::Result(ref r) if !r.is_error));
+
+        assert_eq!(l1, initialize_line());
+        assert_eq!(l2, user_line(&prompt));
+        let u: Value = serde_json::from_str(&l2).unwrap();
+        assert!(
+            u["message"]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with(PROMPT_SUFFIX)
+        );
+        let d: Value = serde_json::from_str(&l3).unwrap();
+        assert_eq!(d["response"]["response"]["behavior"], "deny");
+        assert_eq!(d["response"]["response"]["message"], "no");
+        assert_eq!(d["response"]["request_id"], f[0]["request_id"]);
+        assert_eq!(l4, error_line("x"));
+        assert_eq!(*sent.lock().unwrap(), vec![l1, l2, l3, l4]);
+    }
+
+    #[tokio::test]
+    async fn drive_end_of_output() {
+        let (tx, rx) = mpsc::channel(4);
+        let (w, _r) = tokio::io::duplex(1 << 16);
+        tx.send("junk".into()).await.unwrap();
+        drop(tx);
+        let out = drive("p", rx, w, Arc::new(DenyBroker), |_| {}).await;
+        assert!(matches!(out, Outcome::EndOfOutput));
+    }
+}
