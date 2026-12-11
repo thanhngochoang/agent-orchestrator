@@ -1,6 +1,6 @@
+mod agent_run;
 pub mod boot;
 pub mod check;
-mod claude_run;
 pub mod dispatch;
 pub mod inbox;
 pub mod lifecycle;

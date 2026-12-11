@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use herd_core::config::{HerdConfig, ProfileKind};
+use herd_core::config::HerdConfig;
 use herd_core::ids::{ProfileId, TaskId};
 use herd_core::schedule::{self, ActiveRun, Candidate, Limits, Wait};
 use herd_core::state::{FailureKind, RunState};
@@ -34,7 +34,7 @@ pub(crate) fn load_config(paths: &HerdPaths) -> Result<HerdConfig> {
 fn usable_profiles(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> BTreeSet<ProfileId> {
     cfg.profiles
         .iter()
-        .filter(|(_, p)| matches!(p.kind, ProfileKind::Exec | ProfileKind::Claude))
+        .filter(|(_, p)| p.kind.is_runnable())
         .filter_map(|(id, _)| ProfileId::parse(id).ok())
         .filter(|id| snap.statuses.get(id).is_none_or(|(s, _)| s.usable(now)))
         .collect()

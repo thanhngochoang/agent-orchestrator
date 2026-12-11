@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
 
-use crate::config::{HerdConfig, ProfileKind};
+use crate::config::HerdConfig;
 use crate::ids::ProfileId;
 
 pub const SKELETON_HEADER: &str =
@@ -101,7 +101,7 @@ pub fn parse_plan(text: &str, cfg: &HerdConfig) -> Result<Vec<PlannedTaskSpec>, 
                 Ok(pid) if cfg.profiles.contains_key(p) => {
                     if seen.insert(p.as_str()) {
                         let kind = cfg.profiles[p].kind;
-                        if !matches!(kind, ProfileKind::Claude | ProfileKind::Exec) {
+                        if !kind.is_runnable() {
                             errors.push(format!(
                                 "task \"{id}\": profile \"{p}\" ({}) is not implemented yet",
                                 kind.as_str()

@@ -4,7 +4,6 @@ use std::io::BufRead;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use herd_core::config::ProfileKind;
 use herd_core::ids::{ProfileId, TaskId};
 use herd_core::request::{RequestKind, RequestState};
 use herd_core::state::RunState;
@@ -139,18 +138,18 @@ pub async fn answer_all(
         if !live || run.id == asking.id || !in_plan.contains(&run.task) {
             continue;
         }
-        let is_claude = cfg
+        let takes_notes = cfg
             .profiles
             .get(run.profile.as_str())
-            .is_some_and(|p| p.kind == ProfileKind::Claude);
-        if is_claude {
+            .is_some_and(|p| p.kind.receives_notes());
+        if takes_notes {
             recipients.push(run.id);
         } else {
             skipped += 1;
         }
     }
     decide(store, id, Verdict::Answer(text.to_string()), now_ms).await?;
-    let note = herd_adapters::claude::note_text(&req.summary, text);
+    let note = herd_adapters::session::note_text(&req.summary, text);
     for run in &recipients {
         store
             .add_note(run, &note, now_ms)

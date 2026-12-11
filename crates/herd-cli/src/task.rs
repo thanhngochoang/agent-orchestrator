@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use herd_core::config::{HerdConfig, ProfileKind};
+use herd_core::config::HerdConfig;
 use herd_core::ids::{ProfileId, TaskId};
 use herd_core::request::ProfileStatus;
 use herd_core::state::{FailureKind, RunState, TaskKind, TaskState};
@@ -120,7 +120,7 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
         let Some(profile) = cfg.profiles.get(id.as_str()) else {
             bail!("unknown profile '{id}' (see `herd profile list`)");
         };
-        if !matches!(profile.kind, ProfileKind::Exec | ProfileKind::Claude) {
+        if !profile.kind.is_runnable() {
             bail!(
                 "profile \"{id}\": kind \"{}\" adapter not implemented until M3",
                 kind_str(profile.kind)
@@ -340,7 +340,13 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
     let mut plans = String::new();
     for p in store.list_plans().await? {
         if p.state != herd_core::state::PlanState::Rejected {
-            let _ = writeln!(plans, "{}  {}  {}", p.id, p.state.as_str(), crate::inbox::sanitise(&p.goal));
+            let _ = writeln!(
+                plans,
+                "{}  {}  {}",
+                p.id,
+                p.state.as_str(),
+                crate::inbox::sanitise(&p.goal)
+            );
         }
     }
     if !plans.is_empty() {

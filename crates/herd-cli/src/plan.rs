@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
-use herd_core::config::{HerdConfig, ProfileKind};
+use herd_core::config::HerdConfig;
 use herd_core::ids::{PlanId, ProfileId};
 use herd_core::plan::{PlannedTaskSpec, foreign_verify, parse_plan};
 use herd_core::state::{PlanState, RunState, TaskKind};
@@ -42,7 +42,7 @@ pub async fn plan_command(paths: &HerdPaths, goal: &str, agent: Option<&str>) ->
     let Some(profile) = cfg.profiles.get(id.as_str()) else {
         bail!("unknown profile '{id}' (see `herd profile list`)");
     };
-    if !matches!(profile.kind, ProfileKind::Claude | ProfileKind::Exec) {
+    if !profile.kind.is_runnable() {
         bail!("planner profile {id} must be of kind claude or exec");
     }
     require_main_commit(paths, &cfg)?;
@@ -54,7 +54,7 @@ pub async fn plan_command(paths: &HerdPaths, goal: &str, agent: Option<&str>) ->
     let all: Vec<ProfileId> = cfg
         .profiles
         .iter()
-        .filter(|(_, p)| matches!(p.kind, ProfileKind::Claude | ProfileKind::Exec))
+        .filter(|(_, p)| p.kind.is_runnable())
         .filter_map(|(id, _)| ProfileId::parse(id).ok())
         .collect();
     let plan = store.create_plan(goal, now_ms()).await?;

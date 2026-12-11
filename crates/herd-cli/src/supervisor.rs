@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use herd_adapters::claude::Outcome;
+use herd_adapters::session::Outcome;
 use herd_approvals::Policy;
 use herd_core::config::{HerdConfig, ProfileKind, VerifyConfig};
 use herd_core::env::agent_env;
@@ -50,7 +50,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::claude_run::{self, ClaudeDriver, Verdict};
+use crate::agent_run::{self, AgentDriver, Verdict};
 use crate::paths::HerdPaths;
 use crate::profile::kind_str;
 
@@ -62,12 +62,12 @@ const DRAIN_GRACE: Duration = Duration::from_secs(10);
 /// Test-only override of [`DRAIN_GRACE`] in milliseconds; read only by `supervise`.
 const DRAIN_GRACE_ENV: &str = "HERD_TEST_DRAIN_GRACE_MS";
 
-/// After the claude driver should have seen the end of stdout, how long to
+/// After the agent driver should have seen the end of stdout, how long to
 /// wait for it before aborting it.
 const DRIVER_GRACE: Duration = Duration::from_secs(5);
 /// How often an abort request is looked for while verify runs.
 const ABORT_POLL: Duration = Duration::from_secs(1);
-/// How much of the agent's stderr is kept for `supervisor.log` (claude).
+/// How much of the agent's stderr is kept for `supervisor.log` (driven agents).
 const STDERR_TAIL: usize = 8 * 1024;
 
 const SUPERVISOR_LOG: &str = "supervisor.log";
@@ -266,8 +266,9 @@ struct Started {
     /// `herd: <title> (<task>, <profile>)`, for herd's end-of-run commit.
     commit_message: String,
     verify: VerifyConfig,
-    /// `Some` for claude profiles: the protocol to drive over stdin/stdout.
-    claude: Option<ClaudeDriver>,
+    /// `Some` for driven (non-`exec`) profiles: the protocol to drive over
+    /// stdin/stdout.
+    driver: Option<AgentDriver>,
 }
 
 fn kill_group(pgid: i32) {
@@ -290,7 +291,7 @@ async fn start_agent(
         .profiles
         .get(id.as_str())
         .ok_or_else(|| anyhow!("profile \"{id}\" is not defined in herd.toml"))?;
-    if !matches!(profile.kind, ProfileKind::Exec | ProfileKind::Claude) {
+    if !profile.kind.is_runnable() {
         bail!(
             "profile \"{id}\": kind \"{}\" adapter not implemented until M3",
             kind_str(profile.kind)
@@ -305,9 +306,9 @@ async fn start_agent(
         ),
         _ => None,
     };
-    let claude_dir = match profile.kind {
-        ProfileKind::Claude => Some(claude_run::config_dir_env(id, profile)?),
-        _ => None,
+    let driven_env = match profile.kind {
+        ProfileKind::Exec => None,
+        _ => Some(agent_run::profile_env(id, profile)?),
     };
     let task = store
         .get_task(&rec.task)
@@ -332,7 +333,7 @@ async fn start_agent(
         .await?;
 
     let run_id = ("HERD_RUN_ID".to_string(), rec.id.to_string());
-    let mut cmd = match (exec_argv, claude_dir) {
+    let mut cmd = match (exec_argv, driven_env) {
         (Some((program, args)), _) => {
             let env = agent_env(
                 &base_env(),
@@ -349,10 +350,11 @@ async fn start_agent(
                 .process_group(0);
             cmd
         }
-        (None, Some(dir_env)) => {
+        (None, Some(mut extra)) => {
             // The prompt goes over stdin, never through the environment.
-            let env = agent_env(&base_env(), &[run_id, dir_env]);
-            claude_run::command(profile, &worktree.path, env)
+            extra.insert(0, run_id);
+            let env = agent_env(&base_env(), &extra);
+            agent_run::command(profile, &worktree.path, env)
         }
         (None, None) => unreachable!("kind checked above"),
     };
@@ -396,8 +398,10 @@ async fn start_agent(
         kill_group(pgid);
         return Err(anyhow::Error::new(e).context("cannot record the running agent"));
     }
-    let claude = match profile.kind {
-        ProfileKind::Claude => Some(ClaudeDriver {
+    let driver = match profile.kind {
+        ProfileKind::Exec => None,
+        kind => Some(AgentDriver {
+            kind,
             stdin: child.stdin.take().expect("stdin is piped"),
             prompt: task.prompt.clone(),
             policy: Policy {
@@ -406,7 +410,6 @@ async fn start_agent(
             },
             approval_timeout: cfg.project.approval_timeout,
         }),
-        _ => None,
     };
     Ok(Some(Started {
         child,
@@ -415,7 +418,7 @@ async fn start_agent(
         transcript: Transcript(Arc::new(Mutex::new(transcript))),
         commit_message: format!("herd: {} ({}, {})", task.title, rec.task, id),
         verify: task_verify(&task, &cfg.verify),
-        claude,
+        driver,
     }))
 }
 
@@ -450,7 +453,7 @@ struct TranscriptLine<'a> {
     line: &'a str,
 }
 
-/// `transcript.jsonl`, shared by the output pumps, the claude driver and the
+/// `transcript.jsonl`, shared by the output pumps, the agent driver and the
 /// broker. Each record is written with a single `write_all` under the lock,
 /// so records never interleave.
 #[derive(Clone)]
@@ -523,7 +526,7 @@ async fn heartbeat_while<F: Future>(store: &Store, run: &RunId, log: &SupLog, fu
     }
 }
 
-/// Resolves when the claude driver finishes; never for exec runs.
+/// Resolves when the agent driver finishes; never for exec runs.
 async fn join_driver(h: &mut Option<JoinHandle<Outcome>>) -> Outcome {
     match h {
         Some(h) => h.await.unwrap_or(Outcome::EndOfOutput),
@@ -558,18 +561,19 @@ async fn monitor(
         transcript,
         commit_message,
         verify,
-        claude,
+        driver,
     } = started;
-    let is_claude = claude.is_some();
+    let driven = driver.is_some();
+    let server = driver.as_ref().is_some_and(|d| d.kind.is_server());
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     let mut note_poller = None;
-    let (mut driver, forward) = match claude {
+    let (mut driver, forward) = match driver {
         Some(c) => {
             let (tx, rx) = mpsc::channel(256);
             let (note_tx, note_rx) = mpsc::channel(16);
-            let h = claude_run::spawn_drive(store, run, c, rx, note_rx, &transcript);
-            note_poller = Some(claude_run::spawn_note_poller(
+            let h = agent_run::spawn_drive(store, run, c, rx, note_rx, &transcript);
+            note_poller = Some(agent_run::spawn_note_poller(
                 store.clone(),
                 run.clone(),
                 note_tx,
@@ -625,8 +629,8 @@ async fn monitor(
                 killed_leftovers = true;
             }
             o = join_driver(&mut driver), if driver.is_some() && outcome.is_none() => {
-                // drive has closed stdin; claude should now exit on its own.
-                if matches!(o, Outcome::Result(_)) && status.is_none() {
+                // drive has closed stdin; the agent should now exit on its own.
+                if !matches!(o, Outcome::EndOfOutput) && status.is_none() {
                     result_deadline = Some(tokio::time::Instant::now() + drain_grace);
                 }
                 outcome = Some(o);
@@ -674,7 +678,7 @@ async fn monitor(
         let o = match tokio::time::timeout(DRIVER_GRACE, &mut h).await {
             Ok(r) => r.unwrap_or(Outcome::EndOfOutput),
             Err(_) => {
-                log.line("claude driver did not finish; aborting it");
+                log.line("agent driver did not finish; aborting it");
                 h.abort();
                 Outcome::EndOfOutput
             }
@@ -687,7 +691,10 @@ async fn monitor(
     if let Err(e) = store.sync_waiting(run).await {
         log.line(format_args!("cannot leave Waiting: {e}"));
     }
-    if is_claude && !stderr_tail.is_empty() {
+    if let Some(Outcome::ProtocolError(msg)) = &outcome {
+        log.line(format_args!("agent protocol error: {msg}"));
+    }
+    if driven && !stderr_tail.is_empty() {
         log.line(format_args!(
             "agent stderr (last {} bytes):\n{}",
             stderr_tail.len(),
@@ -709,7 +716,7 @@ async fn monitor(
     }
 
     let verdict = match (&outcome, &status) {
-        (Some(o), _) => claude_run::verdict(o, exit_code),
+        (Some(o), _) => agent_run::verdict(o, exit_code, server),
         (None, Ok(s)) if s.success() => Verdict::Verify,
         (None, Ok(_)) => Verdict::Failed(FailureKind::TaskFailed),
         (None, Err(_)) => Verdict::Failed(FailureKind::Unknown),
@@ -725,7 +732,7 @@ async fn monitor(
                 },
                 Verdict::Failed(kind) => {
                     if let Some(o) = &outcome {
-                        claude_run::mark_profile(store, &rec.profile, &kind, o, log).await;
+                        agent_run::mark_profile(store, &rec.profile, &kind, o, log).await;
                     }
                     RunState::Failed(kind)
                 }
@@ -777,7 +784,7 @@ async fn monitor(
                 if let Some(o) = &outcome
                     && let Ok(Some(rec)) = store.get_run(run).await
                 {
-                    claude_run::mark_profile(store, &rec.profile, &kind, o, log).await;
+                    agent_run::mark_profile(store, &rec.profile, &kind, o, log).await;
                 }
                 RunState::Failed(kind)
             }

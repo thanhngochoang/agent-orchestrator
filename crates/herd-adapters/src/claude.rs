@@ -3,15 +3,18 @@
 //! The supervisor owns the `claude` process: it feeds stdout lines into [`drive`] and
 //! hands over the child's stdin.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use herd_core::request::{Ask, Broker, Decision, RequestKind};
 use herd_core::state::FailureKind;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, mpsc};
-use tokio::task::JoinSet;
+use tokio::io::AsyncWrite;
+use tokio::sync::mpsc;
+
+use crate::session::{self, Event, Protocol, TurnEnd};
+pub use crate::session::{DriveOptions, ends_with_question, note_text};
 
 pub const PROMPT_SUFFIX: &str = "\n\n---\nYou are running under herd. If you are missing information you need, ask the user with the AskUserQuestion tool instead of guessing. Only change files inside the current working directory.";
 
@@ -236,248 +239,94 @@ pub enum Outcome {
     EndOfOutput,
 }
 
-type SharedWriter<W> = Arc<Mutex<W>>;
-type OnSent = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// Writes `line` + `\n`, flushes, and reports it via `on_sent`. Errors are returned
-/// to the caller, which treats them as fatal only for its own request.
-async fn send<W: AsyncWrite + Unpin>(
-    stdin: &SharedWriter<W>,
-    on_sent: &OnSent,
-    line: &str,
-) -> std::io::Result<()> {
-    // `on_sent` runs under the lock so transcript order matches write order.
-    let mut w = stdin.lock().await;
-    w.write_all(line.as_bytes()).await?;
-    w.write_all(b"\n").await?;
-    w.flush().await?;
-    on_sent(line);
-    Ok(())
+/// The turn end a `result` stands for.
+pub fn turn_end(r: &ResultMsg) -> TurnEnd {
+    TurnEnd {
+        ok: !r.is_error,
+        text: r.result.clone(),
+        failure: r.is_error.then(|| classify_failure(r)),
+    }
 }
 
-/// Longest question text (chars) sent to the user.
-const QUESTION_MAX_CHARS: usize = 2000;
+/// Claude's stream-json host protocol as a [`Protocol`].
+#[derive(Default)]
+pub struct ClaudeProtocol {
+    /// `can_use_tool` inputs by request id, echoed back in the answer.
+    inputs: HashMap<String, Value>,
+    /// The last `result` seen, for [`drive`].
+    last: Arc<std::sync::Mutex<Option<ResultMsg>>>,
+}
 
-/// `Some(question)` when the last non-empty line of `text`, after trailing
-/// whitespace and any of `*` `_` `` ` `` `"` `'` `)` are stripped, ends with `?` or `？`.
-/// The question is the last paragraph (after the last blank line), trimmed and
-/// cut to 2000 chars.
-pub fn ends_with_question(text: &str) -> Option<String> {
-    let trimmed = text.trim_end();
-    let last = trimmed.lines().next_back()?;
-    let core = last.trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '*' | '_' | '`' | '"' | '\'' | ')')
-    });
-    if !(core.ends_with('?') || core.ends_with('？')) {
-        return None;
+impl ClaudeProtocol {
+    pub fn new() -> Self {
+        Self::default()
     }
-    let mut start = 0;
-    let mut pos = 0;
-    for line in trimmed.split_inclusive('\n') {
-        pos += line.len();
-        if line.trim().is_empty() {
-            start = pos;
+}
+
+impl Protocol for ClaudeProtocol {
+    fn open(&mut self, prompt: &str) -> Vec<String> {
+        vec![initialize_line(), user_line(prompt)]
+    }
+
+    /// Tool requests become asks; unusable control requests get an error
+    /// reply right away; a `result` ends the turn.
+    fn on_line(&mut self, line: &str) -> Vec<Event> {
+        match parse_line(line) {
+            Inbound::CanUseTool {
+                request_id,
+                tool_name,
+                input,
+            } => {
+                let ask = ask_for(&tool_name, &input);
+                self.inputs.insert(request_id.clone(), input);
+                vec![Event::Ask {
+                    key: request_id,
+                    ask,
+                }]
+            }
+            Inbound::Control { request_id, .. } => vec![Event::Send(error_line(&request_id))],
+            Inbound::Result(r) => {
+                let t = turn_end(&r);
+                *self.last.lock().expect("result lock") = Some(r);
+                vec![Event::TurnEnded(t)]
+            }
+            Inbound::Other => vec![],
         }
     }
-    let para = trimmed[start..].trim();
-    Some(para.chars().take(QUESTION_MAX_CHARS).collect())
-}
 
-#[derive(Debug, Clone, Copy)]
-pub struct DriveOptions {
-    /// Turn a final `result` that ends with a question into a `question`
-    /// request, and continue the session with the answer.
-    pub follow_up_questions: bool,
-}
+    fn answer(&mut self, key: &str, decision: &Decision) -> Vec<String> {
+        let input = self.inputs.remove(key).unwrap_or_else(|| json!({}));
+        vec![response_line(key, decision, &input)]
+    }
 
-fn follow_up_ask(r: &ResultMsg) -> Option<Ask> {
-    let t = r.result.as_deref().filter(|_| !r.is_error)?;
-    let q = ends_with_question(t)?;
-    Some(Ask {
-        kind: RequestKind::Question,
-        summary: q,
-        detail: json!({"source": "end_of_turn", "result": t}),
-        command: None,
-        paths: vec![],
-    })
-}
+    fn user_message(&mut self, text: &str) -> Vec<String> {
+        vec![user_line(text)]
+    }
 
-/// Serves a non-result inbound line: tool requests run in `tasks`, unusable
-/// control requests get an error reply right away.
-async fn handle<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
-    inbound: Inbound,
-    stdin: &SharedWriter<W>,
-    on_sent: &OnSent,
-    broker: &Arc<B>,
-    tasks: &mut JoinSet<()>,
-) {
-    match inbound {
-        Inbound::CanUseTool {
-            request_id,
-            tool_name,
-            input,
-        } => {
-            let (stdin, on_sent, broker) = (stdin.clone(), on_sent.clone(), broker.clone());
-            tasks.spawn(async move {
-                let decision = broker.decide(ask_for(&tool_name, &input)).await;
-                let out = response_line(&request_id, &decision, &input);
-                let _ = send(&stdin, &on_sent, &out).await;
-            });
-        }
-        Inbound::Control { request_id, .. } => {
-            let _ = send(stdin, on_sent, &error_line(&request_id)).await;
-        }
-        Inbound::Result(_) | Inbound::Other => {}
+    fn is_server(&self) -> bool {
+        false
     }
 }
 
-/// The note sent to the other agents of a plan when the user answers a question.
-pub fn note_text(question: &str, answer: &str) -> String {
-    format!(
-        "[herd] The user answered another agent's question in this plan.\nQuestion: {question}\nAnswer: {answer}"
-    )
-}
-
-/// Next note, or never when there is no (longer a) notes channel.
-async fn recv_note(notes: &mut Option<mpsc::Receiver<String>>) -> Option<String> {
-    match notes {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Sends a note as a `user` message; a closed channel (`None`) stops note
-/// delivery without ending the drive. A failed write is ignored like other
-/// writes outside the initial prompt: `lines` will close.
-async fn forward_note<W: AsyncWrite + Unpin>(
-    note: Option<String>,
-    notes: &mut Option<mpsc::Receiver<String>>,
-    stdin: &SharedWriter<W>,
-    on_sent: &OnSent,
-) {
-    match note {
-        Some(text) => {
-            let _ = send(stdin, on_sent, &user_line(&text)).await;
-        }
-        None => *notes = None,
-    }
-}
-
-/// Runs the protocol until a final `result` arrives or `lines` closes. `prompt`
-/// already includes [`PROMPT_SUFFIX`].
-///
-/// - If writing the initialize or user line fails, returns `EndOfOutput` at once.
-/// - A failed write of a response inside a request task is ignored: the child's
-///   stdin is gone and `lines` will close.
-/// - With `opts.follow_up_questions`, a successful `result` ending in a question
-///   is put to the broker; an `Answer` is sent as a new `user` message and the
-///   loop goes on to the next `result`. Anything else ends with that result.
-/// - On the final `Result` / `EndOfOutput`, in-flight `broker.decide` futures are
-///   dropped (not completed); the caller (supervisor) must expire any requests
-///   the broker left pending.
-/// - With `notes`, a note is never written mid-turn: notes are buffered and, when a
-///   `result` arrives, sent joined as ONE `user` message (starting one new turn;
-///   that result is neither final nor asked about). While an end-of-turn question
-///   is pending Claude is idle, so a note is sent at once. A closed channel just
-///   stops note delivery.
-/// - Before returning, stdin is shut down (closed) deterministically.
+/// [`session::drive`] with a [`ClaudeProtocol`], reporting the final `result`
+/// itself. `prompt` already includes [`PROMPT_SUFFIX`].
 pub async fn drive<B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     prompt: &str,
-    mut lines: mpsc::Receiver<String>,
+    lines: mpsc::Receiver<String>,
     stdin: W,
     broker: Arc<B>,
     on_sent: impl Fn(&str) + Send + Sync + 'static,
     opts: DriveOptions,
-    mut notes: Option<mpsc::Receiver<String>>,
+    notes: Option<mpsc::Receiver<String>>,
 ) -> Outcome {
-    let stdin: SharedWriter<W> = Arc::new(Mutex::new(stdin));
-    let on_sent: OnSent = Arc::new(on_sent);
-    if send(&stdin, &on_sent, &initialize_line()).await.is_err()
-        || send(&stdin, &on_sent, &user_line(prompt)).await.is_err()
-    {
-        return Outcome::EndOfOutput;
+    let proto = ClaudeProtocol::new();
+    let last = proto.last.clone();
+    let out = session::drive(proto, prompt, lines, stdin, broker, on_sent, opts, notes).await;
+    // The final turn end always comes from the last `result` parsed.
+    match (out, last.lock().expect("result lock").take()) {
+        (session::Outcome::Turn(_), Some(r)) => Outcome::Result(r),
+        _ => Outcome::EndOfOutput,
     }
-
-    let mut tasks = JoinSet::new();
-    // Notes that arrived while Claude was mid-turn; sent when it goes idle.
-    let mut pending_notes: Vec<String> = Vec::new();
-    let outcome = 'outer: loop {
-        let mut r = loop {
-            let line = tokio::select! {
-                line = lines.recv() => line,
-                note = recv_note(&mut notes) => {
-                    match note {
-                        Some(n) => pending_notes.push(n),
-                        None => notes = None,
-                    }
-                    continue;
-                }
-            };
-            let Some(line) = line else {
-                break 'outer Outcome::EndOfOutput;
-            };
-            match parse_line(&line) {
-                Inbound::Result(r) => break r,
-                other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
-            }
-        };
-        // Claude is idle now: deliver buffered notes as one message, which starts
-        // exactly one new turn, instead of ending or asking about this result.
-        if let Some(rx) = notes.as_mut() {
-            while let Ok(n) = rx.try_recv() {
-                pending_notes.push(n);
-            }
-        }
-        if !r.is_error && !pending_notes.is_empty() {
-            let text = pending_notes.join("\n\n");
-            pending_notes.clear();
-            if send(&stdin, &on_sent, &user_line(&text)).await.is_err() {
-                break Outcome::Result(r);
-            }
-            continue;
-        }
-        let Some(ask) = opts
-            .follow_up_questions
-            .then(|| follow_up_ask(&r))
-            .flatten()
-        else {
-            break Outcome::Result(r);
-        };
-        // The agent is idle while the question is open; keep serving its lines.
-        // The same `decide` future is never dropped before it completes (a stray
-        // result only updates the fallback `r`), so no request is left pending.
-        let decision = {
-            let decide = broker.decide(ask);
-            tokio::pin!(decide);
-            loop {
-                tokio::select! {
-                    d = &mut decide => break d,
-                    note = recv_note(&mut notes) => {
-                        forward_note(note, &mut notes, &stdin, &on_sent).await;
-                    }
-                    line = lines.recv() => {
-                        let Some(line) = line else { break 'outer Outcome::EndOfOutput };
-                        match parse_line(&line) {
-                            Inbound::Result(r2) => r = r2,
-                            other => handle(other, &stdin, &on_sent, &broker, &mut tasks).await,
-                        }
-                    }
-                }
-            }
-        };
-        match decision {
-            Decision::Answer { text } => {
-                if send(&stdin, &on_sent, &user_line(&text)).await.is_err() {
-                    break Outcome::EndOfOutput;
-                }
-            }
-            _ => break Outcome::Result(r),
-        }
-    };
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
-    let _ = stdin.lock().await.shutdown().await;
-    outcome
 }
 
 #[cfg(test)]

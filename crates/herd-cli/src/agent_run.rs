@@ -1,6 +1,6 @@
-//! The `claude` adapter's part of a supervised run: how the process is
-//! started, how its stream-json protocol is driven against the approval
-//! broker, and what its outcome means for the run and the profile.
+//! The agent adapter's part of a supervised run: how the process is started,
+//! how its protocol is driven against the approval broker, and what its
+//! outcome means for the run and the profile.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use herd_adapters::claude::{self, Outcome};
+use herd_adapters::classify;
+use herd_adapters::claude::{self, ClaudeProtocol};
+use herd_adapters::session::{self, DriveOptions, Outcome, Protocol};
 use herd_approvals::{Policy, StoreBroker};
-use herd_core::config::ProfileConfig;
+use herd_core::config::{ProfileConfig, ProfileKind};
 use herd_core::ids::{ProfileId, RunId};
 use herd_core::request::ProfileStatus;
 use herd_core::state::FailureKind;
@@ -24,9 +26,10 @@ use crate::supervisor::{SupLog, Transcript, now_ms};
 /// How long a missing `retry_after` cools a quota-exhausted profile down.
 const DEFAULT_COOLDOWN_SECS: u64 = 3600;
 
-/// `<binary> <claude::argv>` in `worktree` with the allow-listed `env`, its
-/// own process group, and all three stdio streams piped. `env` must already
-/// hold `HERD_RUN_ID` and `CLAUDE_CONFIG_DIR` (and never `HERD_PROMPT`).
+/// The command of a driven (non-`exec`) profile: `<binary> <argv>` in
+/// `worktree` with the allow-listed `env`, its own process group, and all
+/// three stdio streams piped. `env` must already hold `HERD_RUN_ID` and the
+/// [`profile_env`] entries (and never `HERD_PROMPT`).
 pub(crate) fn command(
     profile: &ProfileConfig,
     worktree: &Path,
@@ -45,33 +48,43 @@ pub(crate) fn command(
     cmd
 }
 
-/// The `CLAUDE_CONFIG_DIR` entry for a profile's env.
-pub(crate) fn config_dir_env(id: &ProfileId, profile: &ProfileConfig) -> Result<(String, String)> {
-    let dir = profile
-        .config_dir
-        .as_ref()
-        .ok_or_else(|| anyhow!("profile \"{id}\" has no config_dir"))?;
-    Ok((
-        "CLAUDE_CONFIG_DIR".into(),
-        dir.to_string_lossy().into_owned(),
-    ))
+/// The profile-specific env of a driven profile (claude: `CLAUDE_CONFIG_DIR`).
+pub(crate) fn profile_env(
+    id: &ProfileId,
+    profile: &ProfileConfig,
+) -> Result<Vec<(String, String)>> {
+    match profile.kind {
+        ProfileKind::Claude => {
+            let dir = profile
+                .config_dir
+                .as_ref()
+                .ok_or_else(|| anyhow!("profile \"{id}\" has no config_dir"))?;
+            Ok(vec![(
+                "CLAUDE_CONFIG_DIR".into(),
+                dir.to_string_lossy().into_owned(),
+            )])
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
-/// What the supervisor needs to drive one claude process.
-pub(crate) struct ClaudeDriver {
+/// What the supervisor needs to drive one agent process.
+pub(crate) struct AgentDriver {
+    pub kind: ProfileKind,
     pub stdin: ChildStdin,
     pub prompt: String,
     pub policy: Policy,
     pub approval_timeout: Duration,
 }
 
-/// Runs [`claude::drive`] in its own task with a [`StoreBroker`]. Lines sent
-/// to the agent are recorded as `stream = "stdin"`, broker notes as
-/// `stream = "herd"`. `drive` closes stdin before it returns.
+/// Runs [`session::drive`] with the kind's protocol in its own task with a
+/// [`StoreBroker`]. Lines sent to the agent are recorded (redacted) as
+/// `stream = "stdin"`, broker notes as `stream = "herd"`. `drive` closes stdin
+/// before it returns.
 pub(crate) fn spawn_drive(
     store: &Store,
     run: &RunId,
-    driver: ClaudeDriver,
+    driver: AgentDriver,
     lines: mpsc::Receiver<String>,
     notes: mpsc::Receiver<String>,
     transcript: &Transcript,
@@ -87,18 +100,43 @@ pub(crate) fn spawn_drive(
         driver.approval_timeout,
         note,
     ));
+    let (proto, suffix) = match driver.kind {
+        ProfileKind::Claude => (ClaudeProtocol::new(), claude::PROMPT_SUFFIX),
+        k => unreachable!("no protocol for kind {k:?}: checked by start_agent"),
+    };
+    let prompt = format!("{}{suffix}", driver.prompt);
+    spawn_protocol(
+        proto,
+        prompt,
+        driver.stdin,
+        broker,
+        lines,
+        notes,
+        transcript,
+    )
+}
+
+fn spawn_protocol<P: Protocol>(
+    proto: P,
+    prompt: String,
+    stdin: ChildStdin,
+    broker: Arc<StoreBroker>,
+    lines: mpsc::Receiver<String>,
+    notes: mpsc::Receiver<String>,
+    transcript: &Transcript,
+) -> JoinHandle<Outcome> {
     let sent = transcript.clone();
-    let prompt = format!("{}{}", driver.prompt, claude::PROMPT_SUFFIX);
     tokio::spawn(async move {
-        claude::drive(
+        session::drive(
+            proto,
             &prompt,
             lines,
-            driver.stdin,
+            stdin,
             broker,
             move |line| {
                 let _ = sent.record("stdin", line);
             },
-            claude::DriveOptions {
+            DriveOptions {
                 follow_up_questions: true,
             },
             Some(notes),
@@ -140,22 +178,26 @@ pub(crate) fn spawn_note_poller(
     })
 }
 
-/// How a finished claude process (not aborted) ends the run.
+/// How a finished driven process (not aborted) ends the run.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Verdict {
-    /// Successful result and exit 0: go on to verify.
+    /// Successful turn and exit 0 (any exit for a server): go on to verify.
     Verify,
     Failed(FailureKind),
 }
 
-/// - `Result{is_error: false}` with exit 0 → verify;
-/// - `Result{is_error: true}` → [`claude::classify_failure`];
-/// - `Result{is_error: false}` with a non-zero exit or a signal → `TaskFailed`;
-/// - no result: non-zero exit or signal → `TaskFailed`, exit 0 → `Unknown`.
-pub(crate) fn verdict(outcome: &Outcome, exit_code: Option<i32>) -> Verdict {
+/// - a turn that is not `ok` → its `failure` (default `TaskFailed`);
+/// - an `ok` turn with exit 0, or any exit when `server` → verify;
+/// - an `ok` turn with a non-zero exit or a signal → `TaskFailed`;
+/// - a protocol error → [`classify::from_message`] of its message;
+/// - no turn end: non-zero exit or signal → `TaskFailed`, exit 0 → `Unknown`.
+pub(crate) fn verdict(outcome: &Outcome, exit_code: Option<i32>, server: bool) -> Verdict {
     match outcome {
-        Outcome::Result(r) if r.is_error => Verdict::Failed(claude::classify_failure(r)),
-        Outcome::Result(_) if exit_code == Some(0) => Verdict::Verify,
+        Outcome::Turn(t) if !t.ok => {
+            Verdict::Failed(t.failure.clone().unwrap_or(FailureKind::TaskFailed))
+        }
+        Outcome::Turn(_) if server || exit_code == Some(0) => Verdict::Verify,
+        Outcome::ProtocolError(msg) => Verdict::Failed(classify::from_message(msg)),
         Outcome::EndOfOutput if exit_code == Some(0) => Verdict::Failed(FailureKind::Unknown),
         _ => Verdict::Failed(FailureKind::TaskFailed),
     }
@@ -183,7 +225,8 @@ pub(crate) async fn mark_profile(
         _ => return,
     };
     let reason = match outcome {
-        Outcome::Result(r) => r.result.clone().unwrap_or_default(),
+        Outcome::Turn(t) => t.text.clone().unwrap_or_default(),
+        Outcome::ProtocolError(msg) => msg.clone(),
         Outcome::EndOfOutput => String::new(),
     };
     let reason: String = reason.chars().take(500).collect();
@@ -199,16 +242,20 @@ pub(crate) async fn mark_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use herd_adapters::claude::ResultMsg;
+    use herd_adapters::claude::{ResultMsg, turn_end};
 
     fn result(is_error: bool, text: &str) -> Outcome {
-        Outcome::Result(ResultMsg {
+        Outcome::Turn(turn_end(&ResultMsg {
             is_error,
             subtype: "success".into(),
             result: Some(text.into()),
             session_id: None,
             terminal_reason: None,
-        })
+        }))
+    }
+
+    fn verdict(outcome: &Outcome, exit_code: Option<i32>) -> Verdict {
+        super::verdict(outcome, exit_code, false)
     }
 
     #[test]
@@ -233,6 +280,36 @@ mod tests {
         assert_eq!(
             verdict(&Outcome::EndOfOutput, None),
             Verdict::Failed(FailureKind::TaskFailed)
+        );
+    }
+
+    #[test]
+    fn verdict_server_and_protocol_error() {
+        let ok = result(false, "ok");
+        assert_eq!(super::verdict(&ok, None, true), Verdict::Verify);
+        assert_eq!(super::verdict(&ok, Some(1), true), Verdict::Verify);
+        let failed = Outcome::Turn(session::TurnEnd {
+            ok: false,
+            text: None,
+            failure: None,
+        });
+        assert_eq!(
+            super::verdict(&failed, Some(0), true),
+            Verdict::Failed(FailureKind::TaskFailed)
+        );
+        assert_eq!(
+            super::verdict(&Outcome::ProtocolError("HTTP 429".into()), Some(0), true),
+            Verdict::Failed(FailureKind::QuotaExhausted {
+                retry_after_secs: None
+            })
+        );
+        assert_eq!(
+            super::verdict(&Outcome::ProtocolError("bad handshake".into()), None, false),
+            Verdict::Failed(FailureKind::TaskFailed)
+        );
+        assert_eq!(
+            super::verdict(&Outcome::EndOfOutput, Some(0), true),
+            Verdict::Failed(FailureKind::Unknown)
         );
     }
 }

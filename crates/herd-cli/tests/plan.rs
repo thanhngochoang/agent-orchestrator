@@ -837,7 +837,10 @@ async fn titles_and_goal_are_sanitised_in_show_and_status() {
     .await;
     let show = out_of(&env.herd(["plan", "show", "plan-1"]).assert().success());
     assert!(show.contains("T\u{FFFD}[2Kx"), "{show:?}");
-    assert!(!show.chars().any(|c| c.is_control() && c != '\n'), "{show:?}");
+    assert!(
+        !show.chars().any(|c| c.is_control() && c != '\n'),
+        "{show:?}"
+    );
     env.herd(["plan", "approve", "plan-1"]).assert().success();
     let store = env.store().await;
     store
