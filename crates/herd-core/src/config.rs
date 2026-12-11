@@ -1,7 +1,7 @@
 //! `herd.toml` configuration: typed model, defaults and validation.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -150,12 +150,34 @@ impl HerdConfig {
         if self.project.max_parallel == 0 {
             return invalid("project.max_parallel must be at least 1".into());
         }
+        let wt = &self.project.worktree_root;
+        if wt.as_os_str().is_empty()
+            || !wt.is_relative()
+            || wt
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return invalid(format!(
+                "project.worktree_root must be a non-empty relative path without '..', got \"{}\"",
+                wt.display()
+            ));
+        }
         for (id, p) in &self.profiles {
             if let Err(e) = crate::ids::ProfileId::parse(id) {
                 return invalid(format!("profiles.{id}: {e}"));
             }
             if p.max_concurrent == 0 {
                 return invalid(format!("profiles.{id}.max_concurrent must be at least 1"));
+            }
+            for (key, dir) in [("config_dir", &p.config_dir), ("home", &p.home)] {
+                if let Some(d) = dir
+                    && !d.is_absolute()
+                {
+                    return invalid(format!(
+                        "profiles.{id}.{key} must be an absolute path (no ~ expansion), got \"{}\"",
+                        d.display()
+                    ));
+                }
             }
             match p.kind {
                 ProfileKind::Local => {
@@ -273,6 +295,53 @@ mod tests {
             HerdConfig::load(&dir.path().join("missing.toml")),
             Err(ConfigError::Io(_))
         ));
+    }
+
+    #[test]
+    fn isolation_dirs_must_be_absolute() {
+        for (bad, key) in [
+            (
+                "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"~/.herd/profiles/a\"\n",
+                "profiles.a.config_dir",
+            ),
+            (
+                "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"rel/dir\"\n",
+                "profiles.a.config_dir",
+            ),
+            (
+                "[profiles.a]\nkind = \"codex\"\nhome = \"~/.herd/profiles/a\"\n",
+                "profiles.a.home",
+            ),
+            (
+                "[profiles.a]\nkind = \"local\"\nhome = \"x\"\nendpoint = \"u\"\nmodel = \"m\"\n",
+                "profiles.a.home",
+            ),
+        ] {
+            match HerdConfig::from_toml_str(bad) {
+                Err(ConfigError::Invalid(m)) => {
+                    assert!(m.contains(key), "{m}");
+                    assert!(m.contains("must be an absolute path (no ~ expansion)"), "{m}");
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        assert!(
+            HerdConfig::from_toml_str("[profiles.a]\nkind = \"codex\"\nhome = \"/abs/a\"\n")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn worktree_root_must_be_relative_without_dotdot() {
+        for bad in ["\"\"", "\"/abs/wt\"", "\"../outside\"", "\"a/../../b\""] {
+            let toml = format!("[project]\nworktree_root = {bad}\n");
+            match HerdConfig::from_toml_str(&toml) {
+                Err(ConfigError::Invalid(m)) => assert!(m.contains("project.worktree_root"), "{m}"),
+                other => panic!("{toml}: {other:?}"),
+            }
+        }
+        let ok = HerdConfig::from_toml_str("[project]\nworktree_root = \"wt/here\"\n").unwrap();
+        assert_eq!(ok.project.worktree_root, PathBuf::from("wt/here"));
     }
 
     #[test]
