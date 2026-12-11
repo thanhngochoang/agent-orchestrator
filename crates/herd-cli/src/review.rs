@@ -94,7 +94,7 @@ fn failure_kebab(k: &FailureKind) -> &'static str {
     }
 }
 
-fn state_cell(s: &RunState) -> String {
+pub(crate) fn state_cell(s: &RunState) -> String {
     match s {
         RunState::Starting => "starting".into(),
         RunState::Running => "running".into(),

@@ -942,3 +942,113 @@ async fn migration_upgrades_m2_database() {
     s.set_mcp_token(&r, TOKEN_A).await.unwrap();
     assert!(s.check_mcp_token(&r, TOKEN_A).await.unwrap());
 }
+
+/// A claimed task whose only run (on "a") has failed: task Ready.
+async fn failed_task(s: &Store) -> (TaskId, RunId) {
+    let t = s
+        .create_task_queued(&new_task("t", &["a"]), None)
+        .await
+        .unwrap();
+    let runs = s.claim(|_| vec![t.clone()]).await.unwrap();
+    let r = runs[0].id.clone();
+    s.set_run_state(&r, &RunState::Running).await.unwrap();
+    s.set_run_state(&r, &RunState::Failed(FailureKind::TaskFailed))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Ready
+    );
+    (t, r)
+}
+
+#[tokio::test]
+async fn reassign_creates_run_with_prompt() {
+    let (_d, s) = open_tmp().await;
+    let (t, old) = failed_task(&s).await;
+    let mut seen = false;
+    let run = s
+        .reassign_run(&t, &pid("b"), "carry on", |snap| {
+            seen = snap.active.is_empty();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(seen, "pick sees the snapshot without the finished run");
+    assert_eq!(run.id.as_str(), "task-1-b");
+    assert_eq!(run.state, RunState::Starting);
+    assert_eq!(run.prompt.as_deref(), Some("carry on"));
+    assert_eq!(
+        s.get_run(&run.id).await.unwrap().unwrap().prompt.as_deref(),
+        Some("carry on")
+    );
+    assert_eq!(s.get_run(&old).await.unwrap().unwrap().prompt, None);
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Running
+    );
+    // A second run on the same profile is refused.
+    assert!(matches!(
+        s.reassign_run(&t, &pid("b"), "again", |_| Ok(())).await,
+        Err(StoreError::InvalidTask(_))
+    ));
+}
+
+#[tokio::test]
+async fn reassign_clears_conflict_pick() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a"]), None)
+        .await
+        .unwrap();
+    let r = s.claim(|_| vec![t.clone()]).await.unwrap()[0].id.clone();
+    s.set_run_state(&r, &RunState::Running).await.unwrap();
+    s.set_run_state(
+        &r,
+        &RunState::Done {
+            verify_passed: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    s.set_task_picked(&t, Some(&r)).await.unwrap();
+    // Picked without a conflict cannot be reassigned.
+    assert!(matches!(
+        s.reassign_run(&t, &pid("b"), "p", |_| Ok(())).await,
+        Err(StoreError::TaskState { .. })
+    ));
+    s.set_task_conflict(&t, true).await.unwrap();
+    let run = s
+        .reassign_run(&t, &pid("b"), "p", |_| Ok(()))
+        .await
+        .unwrap();
+    let task = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Running);
+    assert_eq!(task.picked_run, None);
+    assert!(!task.conflict);
+    // Once the new run ends the task is Ready again.
+    s.set_run_state(&run.id, &RunState::Aborted).await.unwrap();
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Ready
+    );
+}
+
+#[tokio::test]
+async fn reassign_refused_by_pick() {
+    let (_d, s) = open_tmp().await;
+    let (t, _) = failed_task(&s).await;
+    let err = s
+        .reassign_run(&t, &pid("b"), "p", |_| Err("max_parallel reached".into()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Refused(why) if why == "max_parallel reached"),
+        "{err:?}"
+    );
+    assert_eq!(s.list_runs(Some(&t)).await.unwrap().len(), 1);
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Ready
+    );
+}

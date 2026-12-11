@@ -314,6 +314,8 @@ async fn start_agent(
         .get_task(&rec.task)
         .await?
         .ok_or_else(|| anyhow!("no such task: {}", rec.task))?;
+    // A reassigned run carries its own prompt (the task's plus the context).
+    let prompt = rec.prompt.clone().unwrap_or_else(|| task.prompt.clone());
 
     let worktree = herd_git::create_worktree(
         &paths.repo,
@@ -355,7 +357,7 @@ async fn start_agent(
         (Some((program, args)), _) => {
             let env = agent_env(
                 &base_env(),
-                &[run_id, ("HERD_PROMPT".into(), task.prompt.clone())],
+                &[run_id, ("HERD_PROMPT".into(), prompt.clone())],
             );
             let mut cmd = Command::new(program);
             cmd.args(args)
@@ -421,7 +423,7 @@ async fn start_agent(
         kind => Some(AgentDriver {
             kind,
             stdin: child.stdin.take().expect("stdin is piped"),
-            prompt: task.prompt.clone(),
+            prompt,
             policy: Policy {
                 worktree: worktree.path.clone(),
                 auto_approve: profile.auto_approve.clone(),

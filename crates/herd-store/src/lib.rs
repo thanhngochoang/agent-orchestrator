@@ -38,6 +38,9 @@ pub enum StoreError {
     /// A task to create is inconsistent (e.g. a profile listed twice).
     #[error("invalid task: {0}")]
     InvalidTask(String),
+    /// The caller's check inside the transaction refused the change.
+    #[error("{0}")]
+    Refused(String),
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("migration error: {0}")]
@@ -440,6 +443,7 @@ async fn insert_run(
     conn: &mut SqliteConnection,
     task: &TaskId,
     profile: &ProfileId,
+    prompt: Option<&str>,
 ) -> Result<RunRecord> {
     let id = RunId::new(task, profile);
     let seq = task_seq(task)?;
@@ -451,13 +455,14 @@ async fn insert_run(
         return Err(StoreError::NotFound(format!("task {task}")));
     }
     sqlx::query(
-        "INSERT INTO runs (id, task_seq, profile, state, started_ms) \
-         VALUES (?, ?, ?, 'starting', ?)",
+        "INSERT INTO runs (id, task_seq, profile, state, started_ms, prompt) \
+         VALUES (?, ?, ?, 'starting', ?, ?)",
     )
     .bind(id.as_str())
     .bind(seq)
     .bind(profile.as_str())
     .bind(now_ms())
+    .bind(prompt)
     .execute(&mut *conn)
     .await?;
     let row = sqlx::query("SELECT * FROM runs WHERE id = ?")
@@ -602,7 +607,7 @@ impl Store {
 
     pub async fn create_run(&self, task: &TaskId, profile: &ProfileId) -> Result<RunRecord> {
         let mut conn = self.pool.acquire().await?;
-        insert_run(&mut conn, task, profile).await
+        insert_run(&mut conn, task, profile, None).await
     }
 
     pub async fn get_run(&self, id: &RunId) -> Result<Option<RunRecord>> {
@@ -1229,7 +1234,7 @@ impl Store {
                 continue;
             }
             for profile in &task.agents {
-                runs.push(insert_run(&mut tx, &id, profile).await?);
+                runs.push(insert_run(&mut tx, &id, profile, None).await?);
             }
             sqlx::query("UPDATE tasks SET state = 'running' WHERE seq = ?")
                 .bind(task_seq(&id)?)
@@ -1258,6 +1263,64 @@ impl Store {
         }
         tx.commit().await?;
         Ok(runs)
+    }
+
+    /// Starts a new run of `task` on `profile` carrying its own `prompt`
+    /// (`herd reassign`), in one `BEGIN IMMEDIATE`. `pick` decides on the
+    /// transaction's snapshot whether the run may start now; its `Err` becomes
+    /// [`StoreError::Refused`] and nothing is created. The task must be
+    /// `Running`, `Ready`, or `Picked` with a conflict (whose pick is then
+    /// cleared), and have no run on `profile`; it becomes `Running`.
+    pub async fn reassign_run(
+        &self,
+        task: &TaskId,
+        profile: &ProfileId,
+        prompt: &str,
+        pick: impl FnOnce(&Snapshot) -> std::result::Result<(), String>,
+    ) -> Result<RunRecord> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let seq = task_seq(task)?;
+        let row = sqlx::query("SELECT * FROM tasks WHERE seq = ?")
+            .bind(seq)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task}")))?;
+        let t = task_from_row(&row)?;
+        let allowed = match t.state {
+            TaskState::Running | TaskState::Ready => true,
+            TaskState::Picked => t.conflict,
+            _ => false,
+        };
+        if !allowed || t.kind != TaskKind::Work {
+            return Err(StoreError::TaskState {
+                task: task.to_string(),
+                state: task_state_str(t.state).to_string(),
+            });
+        }
+        let taken: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_seq = ? AND profile = ?")
+                .bind(seq)
+                .bind(profile.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+        if taken > 0 {
+            return Err(StoreError::InvalidTask(format!(
+                "{task} already has a run on {profile}"
+            )));
+        }
+        let snap = snapshot_on(&mut tx).await?;
+        pick(&snap).map_err(StoreError::Refused)?;
+        let run = insert_run(&mut tx, task, profile, Some(prompt)).await?;
+        sqlx::query(
+            "UPDATE tasks SET state = 'running', \
+             picked_run = CASE WHEN state = 'picked' THEN NULL ELSE picked_run END, \
+             conflict = 0 WHERE seq = ?",
+        )
+        .bind(seq)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(run)
     }
 
     pub async fn add_note(&self, run: &RunId, text: &str, now_ms: i64) -> Result<i64> {

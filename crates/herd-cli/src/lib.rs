@@ -11,6 +11,7 @@ pub mod plan;
 pub mod planner;
 pub mod probe;
 pub mod profile;
+pub mod reassign;
 pub mod review;
 pub mod supervisor;
 pub mod task;

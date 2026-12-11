@@ -13,7 +13,7 @@ use herd_core::config::HerdConfig;
 use herd_core::ids::{ProfileId, TaskId};
 use herd_core::schedule::{self, ActiveRun, Candidate, Limits, Wait};
 use herd_core::state::{FailureKind, RunState};
-use herd_store::{RunRecord, Snapshot, Store};
+use herd_store::{RunRecord, Snapshot, Store, TaskRecord};
 
 use crate::lifecycle::now_ms;
 use crate::paths::HerdPaths;
@@ -31,7 +31,7 @@ pub(crate) fn load_config(paths: &HerdPaths) -> Result<HerdConfig> {
 
 /// Profiles herd can run now: defined in `herd.toml`, of an implemented
 /// kind, and with no status row or a usable one.
-fn usable_profiles(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> BTreeSet<ProfileId> {
+pub(crate) fn usable_profiles(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> BTreeSet<ProfileId> {
     cfg.profiles
         .iter()
         .filter(|(_, p)| p.kind.is_runnable())
@@ -52,6 +52,44 @@ fn decide(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> (Vec<TaskId>, Vec<(Tas
             allow_overlap: t.allow_overlap,
         })
         .collect();
+    select_on(&cands, snap, cfg, now)
+}
+
+/// Whether a new run of `task` on `profile` may start now, by the queue's
+/// rules (`max_parallel`, `max_concurrent`, usable profile, scope), on the
+/// given snapshot; `Err` carries the reason. The task's own other runs count
+/// toward the limits but never overlap its scope. Dependencies are not
+/// checked: the task has run already.
+pub(crate) fn reassign_check(
+    snap: &Snapshot,
+    cfg: &HerdConfig,
+    now: i64,
+    task: &TaskRecord,
+    profile: &ProfileId,
+) -> Result<(), String> {
+    let cand = Candidate {
+        id: task.id.clone(),
+        agents: vec![profile.clone()],
+        depends_on: Vec::new(),
+        scope: task.scope.clone(),
+        allow_overlap: task.allow_overlap,
+    };
+    let (started, waits) = select_on(std::slice::from_ref(&cand), snap, cfg, now);
+    if started.contains(&task.id) {
+        return Ok(());
+    }
+    Err(waits
+        .into_iter()
+        .next()
+        .map_or_else(|| "not startable".to_string(), |(_, w)| w.to_string()))
+}
+
+fn select_on(
+    cands: &[Candidate],
+    snap: &Snapshot,
+    cfg: &HerdConfig,
+    now: i64,
+) -> (Vec<TaskId>, Vec<(TaskId, Wait)>) {
     let active: Vec<ActiveRun> = snap
         .active
         .iter()
@@ -71,7 +109,7 @@ fn decide(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> (Vec<TaskId>, Vec<(Tas
             .collect(),
     };
     schedule::select(
-        &cands,
+        cands,
         &snap.merged,
         &active,
         &usable_profiles(snap, cfg, now),
@@ -88,7 +126,15 @@ pub async fn dispatch(paths: &HerdPaths, store: &Store) -> Result<Vec<RunRecord>
     crate::lifecycle::reap(paths, store, now_ms()).await?;
     let now = now_ms();
     let mut runs = store.claim(|s| decide(s, &cfg, now).0).await?;
-    for run in &mut runs {
+    spawn_runs(paths, store, &mut runs).await;
+    Ok(runs)
+}
+
+/// Spawns a supervisor per new run. A run whose supervisor could not be
+/// spawned is marked (and updated in `runs` as) `Failed(Unknown)`, the reason
+/// printed to stderr.
+pub(crate) async fn spawn_runs(paths: &HerdPaths, store: &Store, runs: &mut [RunRecord]) {
+    for run in runs {
         match spawn_supervisor(paths, &run.id) {
             Ok(pid) => {
                 // Recorded now (the supervisor writes the same value) so a
@@ -109,7 +155,6 @@ pub async fn dispatch(paths: &HerdPaths, store: &Store) -> Result<Vec<RunRecord>
             }
         }
     }
-    Ok(runs)
 }
 
 /// Why each waiting task is not running, from a read-only snapshot. Tasks that

@@ -83,6 +83,19 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Start a task again on another profile, continuing an earlier run's work
+    ///
+    /// The new run's prompt is the task's plus the earlier run's diff and the
+    /// end of its transcript. It starts now or is refused; it never queues.
+    Reassign {
+        task: String,
+        /// Profile to run on (must not have a run in the task yet)
+        #[arg(long)]
+        to: String,
+        /// Run to continue (default: the last finished run that did not pass)
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// List pending approval requests
     Approvals,
     /// Show one request in full (kind, run, state, summary, detail)
@@ -381,6 +394,18 @@ fn run(cli: Cli) -> Result<i32> {
             print!(
                 "{}",
                 block_on(herd_cli::merge::merge(&paths()?, &task, confirm))?
+            );
+            Ok(0)
+        }
+        Cmd::Reassign { task, to, from } => {
+            print!(
+                "{}",
+                block_on(herd_cli::reassign::reassign(
+                    &paths()?,
+                    &task,
+                    &to,
+                    from.as_deref()
+                ))?
             );
             Ok(0)
         }

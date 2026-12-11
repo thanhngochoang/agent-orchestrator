@@ -37,7 +37,7 @@ pub(crate) async fn open_existing_store(paths: &HerdPaths) -> Result<Option<Stor
     open_store(paths).await.map(Some)
 }
 
-async fn require_store(paths: &HerdPaths) -> Result<Store> {
+pub(crate) async fn require_store(paths: &HerdPaths) -> Result<Store> {
     open_existing_store(paths)
         .await?
         .ok_or_else(|| anyhow!("{NO_STATE} (add a task first with `herd task add`)"))
@@ -337,6 +337,7 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
         .await
         .unwrap_or_default();
     let now = now_ms();
+    let hints = quota_hints(paths, &store, &runs, now).await;
     let mut plans = String::new();
     for p in store.list_plans().await? {
         if p.state != herd_core::state::PlanState::Rejected {
@@ -376,7 +377,10 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
                 r.profile.to_string(),
                 run_state_str(&r.state, pending.get(&r.id).copied().unwrap_or(0)),
                 elapsed(r, now),
-                note(r),
+                match hints.get(&r.id) {
+                    Some(h) => format!("{}; try `{h}`", note(r)),
+                    None => note(r),
+                },
             ]
         })
         .collect();
@@ -385,6 +389,54 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
         table(&["TASK", "STATE", "TITLE", "NOTE"], &task_rows),
         table(&["RUN", "PROFILE", "STATE", "ELAPSED", "NOTE"], &run_rows)
     ))
+}
+
+/// For each quota-exhausted run, the `herd reassign` command to continue its
+/// task elsewhere: the first profile (config order) that is runnable, usable
+/// now and has no run in the task, else a `<profile>` placeholder.
+async fn quota_hints(
+    paths: &HerdPaths,
+    store: &Store,
+    runs: &[RunRecord],
+    now: i64,
+) -> std::collections::HashMap<herd_core::ids::RunId, String> {
+    let mut hints = std::collections::HashMap::new();
+    let quota: Vec<&RunRecord> = runs
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.state,
+                RunState::Failed(FailureKind::QuotaExhausted { .. })
+            )
+        })
+        .collect();
+    if quota.is_empty() {
+        return hints;
+    }
+    // Display only: a broken herd.toml just loses the suggestion.
+    let cfg = load_config(paths).ok();
+    let mut usable: Vec<ProfileId> = Vec::new();
+    for (id, p) in cfg.iter().flat_map(|c| c.profiles.iter()) {
+        let Ok(id) = ProfileId::parse(id) else {
+            continue;
+        };
+        if p.kind.is_runnable()
+            && store
+                .get_profile_status(&id)
+                .await
+                .is_ok_and(|(s, _)| s.usable(now))
+        {
+            usable.push(id);
+        }
+    }
+    for r in quota {
+        let to = usable
+            .iter()
+            .find(|p| !runs.iter().any(|o| o.task == r.task && &o.profile == *p))
+            .map_or_else(|| "<profile>".to_string(), ToString::to_string);
+        hints.insert(r.id.clone(), format!("herd reassign {} --to {to}", r.task));
+    }
+    hints
 }
 
 struct Tail {
