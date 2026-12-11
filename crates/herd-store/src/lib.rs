@@ -24,6 +24,9 @@ pub enum StoreError {
     InvalidDecision(String),
     #[error("not found: {0}")]
     NotFound(String),
+    /// A guarded task update did not apply: the task is in another state.
+    #[error("task {task} is {state}")]
+    TaskState { task: String, state: String },
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("migration error: {0}")]
@@ -734,25 +737,48 @@ impl Store {
         Ok(())
     }
 
+    /// Runs a task update guarded by `state IN (...)` in the query; when it
+    /// changes nothing, reports why (no such task, or its current state).
+    async fn update_task_guarded<'a>(
+        &self,
+        id: &TaskId,
+        q: sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>,
+    ) -> Result<()> {
+        if q.execute(&self.pool).await?.rows_affected() > 0 {
+            return Ok(());
+        }
+        match self.get_task(id).await? {
+            None => Err(StoreError::NotFound(format!("task {id}"))),
+            Some(t) => Err(StoreError::TaskState {
+                task: id.to_string(),
+                state: task_state_str(t.state).to_string(),
+            }),
+        }
+    }
+
     /// Records the picked run and moves the task to `Picked`; `None` clears the
-    /// pick and returns the task to `Ready`.
+    /// pick and returns the task to `Ready`. Only from `Ready` or `Picked`.
     pub async fn set_task_picked(&self, task: &TaskId, run: Option<&RunId>) -> Result<()> {
         let state = if run.is_some() {
             TaskState::Picked
         } else {
             TaskState::Ready
         };
-        let q = sqlx::query("UPDATE tasks SET picked_run = ?, state = ? WHERE seq = ?")
-            .bind(run.map(|r| r.as_str().to_owned()))
-            .bind(task_state_str(state))
-            .bind(task_seq(task)?);
-        self.update_task(task, q).await
+        let q = sqlx::query(
+            "UPDATE tasks SET picked_run = ?, state = ? \
+             WHERE seq = ? AND state IN ('ready', 'picked')",
+        )
+        .bind(run.map(|r| r.as_str().to_owned()))
+        .bind(task_state_str(state))
+        .bind(task_seq(task)?);
+        self.update_task_guarded(task, q).await
     }
 
+    /// Moves the task to `Merged`; only from `Picked`.
     pub async fn set_task_merged(&self, task: &TaskId) -> Result<()> {
-        let q =
-            sqlx::query("UPDATE tasks SET state = 'merged' WHERE seq = ?").bind(task_seq(task)?);
-        self.update_task(task, q).await
+        let q = sqlx::query("UPDATE tasks SET state = 'merged' WHERE seq = ? AND state = 'picked'")
+            .bind(task_seq(task)?);
+        self.update_task_guarded(task, q).await
     }
 
     pub async fn set_task_conflict(&self, task: &TaskId, conflict: bool) -> Result<()> {

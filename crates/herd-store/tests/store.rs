@@ -442,4 +442,14 @@ async fn task_pick_and_merge() {
         s.set_task_merged(&ghost).await,
         Err(StoreError::NotFound(_))
     ));
+    // Guards: merged only from Picked, picked only from Ready|Picked.
+    let err = s.set_task_merged(&t).await.unwrap_err();
+    assert_eq!(err.to_string(), format!("task {t} is merged"));
+    let err = s.set_task_picked(&t, Some(&run)).await.unwrap_err();
+    assert_eq!(err.to_string(), format!("task {t} is merged"));
+    assert!(s.set_task_picked(&t, None).await.is_err());
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Merged
+    );
 }

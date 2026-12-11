@@ -246,6 +246,12 @@ pub async fn pick(paths: &HerdPaths, task: &str, agent: &str, force: bool) -> Re
             state_cell(&run.state)
         );
     }
+    if !run.worktree.as_ref().is_some_and(|w| w.exists()) {
+        bail!(
+            "worktree for {} was removed by clean; it cannot be picked",
+            run.id
+        );
+    }
     // The DB state is authoritative; verify.json is display-only.
     if run.state
         == (RunState::Done {

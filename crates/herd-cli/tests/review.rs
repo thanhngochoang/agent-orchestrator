@@ -238,3 +238,19 @@ async fn run_dir_strings_are_sanitised() {
     let cmds = vec!["echo \x1b[2J".to_string()];
     assert!(!render_compare(&cmds, &[]).contains('\x1b'));
 }
+
+#[tokio::test]
+async fn pick_refuses_run_whose_worktree_was_cleaned() {
+    let env = ready_env(VERIFY_TRUE, &[("a", "echo 1 > x"), ("b", "echo 2 > y")]).await;
+    env.herd(["pick", "task-1", "a"]).assert().success();
+    env.herd(["clean"]).assert().success();
+    assert!(!env.repo.join(".herd/worktrees/task-1-b").exists());
+    env.herd(["pick", "task-1", "b"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "worktree for task-1-b was removed by clean; it cannot be picked",
+        ));
+    let t = task_record(&env).await;
+    assert_eq!(t.picked_run, Some(RunId::parse("task-1-a").unwrap()));
+}
