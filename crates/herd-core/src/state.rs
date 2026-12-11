@@ -54,6 +54,59 @@ pub enum TaskState {
     Blocked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanState {
+    Drafting,
+    Draft,
+    Approved,
+    Rejected,
+}
+
+impl PlanState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlanState::Drafting => "drafting",
+            PlanState::Draft => "draft",
+            PlanState::Approved => "approved",
+            PlanState::Rejected => "rejected",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PlanState> {
+        Some(match s {
+            "drafting" => PlanState::Drafting,
+            "draft" => PlanState::Draft,
+            "approved" => PlanState::Approved,
+            "rejected" => PlanState::Rejected,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskKind {
+    #[default]
+    Work,
+    Planner,
+}
+
+impl TaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskKind::Work => "work",
+            TaskKind::Planner => "planner",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<TaskKind> {
+        Some(match s {
+            "work" => TaskKind::Work,
+            "planner" => TaskKind::Planner,
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +151,23 @@ mod tests {
             }
         }
         assert!(!Running.is_terminal());
+    }
+
+    #[test]
+    fn plan_state_and_task_kind_round_trip() {
+        for s in [
+            PlanState::Drafting,
+            PlanState::Draft,
+            PlanState::Approved,
+            PlanState::Rejected,
+        ] {
+            assert_eq!(PlanState::parse(s.as_str()), Some(s));
+        }
+        for k in [TaskKind::Work, TaskKind::Planner] {
+            assert_eq!(TaskKind::parse(k.as_str()), Some(k));
+        }
+        assert_eq!(PlanState::parse("x"), None);
+        assert_eq!(TaskKind::parse("x"), None);
+        assert_eq!(TaskKind::default(), TaskKind::Work);
     }
 }

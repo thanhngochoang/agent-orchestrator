@@ -103,6 +103,34 @@ impl TaskId {
 }
 id_common!(TaskId);
 
+/// `^plan-[1-9][0-9]*$`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PlanId(String);
+
+impl PlanId {
+    pub fn parse(s: &str) -> Result<Self, IdError> {
+        let Some(n) = s.strip_prefix("plan-") else {
+            return Err(err("plan", s, "must look like plan-<n>"));
+        };
+        let b = n.as_bytes();
+        if b.is_empty() || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit) {
+            return Err(err("plan", s, "must look like plan-<n> with n >= 1"));
+        }
+        // The sequence is stored as a signed 64-bit integer downstream.
+        if n.parse::<u64>().ok().is_none_or(|v| v > i64::MAX as u64) {
+            return Err(err("plan", s, "sequence number is too large"));
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn from_seq(n: u64) -> Self {
+        assert!(n >= 1, "plan sequence numbers start at 1");
+        Self(format!("plan-{n}"))
+    }
+}
+id_common!(PlanId);
+
 /// `<task>-<profile>`; only constructible from validated parts or by parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -193,6 +221,22 @@ mod tests {
             "task-3-../a",
         ] {
             assert!(RunId::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plan_id_rules() {
+        assert_eq!(PlanId::from_seq(3).as_str(), "plan-3");
+        assert_eq!(PlanId::parse("plan-12").unwrap().as_str(), "plan-12");
+        for bad in [
+            "plan-",
+            "plan-0",
+            "plan-01",
+            "task-1",
+            "plan-1/x",
+            "plan-9223372036854775808",
+        ] {
+            assert!(PlanId::parse(bad).is_err(), "{bad}");
         }
     }
 

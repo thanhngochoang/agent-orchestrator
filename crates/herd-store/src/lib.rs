@@ -5,14 +5,15 @@
 //! read-then-write sequence runs inside a `BEGIN IMMEDIATE` transaction so that
 //! lock upgrades never fail with `SQLITE_BUSY` without consulting the timeout.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use herd_core::ids::{ProfileId, RunId, TaskId};
+use herd_core::ids::{PlanId, ProfileId, RunId, TaskId};
 use herd_core::request::{Ask, ProfileStatus, RequestKind, RequestState};
-use herd_core::state::{FailureKind, RunState, TaskState};
+use herd_core::state::{FailureKind, PlanState, RunState, TaskKind, TaskState};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -27,6 +28,13 @@ pub enum StoreError {
     /// A guarded task update did not apply: the task is in another state.
     #[error("task {task} is {state}")]
     TaskState { task: String, state: String },
+    /// A plan operation needs another state; carries the plan's current one.
+    #[error("plan is {}", .0.as_str())]
+    InvalidPlanState(PlanState),
+    /// The tasks given to `approve_plan` are inconsistent (duplicate local id,
+    /// or a `depends_on` that does not name an earlier entry of the slice).
+    #[error("invalid plan: {0}")]
+    InvalidPlan(String),
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("migration error: {0}")]
@@ -68,6 +76,56 @@ pub struct TaskRecord {
     pub picked_run: Option<RunId>,
     /// The picked run could not be merged cleanly.
     pub conflict: bool,
+    pub kind: TaskKind,
+    pub plan: Option<PlanId>,
+    /// Id of the task inside its plan file.
+    pub plan_task: Option<String>,
+    pub agents: Vec<ProfileId>,
+    pub depends_on: Vec<TaskId>,
+    /// Task-specific verify commands; `None` means use `herd.toml`.
+    pub verify: Option<Vec<String>>,
+    pub allow_overlap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTask {
+    pub title: String,
+    pub prompt: String,
+    pub scope: Vec<String>,
+    pub agents: Vec<ProfileId>,
+    pub verify: Option<Vec<String>>,
+    pub allow_overlap: bool,
+    pub kind: TaskKind,
+}
+
+/// A task of a plan being approved; `local_id` / `depends_on` are plan-file ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTask {
+    pub local_id: String,
+    pub task: NewTask,
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRecord {
+    pub id: PlanId,
+    pub goal: String,
+    pub state: PlanState,
+    pub planner_task: Option<TaskId>,
+    pub created_ms: i64,
+    pub decided_ms: Option<i64>,
+}
+
+/// Read-only view the scheduler decides on.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    /// Tasks in `Pending` or `Blocked`, by sequence.
+    pub waiting: Vec<TaskRecord>,
+    /// Unfinished runs with their task.
+    pub active: Vec<(RunRecord, TaskRecord)>,
+    pub merged: BTreeSet<TaskId>,
+    /// Only profiles that have a recorded status row.
+    pub statuses: BTreeMap<ProfileId, (ProfileStatus, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,10 +279,68 @@ fn run_from_row(row: &SqliteRow) -> Result<RunRecord> {
     })
 }
 
+fn plan_id_from_seq(seq: i64) -> Result<PlanId> {
+    u64::try_from(seq)
+        .ok()
+        .filter(|n| *n >= 1)
+        .map(PlanId::from_seq)
+        .ok_or_else(|| corrupt("plan seq", seq))
+}
+
+fn plan_seq(id: &PlanId) -> Result<i64> {
+    id.as_str()
+        .strip_prefix("plan-")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| corrupt("plan id", id))
+}
+
+fn plan_from_row(row: &SqliteRow) -> Result<PlanRecord> {
+    let state: String = row.try_get("state")?;
+    Ok(PlanRecord {
+        id: plan_id_from_seq(row.try_get("seq")?)?,
+        goal: row.try_get("goal")?,
+        state: PlanState::parse(&state).ok_or_else(|| corrupt("plan state", &state))?,
+        planner_task: row
+            .try_get::<Option<i64>, _>("planner_task")?
+            .map(task_id_from_seq)
+            .transpose()?,
+        created_ms: row.try_get("created_ms")?,
+        decided_ms: row.try_get("decided_ms")?,
+    })
+}
+
+fn parse_profile_status(status: &str, until: Option<i64>) -> Result<ProfileStatus> {
+    Ok(match status {
+        "ok" => ProfileStatus::Ok,
+        "needs-login" => ProfileStatus::NeedsLogin,
+        "unsafe-auto-approve" => ProfileStatus::UnsafeAutoApprove,
+        "cooldown" => ProfileStatus::Cooldown {
+            until_ms: until.ok_or_else(|| corrupt("cooldown", "missing until_ms"))?,
+        },
+        other => return Err(corrupt("profile status", other)),
+    })
+}
+
 fn task_from_row(row: &SqliteRow) -> Result<TaskRecord> {
     let scope: String = row.try_get("scope")?;
     let state: String = row.try_get("state")?;
+    let kind: String = row.try_get("kind")?;
+    let agents: String = row.try_get("agents")?;
+    let depends_on: String = row.try_get("depends_on")?;
+    let verify: Option<String> = row.try_get("verify")?;
     Ok(TaskRecord {
+        kind: TaskKind::parse(&kind).ok_or_else(|| corrupt("task kind", &kind))?,
+        plan: row
+            .try_get::<Option<i64>, _>("plan_seq")?
+            .map(plan_id_from_seq)
+            .transpose()?,
+        plan_task: row.try_get("plan_task")?,
+        agents: serde_json::from_str(&agents).map_err(|e| corrupt("task agents", e))?,
+        depends_on: serde_json::from_str(&depends_on).map_err(|e| corrupt("task depends_on", e))?,
+        verify: verify
+            .map(|v| serde_json::from_str(&v).map_err(|e| corrupt("task verify", e)))
+            .transpose()?,
+        allow_overlap: row.try_get::<i64, _>("allow_overlap")? != 0,
         id: task_id_from_seq(row.try_get("seq")?)?,
         title: row.try_get("title")?,
         prompt: row.try_get("prompt")?,
@@ -262,6 +378,132 @@ fn task_seq(id: &TaskId) -> Result<i64> {
         .strip_prefix("task-")
         .and_then(|n| n.parse().ok())
         .ok_or_else(|| corrupt("task id", id))
+}
+
+/// Inserts a task; the id is allocated atomically with the insert.
+async fn insert_task(
+    conn: &mut SqliteConnection,
+    t: &NewTask,
+    plan: Option<&PlanId>,
+    plan_task: Option<&str>,
+    depends_on: &[TaskId],
+    state: TaskState,
+) -> Result<TaskId> {
+    fn json<T: serde::Serialize + ?Sized>(what: &str, v: &T) -> Result<String> {
+        serde_json::to_string(v).map_err(|e| corrupt(what, e))
+    }
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO tasks (seq, title, prompt, scope, state, created_ms, kind, plan_seq, \
+         plan_task, agents, depends_on, verify, allow_overlap) \
+         SELECT COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM tasks \
+         RETURNING seq",
+    )
+    .bind(&t.title)
+    .bind(&t.prompt)
+    .bind(json("scope", &t.scope)?)
+    .bind(task_state_str(state))
+    .bind(now_ms())
+    .bind(t.kind.as_str())
+    .bind(plan.map(plan_seq).transpose()?)
+    .bind(plan_task)
+    .bind(json("agents", &t.agents)?)
+    .bind(json("depends_on", depends_on)?)
+    .bind(t.verify.as_ref().map(|v| json("verify", v)).transpose()?)
+    .bind(i64::from(t.allow_overlap))
+    .fetch_one(conn)
+    .await?;
+    task_id_from_seq(seq)
+}
+
+async fn insert_run(
+    conn: &mut SqliteConnection,
+    task: &TaskId,
+    profile: &ProfileId,
+) -> Result<RunRecord> {
+    let id = RunId::new(task, profile);
+    let seq = task_seq(task)?;
+    let exists: Option<i64> = sqlx::query_scalar("SELECT seq FROM tasks WHERE seq = ?")
+        .bind(seq)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound(format!("task {task}")));
+    }
+    sqlx::query(
+        "INSERT INTO runs (id, task_seq, profile, state, started_ms) \
+         VALUES (?, ?, ?, 'starting', ?)",
+    )
+    .bind(id.as_str())
+    .bind(seq)
+    .bind(profile.as_str())
+    .bind(now_ms())
+    .execute(&mut *conn)
+    .await?;
+    let row = sqlx::query("SELECT * FROM runs WHERE id = ?")
+        .bind(id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("run {id}")))?;
+    run_from_row(&row)
+}
+
+async fn snapshot_on(conn: &mut SqliteConnection) -> Result<Snapshot> {
+    let waiting =
+        sqlx::query("SELECT * FROM tasks WHERE state IN ('pending', 'blocked') ORDER BY seq")
+            .fetch_all(&mut *conn)
+            .await?
+            .iter()
+            .map(task_from_row)
+            .collect::<Result<Vec<_>>>()?;
+    let run_rows =
+        sqlx::query("SELECT * FROM runs WHERE ended_ms IS NULL ORDER BY task_seq, started_ms, id")
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut active = Vec::with_capacity(run_rows.len());
+    for row in &run_rows {
+        let run = run_from_row(row)?;
+        let trow = sqlx::query("SELECT * FROM tasks WHERE seq = ?")
+            .bind(task_seq(&run.task)?)
+            .fetch_one(&mut *conn)
+            .await?;
+        active.push((run, task_from_row(&trow)?));
+    }
+    let merged = sqlx::query_scalar::<_, i64>("SELECT seq FROM tasks WHERE state = 'merged'")
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(task_id_from_seq)
+        .collect::<Result<BTreeSet<_>>>()?;
+    let mut statuses = BTreeMap::new();
+    for row in sqlx::query("SELECT profile, status, until_ms, reason FROM profile_status")
+        .fetch_all(&mut *conn)
+        .await?
+    {
+        let profile: String = row.try_get("profile")?;
+        let status: String = row.try_get("status")?;
+        statuses.insert(
+            ProfileId::parse(&profile).map_err(|e| corrupt("profile id", e))?,
+            (
+                parse_profile_status(&status, row.try_get("until_ms")?)?,
+                row.try_get("reason")?,
+            ),
+        );
+    }
+    Ok(Snapshot {
+        waiting,
+        active,
+        merged,
+        statuses,
+    })
+}
+
+async fn plan_state_on(conn: &mut SqliteConnection, plan: &PlanId) -> Result<PlanState> {
+    let state: String = sqlx::query_scalar("SELECT state FROM plans WHERE seq = ?")
+        .bind(plan_seq(plan)?)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("plan {plan}")))?;
+    PlanState::parse(&state).ok_or_else(|| corrupt("plan state", state))
 }
 
 /// Total time `Store::open` keeps retrying a racing open before giving up.
@@ -319,45 +561,27 @@ impl Store {
     }
 
     pub async fn create_task(&self, title: &str, prompt: &str, scope: &[String]) -> Result<TaskId> {
-        let scope_json = serde_json::to_string(scope).map_err(|e| corrupt("scope", e))?;
-        // Single statement: the id is allocated atomically with the insert.
-        let seq: i64 = sqlx::query_scalar(
-            "INSERT INTO tasks (seq, title, prompt, scope, state, created_ms) \
-             SELECT COALESCE(MAX(seq), 0) + 1, ?, ?, ?, 'pending', ? FROM tasks \
-             RETURNING seq",
-        )
-        .bind(title)
-        .bind(prompt)
-        .bind(scope_json)
-        .bind(now_ms())
-        .fetch_one(&self.pool)
-        .await?;
-        task_id_from_seq(seq)
+        let t = NewTask {
+            title: title.to_string(),
+            prompt: prompt.to_string(),
+            scope: scope.to_vec(),
+            agents: Vec::new(),
+            verify: None,
+            allow_overlap: false,
+            kind: TaskKind::Work,
+        };
+        self.create_task_queued(&t, None).await
+    }
+
+    /// Creates a `Pending` task without runs; `dispatch` turns it into runs.
+    pub async fn create_task_queued(&self, t: &NewTask, plan: Option<&PlanId>) -> Result<TaskId> {
+        let mut conn = self.pool.acquire().await?;
+        insert_task(&mut conn, t, plan, None, &[], TaskState::Pending).await
     }
 
     pub async fn create_run(&self, task: &TaskId, profile: &ProfileId) -> Result<RunRecord> {
-        let id = RunId::new(task, profile);
-        let seq = task_seq(task)?;
-        let exists: Option<i64> = sqlx::query_scalar("SELECT seq FROM tasks WHERE seq = ?")
-            .bind(seq)
-            .fetch_optional(&self.pool)
-            .await?;
-        if exists.is_none() {
-            return Err(StoreError::NotFound(format!("task {task}")));
-        }
-        sqlx::query(
-            "INSERT INTO runs (id, task_seq, profile, state, started_ms) \
-             VALUES (?, ?, ?, 'starting', ?)",
-        )
-        .bind(id.as_str())
-        .bind(seq)
-        .bind(profile.as_str())
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
-        self.get_run(&id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("run {id}")))
+        let mut conn = self.pool.acquire().await?;
+        insert_run(&mut conn, task, profile).await
     }
 
     pub async fn get_run(&self, id: &RunId) -> Result<Option<RunRecord>> {
@@ -712,16 +936,7 @@ impl Store {
             return Ok((ProfileStatus::Ok, String::new()));
         };
         let status: String = row.try_get("status")?;
-        let until: Option<i64> = row.try_get("until_ms")?;
-        let st = match status.as_str() {
-            "ok" => ProfileStatus::Ok,
-            "needs-login" => ProfileStatus::NeedsLogin,
-            "unsafe-auto-approve" => ProfileStatus::UnsafeAutoApprove,
-            "cooldown" => ProfileStatus::Cooldown {
-                until_ms: until.ok_or_else(|| corrupt("cooldown", "missing until_ms"))?,
-            },
-            other => return Err(corrupt("profile status", other)),
-        };
+        let st = parse_profile_status(&status, row.try_get("until_ms")?)?;
         Ok((st, row.try_get("reason")?))
     }
 
@@ -786,5 +1001,242 @@ impl Store {
             .bind(i64::from(conflict))
             .bind(task_seq(task)?);
         self.update_task(task, q).await
+    }
+
+    pub async fn create_plan(&self, goal: &str, now_ms: i64) -> Result<PlanId> {
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO plans (seq, goal, state, created_ms) \
+             SELECT COALESCE(MAX(seq), 0) + 1, ?, 'drafting', ? FROM plans RETURNING seq",
+        )
+        .bind(goal)
+        .bind(now_ms)
+        .fetch_one(&self.pool)
+        .await?;
+        plan_id_from_seq(seq)
+    }
+
+    pub async fn get_plan(&self, id: &PlanId) -> Result<Option<PlanRecord>> {
+        let row = sqlx::query("SELECT * FROM plans WHERE seq = ?")
+            .bind(plan_seq(id)?)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(plan_from_row).transpose()
+    }
+
+    pub async fn list_plans(&self) -> Result<Vec<PlanRecord>> {
+        let rows = sqlx::query("SELECT * FROM plans ORDER BY seq")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(plan_from_row).collect()
+    }
+
+    pub async fn set_plan_planner(&self, plan: &PlanId, task: &TaskId) -> Result<()> {
+        let n = sqlx::query("UPDATE plans SET planner_task = ? WHERE seq = ?")
+            .bind(task_seq(task)?)
+            .bind(plan_seq(plan)?)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("plan {plan}")));
+        }
+        Ok(())
+    }
+
+    /// Moves the plan to `to` if it is currently in one of `from`; otherwise
+    /// `InvalidPlanState(current)`. `decided_ms` is set for Approved / Rejected.
+    pub async fn set_plan_state(
+        &self,
+        plan: &PlanId,
+        from: &[PlanState],
+        to: PlanState,
+        now_ms: i64,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = plan_state_on(&mut tx, plan).await?;
+        if !from.contains(&current) {
+            return Err(StoreError::InvalidPlanState(current));
+        }
+        let decided = matches!(to, PlanState::Approved | PlanState::Rejected).then_some(now_ms);
+        sqlx::query(
+            "UPDATE plans SET state = ?, decided_ms = COALESCE(?, decided_ms) WHERE seq = ?",
+        )
+        .bind(to.as_str())
+        .bind(decided)
+        .bind(plan_seq(plan)?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Creates all `tasks` of a `Draft` plan in one transaction and marks the
+    /// plan `Approved`. `tasks` must already be topologically ordered: a local
+    /// `depends_on` naming an unknown or later entry (or a duplicate local id)
+    /// is `StoreError::InvalidPlan` and nothing is written. Tasks with
+    /// dependencies start `Blocked`, the others `Pending`.
+    pub async fn approve_plan(
+        &self,
+        plan: &PlanId,
+        tasks: &[PlannedTask],
+        now_ms: i64,
+    ) -> Result<Vec<(String, TaskId)>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = plan_state_on(&mut tx, plan).await?;
+        if current != PlanState::Draft {
+            return Err(StoreError::InvalidPlanState(current));
+        }
+        let mut ids: Vec<(String, TaskId)> = Vec::with_capacity(tasks.len());
+        for pt in tasks {
+            if ids.iter().any(|(l, _)| *l == pt.local_id) {
+                return Err(StoreError::InvalidPlan(format!(
+                    "duplicate task id {:?}",
+                    pt.local_id
+                )));
+            }
+            let deps = pt
+                .depends_on
+                .iter()
+                .map(|d| {
+                    ids.iter()
+                        .find(|(l, _)| l == d)
+                        .map(|(_, id)| id.clone())
+                        .ok_or_else(|| {
+                            StoreError::InvalidPlan(format!(
+                                "task {:?} depends on {d:?}, which is not an earlier task",
+                                pt.local_id
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let state = if deps.is_empty() {
+                TaskState::Pending
+            } else {
+                TaskState::Blocked
+            };
+            let id = insert_task(
+                &mut tx,
+                &pt.task,
+                Some(plan),
+                Some(&pt.local_id),
+                &deps,
+                state,
+            )
+            .await?;
+            ids.push((pt.local_id.clone(), id));
+        }
+        sqlx::query("UPDATE plans SET state = 'approved', decided_ms = ? WHERE seq = ?")
+            .bind(now_ms)
+            .bind(plan_seq(plan)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(ids)
+    }
+
+    /// Read-only view for the scheduler.
+    pub async fn snapshot(&self) -> Result<Snapshot> {
+        let mut conn = self.pool.acquire().await?;
+        snapshot_on(&mut conn).await
+    }
+
+    /// Atomically lets `pick` choose waiting tasks from a fresh snapshot and
+    /// starts them: one run per profile in `agents`, task -> `Running`. Picked
+    /// tasks that are no longer `Pending|Blocked`, or have no agents, are
+    /// skipped. Afterwards every `Blocked` task whose parents are all merged
+    /// becomes `Pending`. Everything happens in one `BEGIN IMMEDIATE`, so two
+    /// concurrent callers can never start the same task twice.
+    pub async fn claim(
+        &self,
+        pick: impl FnOnce(&Snapshot) -> Vec<TaskId>,
+    ) -> Result<Vec<RunRecord>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let snap = snapshot_on(&mut tx).await?;
+        let picked = pick(&snap);
+        let mut runs = Vec::new();
+        let mut started = BTreeSet::new();
+        for id in picked {
+            if !started.insert(id.clone()) {
+                continue;
+            }
+            let Some(row) = sqlx::query("SELECT * FROM tasks WHERE seq = ?")
+                .bind(task_seq(&id)?)
+                .fetch_optional(&mut *tx)
+                .await?
+            else {
+                continue;
+            };
+            let task = task_from_row(&row)?;
+            if !matches!(task.state, TaskState::Pending | TaskState::Blocked)
+                || task.agents.is_empty()
+            {
+                continue;
+            }
+            for profile in &task.agents {
+                runs.push(insert_run(&mut tx, &id, profile).await?);
+            }
+            sqlx::query("UPDATE tasks SET state = 'running' WHERE seq = ?")
+                .bind(task_seq(&id)?)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let merged = sqlx::query_scalar::<_, i64>("SELECT seq FROM tasks WHERE state = 'merged'")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(task_id_from_seq)
+            .collect::<Result<BTreeSet<_>>>()?;
+        let blocked = sqlx::query("SELECT * FROM tasks WHERE state = 'blocked'")
+            .fetch_all(&mut *tx)
+            .await?;
+        for row in &blocked {
+            let task = task_from_row(row)?;
+            if task.depends_on.iter().all(|d| merged.contains(d)) {
+                sqlx::query(
+                    "UPDATE tasks SET state = 'pending' WHERE seq = ? AND state = 'blocked'",
+                )
+                .bind(task_seq(&task.id)?)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(runs)
+    }
+
+    pub async fn add_note(&self, run: &RunId, text: &str, now_ms: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "INSERT INTO notes (run_id, text, created_ms) VALUES (?, ?, ?) RETURNING id",
+        )
+        .bind(run.as_str())
+        .bind(text)
+        .bind(now_ms)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn undelivered_notes(&self, run: &RunId) -> Result<Vec<(i64, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, text FROM notes WHERE run_id = ? AND delivered_ms IS NULL ORDER BY id",
+        )
+        .bind(run.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("id")?, r.try_get("text")?)))
+            .collect()
+    }
+
+    pub async fn mark_note_delivered(&self, id: i64, now_ms: i64) -> Result<()> {
+        let n = sqlx::query("UPDATE notes SET delivered_ms = ? WHERE id = ?")
+            .bind(now_ms)
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("note {id}")));
+        }
+        Ok(())
     }
 }

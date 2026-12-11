@@ -1,7 +1,7 @@
-use herd_core::ids::{ProfileId, RunId, TaskId};
+use herd_core::ids::{PlanId, ProfileId, RunId, TaskId};
 use herd_core::request::{Ask, ProfileStatus, RequestKind, RequestState};
-use herd_core::state::{FailureKind, RunState, TaskState};
-use herd_store::{Store, StoreError};
+use herd_core::state::{FailureKind, PlanState, RunState, TaskKind, TaskState};
+use herd_store::{NewTask, PlannedTask, Store, StoreError};
 use tempfile::TempDir;
 
 async fn open_tmp() -> (TempDir, Store) {
@@ -452,4 +452,330 @@ async fn task_pick_and_merge() {
         s.get_task(&t).await.unwrap().unwrap().state,
         TaskState::Merged
     );
+}
+
+fn new_task(title: &str, agents: &[&str]) -> NewTask {
+    NewTask {
+        title: title.into(),
+        prompt: format!("do {title}"),
+        scope: vec![],
+        agents: agents.iter().map(|a| pid(a)).collect(),
+        verify: None,
+        allow_overlap: false,
+        kind: TaskKind::Work,
+    }
+}
+
+fn planned(local: &str, deps: &[&str]) -> PlannedTask {
+    PlannedTask {
+        local_id: local.into(),
+        task: new_task(local, &["a"]),
+        depends_on: deps.iter().map(|d| d.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn plan_lifecycle() {
+    let (_d, s) = open_tmp().await;
+    let p = s.create_plan("add export", 10).await.unwrap();
+    assert_eq!(p.as_str(), "plan-1");
+    let rec = s.get_plan(&p).await.unwrap().unwrap();
+    assert_eq!(rec.state, PlanState::Drafting);
+    assert_eq!(rec.goal, "add export");
+    assert_eq!(rec.planner_task, None);
+    assert_eq!(rec.decided_ms, None);
+    s.set_plan_state(&p, &[PlanState::Drafting], PlanState::Draft, 20)
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.set_plan_state(&p, &[PlanState::Drafting], PlanState::Draft, 30)
+            .await,
+        Err(StoreError::InvalidPlanState(PlanState::Draft))
+    ));
+    assert_eq!(s.get_plan(&p).await.unwrap().unwrap().decided_ms, None);
+    s.set_plan_state(&p, &[PlanState::Draft], PlanState::Rejected, 40)
+        .await
+        .unwrap();
+    let rec = s.get_plan(&p).await.unwrap().unwrap();
+    assert_eq!(rec.state, PlanState::Rejected);
+    assert_eq!(rec.decided_ms, Some(40));
+    let t = s
+        .create_task_queued(&new_task("planner", &[]), None)
+        .await
+        .unwrap();
+    s.set_plan_planner(&p, &t).await.unwrap();
+    assert_eq!(s.get_plan(&p).await.unwrap().unwrap().planner_task, Some(t));
+    assert_eq!(s.list_plans().await.unwrap().len(), 1);
+    assert!(s.get_plan(&PlanId::from_seq(9)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn approve_plan_maps_dependencies() {
+    let (_d, s) = open_tmp().await;
+    let p = s.create_plan("g", 1).await.unwrap();
+    s.set_plan_state(&p, &[PlanState::Drafting], PlanState::Draft, 2)
+        .await
+        .unwrap();
+    let tasks = [planned("a", &[]), planned("b", &["a"]), planned("c", &[])];
+    let ids = s.approve_plan(&p, &tasks, 5).await.unwrap();
+    let want: Vec<(String, TaskId)> = vec![
+        ("a".into(), TaskId::from_seq(1)),
+        ("b".into(), TaskId::from_seq(2)),
+        ("c".into(), TaskId::from_seq(3)),
+    ];
+    assert_eq!(ids, want);
+    let t2 = s.get_task(&TaskId::from_seq(2)).await.unwrap().unwrap();
+    assert_eq!(t2.depends_on, vec![TaskId::from_seq(1)]);
+    assert_eq!(t2.state, TaskState::Blocked);
+    assert_eq!(t2.plan, Some(p.clone()));
+    assert_eq!(t2.plan_task.as_deref(), Some("b"));
+    assert_eq!(t2.agents, vec![pid("a")]);
+    for n in [1, 3] {
+        let t = s.get_task(&TaskId::from_seq(n)).await.unwrap().unwrap();
+        assert_eq!(t.state, TaskState::Pending);
+        assert!(t.depends_on.is_empty());
+    }
+    let rec = s.get_plan(&p).await.unwrap().unwrap();
+    assert_eq!(rec.state, PlanState::Approved);
+    assert_eq!(rec.decided_ms, Some(5));
+    assert!(matches!(
+        s.approve_plan(&p, &tasks, 6).await,
+        Err(StoreError::InvalidPlanState(PlanState::Approved))
+    ));
+    assert_eq!(s.list_tasks().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn approve_plan_rejects_forward_or_unknown_dependency() {
+    let (_d, s) = open_tmp().await;
+    let p = s.create_plan("g", 1).await.unwrap();
+    s.set_plan_state(&p, &[PlanState::Drafting], PlanState::Draft, 2)
+        .await
+        .unwrap();
+    let r = s
+        .approve_plan(&p, &[planned("b", &["a"]), planned("a", &[])], 5)
+        .await;
+    assert!(matches!(r, Err(StoreError::InvalidPlan(_))), "{r:?}");
+    assert!(s.list_tasks().await.unwrap().is_empty());
+    assert_eq!(
+        s.get_plan(&p).await.unwrap().unwrap().state,
+        PlanState::Draft
+    );
+}
+
+#[tokio::test]
+async fn approve_plan_requires_draft() {
+    let (_d, s) = open_tmp().await;
+    let p = s.create_plan("g", 1).await.unwrap();
+    assert!(matches!(
+        s.approve_plan(&p, &[planned("a", &[])], 5).await,
+        Err(StoreError::InvalidPlanState(PlanState::Drafting))
+    ));
+}
+
+#[tokio::test]
+async fn queued_task_has_no_runs() {
+    let (_d, s) = open_tmp().await;
+    let mut nt = new_task("t", &["a", "b"]);
+    nt.verify = Some(vec!["cargo test".into()]);
+    nt.allow_overlap = true;
+    let t = s.create_task_queued(&nt, None).await.unwrap();
+    let rec = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!(rec.state, TaskState::Pending);
+    assert!(s.list_runs(Some(&t)).await.unwrap().is_empty());
+    assert_eq!(rec.agents, vec![pid("a"), pid("b")]);
+    assert_eq!(rec.verify, Some(vec!["cargo test".to_string()]));
+    assert!(rec.allow_overlap);
+    assert_eq!(rec.kind, TaskKind::Work);
+    assert_eq!(rec.plan, None);
+}
+
+#[tokio::test]
+async fn create_task_keeps_legacy_defaults() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("x", "y", &[]).await.unwrap();
+    let rec = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!(rec.kind, TaskKind::Work);
+    assert!(rec.agents.is_empty() && rec.depends_on.is_empty());
+    assert_eq!(rec.verify, None);
+    assert!(!rec.allow_overlap);
+}
+
+#[tokio::test]
+async fn claim_creates_runs_once() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a", "b"]), None)
+        .await
+        .unwrap();
+    let pick = |t: TaskId| {
+        move |snap: &herd_store::Snapshot| {
+            assert!(snap.waiting.iter().any(|w| w.id == t) || !snap.active.is_empty());
+            vec![t.clone()]
+        }
+    };
+    let (r1, r2) = tokio::join!(s.claim(pick(t.clone())), s.claim(pick(t.clone())));
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(r1.len() + r2.len(), 2);
+    let runs = s.list_runs(Some(&t)).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|r| r.state == RunState::Starting));
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Running
+    );
+}
+
+#[tokio::test]
+async fn claim_unblocks_when_parent_merged() {
+    let (_d, s) = open_tmp().await;
+    let p = s.create_plan("g", 1).await.unwrap();
+    s.set_plan_state(&p, &[PlanState::Drafting], PlanState::Draft, 2)
+        .await
+        .unwrap();
+    s.approve_plan(&p, &[planned("a", &[]), planned("b", &["a"])], 3)
+        .await
+        .unwrap();
+    let a = TaskId::from_seq(1);
+    let b = TaskId::from_seq(2);
+    // Parent not merged: nothing changes.
+    assert!(s.claim(|_| vec![]).await.unwrap().is_empty());
+    assert_eq!(
+        s.get_task(&b).await.unwrap().unwrap().state,
+        TaskState::Blocked
+    );
+    let r = s.create_run(&a, &pid("a")).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Running).await.unwrap();
+    s.set_run_state(
+        &r.id,
+        &RunState::Done {
+            verify_passed: None,
+        },
+    )
+    .await
+    .unwrap();
+    s.set_task_picked(&a, Some(&r.id)).await.unwrap();
+    s.set_task_merged(&a).await.unwrap();
+    let mut seen_merged = false;
+    let runs = s
+        .claim(|snap| {
+            seen_merged = snap.merged.contains(&a);
+            vec![]
+        })
+        .await
+        .unwrap();
+    assert!(runs.is_empty());
+    assert!(seen_merged);
+    assert_eq!(
+        s.get_task(&b).await.unwrap().unwrap().state,
+        TaskState::Pending
+    );
+}
+
+#[tokio::test]
+async fn claim_skips_task_no_longer_waiting() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a"]), None)
+        .await
+        .unwrap();
+    let r = s.create_run(&t, &pid("a")).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Running).await.unwrap();
+    let runs = s.claim(|_| vec![t.clone()]).await.unwrap();
+    assert!(runs.is_empty());
+    assert_eq!(s.list_runs(Some(&t)).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn snapshot_reports_waiting_active_statuses() {
+    let (_d, s) = open_tmp().await;
+    let t1 = s
+        .create_task_queued(&new_task("one", &["a"]), None)
+        .await
+        .unwrap();
+    let t2 = s
+        .create_task_queued(&new_task("two", &["a"]), None)
+        .await
+        .unwrap();
+    s.claim(|_| vec![t1.clone()]).await.unwrap();
+    s.set_profile_status(&pid("a"), &ProfileStatus::NeedsLogin, "why", 1)
+        .await
+        .unwrap();
+    let snap = s.snapshot().await.unwrap();
+    assert_eq!(snap.waiting.len(), 1);
+    assert_eq!(snap.waiting[0].id, t2);
+    assert_eq!(snap.active.len(), 1);
+    assert_eq!(snap.active[0].0.task, t1);
+    assert_eq!(snap.active[0].1.id, t1);
+    assert!(snap.merged.is_empty());
+    assert_eq!(snap.statuses.len(), 1);
+    assert_eq!(
+        snap.statuses[&pid("a")],
+        (ProfileStatus::NeedsLogin, "why".to_string())
+    );
+}
+
+#[tokio::test]
+async fn notes_roundtrip() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("x", "y", &[]).await.unwrap();
+    let r = s.create_run(&t, &pid("a")).await.unwrap();
+    let n1 = s.add_note(&r.id, "first", 1).await.unwrap();
+    let n2 = s.add_note(&r.id, "second", 2).await.unwrap();
+    assert!(n2 > n1);
+    assert_eq!(
+        s.undelivered_notes(&r.id).await.unwrap(),
+        vec![(n1, "first".to_string()), (n2, "second".to_string())]
+    );
+    s.mark_note_delivered(n1, 3).await.unwrap();
+    assert_eq!(
+        s.undelivered_notes(&r.id).await.unwrap(),
+        vec![(n2, "second".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn migration_upgrades_m1_database() {
+    let d = tempfile::tempdir().unwrap();
+    let mdir = d.path().join("m1");
+    std::fs::create_dir(&mdir).unwrap();
+    for (name, sql) in [
+        ("0001_init.sql", include_str!("../migrations/0001_init.sql")),
+        (
+            "0002_boot_id.sql",
+            include_str!("../migrations/0002_boot_id.sql"),
+        ),
+        (
+            "0003_requests.sql",
+            include_str!("../migrations/0003_requests.sql"),
+        ),
+    ] {
+        std::fs::write(mdir.join(name), sql).unwrap();
+    }
+    let db = d.path().join("herd.db");
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::migrate::Migrator::new(mdir.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks (seq, title, prompt, scope, state, created_ms) \
+             VALUES (1, 'old', 'p', '[]', 'ready', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    let s = Store::open(&db).await.unwrap();
+    let t = s.get_task(&TaskId::from_seq(1)).await.unwrap().unwrap();
+    assert_eq!(t.kind, TaskKind::Work);
+    assert!(t.agents.is_empty() && t.depends_on.is_empty());
+    assert_eq!(t.state, TaskState::Ready);
 }
