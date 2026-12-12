@@ -1,0 +1,265 @@
+//! Rendering of `App`. Agent text is sanitised again here so no control
+//! character can reach the terminal even if a caller forgot to.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+
+use super::app::{App, Detail, Input, Pane};
+use crate::inbox::sanitise;
+
+const HELP: &str = "Tab pane  j/k move  l log  d diff  Enter open  y approve  n deny  a answer  A answer all  r refresh  Esc close  q quit";
+
+fn block(title: &str, focused: bool) -> Block<'static> {
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .title(sanitise(title));
+    if focused {
+        b.border_style(Style::default().add_modifier(Modifier::BOLD))
+    } else {
+        b
+    }
+}
+
+fn table(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    header: &[&str],
+    rows: Vec<Vec<String>>,
+    widths: Vec<Constraint>,
+    (focused, selected): (bool, usize),
+) {
+    let header = Row::new(header.iter().map(|h| Cell::from(h.to_string())))
+        .style(Style::default().add_modifier(Modifier::UNDERLINED));
+    let empty = rows.is_empty();
+    let rows: Vec<Row> = rows
+        .into_iter()
+        .map(|r| {
+            Row::new(
+                r.iter()
+                    .map(|c| Cell::from(sanitise(c)))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let t = Table::new(rows, widths)
+        .header(header)
+        .block(block(title, focused))
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    let mut state = TableState::default();
+    if !empty {
+        state.select(Some(selected));
+    }
+    frame.render_stateful_widget(t, area, &mut state);
+}
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let [top, body, bottom] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let plan = match app.snapshot.view.plans.last() {
+        Some([id, state, goal]) => format!("{id} {state} {goal}"),
+        None => "no plan".to_string(),
+    };
+    frame.render_widget(Paragraph::new(sanitise(&plan)), top);
+
+    let (tables, detail) = if app.detail == Detail::None {
+        (body, None)
+    } else {
+        let [a, b] =
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(body);
+        (a, Some(b))
+    };
+    let [tasks_a, runs_a, reqs_a] = Layout::vertical([
+        Constraint::Percentage(34),
+        Constraint::Percentage(33),
+        Constraint::Percentage(33),
+    ])
+    .areas(tables);
+
+    let v = &app.snapshot.view;
+    table(
+        frame,
+        tasks_a,
+        "Tasks",
+        &["TASK", "STATE", "TITLE", "NOTE"],
+        v.tasks
+            .iter()
+            .map(|t| {
+                vec![
+                    t.id.to_string(),
+                    t.state.clone(),
+                    t.title.clone(),
+                    t.note.clone(),
+                ]
+            })
+            .collect(),
+        vec![
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
+        ],
+        (app.pane == Pane::Tasks, app.task_index()),
+    );
+    table(
+        frame,
+        runs_a,
+        "Runs",
+        &["RUN", "PROFILE", "STATE", "ELAPSED", "NOTE"],
+        app.visible_runs()
+            .iter()
+            .map(|r| {
+                vec![
+                    r.id.to_string(),
+                    r.profile.clone(),
+                    r.state.clone(),
+                    r.elapsed.clone(),
+                    r.note.clone(),
+                ]
+            })
+            .collect(),
+        vec![
+            Constraint::Length(22),
+            Constraint::Length(12),
+            Constraint::Length(12),
+            Constraint::Length(8),
+            Constraint::Fill(1),
+        ],
+        (app.pane == Pane::Runs, app.run_index()),
+    );
+    table(
+        frame,
+        reqs_a,
+        "Requests",
+        &["REQUEST"],
+        v_requests(app),
+        vec![Constraint::Fill(1)],
+        (app.pane == Pane::Requests, app.request_index()),
+    );
+
+    if let Some(area) = detail {
+        let title = match &app.detail {
+            Detail::Log(r) => format!("Log {r}"),
+            Detail::Diff(r) => format!("Diff {r}"),
+            Detail::Request(id) => format!("Request #{id}"),
+            Detail::None => String::new(),
+        };
+        let lines: Vec<Line> = app
+            .detail_lines
+            .iter()
+            .map(|l| Line::from(sanitise(l)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
+    }
+
+    let bar = match &app.input {
+        Input::ConfirmApprove(id) => format!("approve #{id}? [y/N]"),
+        Input::Deny { id, reason } => format!("deny #{id}? reason (Enter = none): {reason}"),
+        Input::Answer { id, text, all } => {
+            let scope = if *all { " (all)" } else { "" };
+            format!("answer #{id}{scope}: {text}")
+        }
+        Input::None if !app.status.is_empty() => app.status.clone(),
+        Input::None => HELP.to_string(),
+    };
+    frame.render_widget(Paragraph::new(sanitise(&bar)), bottom);
+}
+
+fn v_requests(app: &App) -> Vec<Vec<String>> {
+    app.snapshot
+        .requests
+        .iter()
+        .map(|r| vec![r.line.clone()])
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::{RunRow, StatusView, TaskRow};
+    use crate::tui::snapshot::{RequestLine, Snapshot};
+    use herd_core::ids::{RunId, TaskId};
+    use herd_core::request::RequestKind;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn app_with_title(title: &str) -> App {
+        App::new(Snapshot {
+            view: StatusView {
+                plans: vec![["plan-1".into(), "approved".into(), "goal".into()]],
+                tasks: vec![TaskRow {
+                    id: TaskId::from_seq(3),
+                    state: "running".into(),
+                    title: title.into(),
+                    note: String::new(),
+                }],
+                runs: vec![RunRow {
+                    id: RunId::parse("task-3-claude").unwrap(),
+                    task: TaskId::from_seq(3),
+                    profile: "claude".into(),
+                    state: "running".into(),
+                    elapsed: "1m".into(),
+                    note: String::new(),
+                }],
+            },
+            requests: vec![RequestLine {
+                id: 7,
+                run: RunId::parse("task-3-claude").unwrap(),
+                kind: RequestKind::Command,
+                line: "#7 COMMAND cargo test".into(),
+            }],
+        })
+    }
+
+    fn draw(app: &App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(f, app)).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn render_shows_tables() {
+        let s = draw(&app_with_title("hello"), 120, 40);
+        for want in ["TASK", "RUN", "task-3", "#7", "hello"] {
+            assert!(s.contains(want), "missing {want}");
+        }
+    }
+
+    #[test]
+    fn render_confirm_bar() {
+        let mut a = app_with_title("hello");
+        a.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(draw(&a, 120, 40).contains("approve #7? [y/N]"));
+    }
+
+    #[test]
+    fn render_sanitises_agent_text() {
+        let s = draw(&app_with_title("evil\x1b[2J"), 120, 40);
+        assert!(!s.contains('\x1b'));
+        assert!(s.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn render_small_terminal_does_not_panic() {
+        let mut a = app_with_title("hello");
+        a.detail = Detail::Log(RunId::parse("task-3-claude").unwrap());
+        a.detail_lines = vec!["x".into()];
+        draw(&a, 20, 5);
+        draw(&a, 1, 1);
+        draw(&a, 0, 0);
+    }
+}
