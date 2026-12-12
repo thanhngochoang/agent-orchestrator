@@ -471,6 +471,7 @@ fn pr_setup(env: TestEnv) -> (TestEnv, Gh) {
     std::fs::write(
         &gh,
         "#!/bin/sh\nprintf '%s\\037' \"$@\" >> \"$FAKE_GH_DIR/calls.log\"\nprintf '\\036' >> \"$FAKE_GH_DIR/calls.log\"\n\
+         if [ -e \"$FAKE_GH_DIR/stop\" ]; then kill -STOP $$; fi\n\
          case \"$2\" in view) cat \"$FAKE_GH_DIR/view.json\";; \
          list) cat \"$FAKE_GH_DIR/list.txt\" 2>/dev/null;; \
          create) if [ -e \"$FAKE_GH_DIR/create_fails\" ]; then echo 'already exists' >&2; exit 1; fi; echo \"$FAKE_GH_URL\";; \
@@ -869,4 +870,61 @@ async fn pick_other_run_notes_open_pr() {
             "note: pull request {PR_URL} is still open;"
         )));
     assert_eq!(task(&env).await.pr_url, None);
+}
+
+#[tokio::test]
+async fn pr_merged_missing_worktree_and_branch_finishes_quietly() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    env.git_stdout(&["merge", "--ff-only", "herd/task-1/p"]);
+    let oid = env.git_stdout(&["rev-parse", "refs/heads/main"]);
+    let wt = worktree(&env);
+    env.git_stdout(&["worktree", "remove", "--force", wt.to_str().unwrap()]);
+    env.git_stdout(&["branch", "-D", "herd/task-1/p"]);
+    gh.set_view(&format!(
+        "{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"{oid}\"}}}}"
+    ));
+    let out = herd_gh(&env, &gh, ["merge", "task-1"]).assert().success();
+    let out = out.get_output();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(!stdout.contains("warning"), "{stdout}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(!branch_exists(&env, "herd/task-1/p"));
+    assert!(!env.git_stdout(&["worktree", "list"]).contains("task-1-p"));
+}
+
+#[tokio::test]
+async fn gh_waiting_for_terminal_is_stopped() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    std::fs::write(gh.dir.join("stop"), "").unwrap();
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(contains("needs terminal input; run it yourself"));
+    assert_eq!(task(&env).await.pr_url, None);
+}
+
+#[tokio::test]
+async fn git_timeout_from_herd_toml_applies() {
+    let head = format!("{VERIFY_TRUE}[git]\ntimeout = \"1s\"\n");
+    let env = picked(&head, "echo hi > a.txt").await;
+    // Checking a.txt out in the main tree hangs.
+    env.git_stdout(&["config", "filter.slow.smudge", "sleep 30"]);
+    std::fs::create_dir_all(env.repo.join(".git/info")).unwrap();
+    std::fs::write(env.repo.join(".git/info/attributes"), "*.txt filter=slow\n").unwrap();
+    let start = std::time::Instant::now();
+    env.herd(["merge", "task-1", "--yes"])
+        .timeout(std::time::Duration::from_secs(25))
+        .assert()
+        .failure()
+        .stderr(contains("timed out after 1 s"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(task(&env).await.state, TaskState::Picked);
 }

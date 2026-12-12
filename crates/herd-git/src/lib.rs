@@ -23,13 +23,66 @@ pub enum GitError {
     /// herd refused to touch the repository (e.g. uncommitted changes).
     #[error("{0}")]
     Refused(String),
-    #[error("git {args} timed out after {secs} s")]
-    Timeout { args: String, secs: u64 },
+    /// `left_behind`: the git dir's `index.lock`, when the killed git left
+    /// it (herd never deletes it).
+    #[error("git {args} timed out after {secs} s{}", lock_note(.left_behind.as_deref()))]
+    Timeout {
+        args: String,
+        secs: u64,
+        left_behind: Option<PathBuf>,
+    },
+    /// git (or a child such as ssh) stopped trying to read the terminal.
+    #[error(
+        "git {args} needs terminal input (an ssh passphrase or host key prompt?); \
+         add the key to ssh-agent or run the command yourself"
+    )]
+    NeedsTerminal { args: String },
+    /// herd's own operation failed half-way and could not be undone; the
+    /// message says how to recover.
+    #[error("{0}")]
+    Stuck(String),
     #[error("failed to run git: {0}")]
     Io(#[from] std::io::Error),
 }
 
 pub mod proc;
+
+/// The suffix of a timeout error naming a lock file the killed git left.
+fn lock_note(left_behind: Option<&Path>) -> String {
+    match left_behind {
+        Some(p) => format!(
+            "; git left {} behind: remove it once no git process is running, then check git status",
+            p.display()
+        ),
+        None => String::new(),
+    }
+}
+
+/// The git dir a command on `dir` (or on `tree`) uses, found without running
+/// git: the run tree's git dir, else `dir/.git` (a directory, or a file
+/// `gitdir: <path>`).
+fn git_dir_of(dir: &Path, tree: Option<&RunTree>) -> Option<PathBuf> {
+    if let Some(t) = tree {
+        return Some(t.git_dir.clone());
+    }
+    let dot = dir.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let target = PathBuf::from(text.strip_prefix("gitdir:")?.trim());
+    Some(if target.is_absolute() {
+        target
+    } else {
+        dir.join(target)
+    })
+}
+
+/// The `index.lock` a killed git left in the git dir of `dir`/`tree`, if any.
+fn stale_index_lock(dir: &Path, tree: Option<&RunTree>) -> Option<PathBuf> {
+    let lock = git_dir_of(dir, tree)?.join("index.lock");
+    lock.exists().then_some(lock)
+}
 
 static COMMAND_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(300_000);
@@ -132,9 +185,13 @@ fn git_cmd(dir: &Path, tree: Option<&RunTree>, args: &[&str]) -> Result<Out, Git
     let timeout = command_timeout();
     let out = proc::output_with_timeout(&mut cmd, timeout).map_err(|e| match e {
         proc::RunError::Io(e) => GitError::Io(e),
+        proc::RunError::NeedsTerminal => GitError::NeedsTerminal {
+            args: args.join(" "),
+        },
         proc::RunError::TimedOut => GitError::Timeout {
             args: args.join(" "),
             secs: timeout.as_secs(),
+            left_behind: stale_index_lock(dir, tree),
         },
     })?;
     Ok(Out {
@@ -525,7 +582,11 @@ pub fn rebase(t: &RunTree, onto: &str) -> Result<RebaseOutcome, GitError> {
             "--quiet",
             onto,
         ],
-    )?;
+    );
+    let o = match o {
+        Ok(o) => o,
+        Err(e) => return Err(abort_after_failed_rebase(t, e)),
+    };
     if o.ok {
         return Ok(RebaseOutcome::Done);
     }
@@ -560,6 +621,29 @@ pub fn rebase(t: &RunTree, onto: &str) -> Result<RebaseOutcome, GitError> {
         });
     }
     Ok(RebaseOutcome::Conflict(files))
+}
+
+/// The rebase command itself failed (timed out, needed a terminal, could not
+/// run): abort a rebase it left in progress so the worktree is back on its
+/// branch, and return the original error; if that fails too, say how to
+/// recover by hand.
+fn abort_after_failed_rebase(t: &RunTree, err: GitError) -> GitError {
+    if !rebase_in_progress(t) {
+        return err;
+    }
+    let aborted = run_in_nohooks(t, &["rebase", "--abort"]).and_then(ok_or_err);
+    if aborted.is_ok() && !rebase_in_progress(t) {
+        return err;
+    }
+    let what = match &err {
+        GitError::Timeout { .. } => "git rebase timed out".to_string(),
+        other => format!("git rebase failed ({other})"),
+    };
+    GitError::Stuck(format!(
+        "{what} and could not be aborted; run: git -C {} rebase --abort{}",
+        t.path.display(),
+        lock_note(stale_index_lock(&t.path, Some(t)).as_deref())
+    ))
 }
 
 /// Full commit id at the tip of local branch `branch`.
@@ -750,4 +834,60 @@ pub fn push_branch(repo: &Path, remote: &str, branch: &str) -> Result<(), GitErr
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_names_a_fake_index_lock() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".git")).unwrap();
+        let none = GitError::Timeout {
+            args: "status".into(),
+            secs: 1,
+            left_behind: stale_index_lock(d.path(), None),
+        };
+        assert_eq!(none.to_string(), "git status timed out after 1 s");
+        let lock = d.path().join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let err = GitError::Timeout {
+            args: "status".into(),
+            secs: 1,
+            left_behind: stale_index_lock(d.path(), None),
+        };
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "git status timed out after 1 s; git left {} behind: remove it once no git \
+                 process is running, then check git status",
+                lock.display()
+            )
+        );
+        assert!(lock.exists());
+    }
+
+    #[test]
+    fn stale_lock_found_through_gitdir_file_and_run_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real-git");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("index.lock"), "").unwrap();
+        let wt = d.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
+        assert_eq!(stale_index_lock(&wt, None), Some(real.join("index.lock")));
+        let t = RunTree {
+            path: d.path().join("elsewhere"),
+            git_dir: real.clone(),
+            branch: "b".into(),
+        };
+        assert_eq!(
+            stale_index_lock(&t.path, Some(&t)),
+            Some(real.join("index.lock"))
+        );
+        std::fs::remove_file(real.join("index.lock")).unwrap();
+        assert_eq!(stale_index_lock(&wt, None), None);
+    }
 }

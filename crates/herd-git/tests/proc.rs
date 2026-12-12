@@ -83,3 +83,53 @@ fn detached_descendant_does_not_hang_timeout() {
     assert!(matches!(r, Err(RunError::TimedOut)));
     assert!(start.elapsed() < Duration::from_secs(3));
 }
+
+#[test]
+fn signalled_child_reports_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut c = Command::new("sh");
+    c.args(["-c", "kill -TERM $$"]);
+    let o = output_with_timeout(&mut c, Duration::from_secs(5)).unwrap();
+    assert_eq!(o.status.signal(), Some(libc::SIGTERM));
+    assert_eq!(o.status.code(), None);
+}
+
+#[test]
+fn stopped_child_needs_terminal() {
+    let mut c = Command::new("sh");
+    c.args(["-c", "kill -STOP $$"]);
+    let start = Instant::now();
+    let r = output_with_timeout(&mut c, Duration::from_secs(30));
+    assert!(matches!(r, Err(RunError::NeedsTerminal)), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+/// Like ssh under git: a grandchild stops while its parent waits for it.
+#[test]
+fn stopped_descendant_needs_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("pid");
+    let mut c = Command::new("sh");
+    c.args([
+        "-c",
+        &format!(
+            "sh -c 'echo $$ > {}; kill -STOP $$'; echo resumed",
+            pidfile.display()
+        ),
+    ]);
+    let start = Instant::now();
+    let r = output_with_timeout(&mut c, Duration::from_secs(30));
+    assert!(matches!(r, Err(RunError::NeedsTerminal)), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // SAFETY: signal 0 only checks existence.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "stopped child {pid} still alive");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

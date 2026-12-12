@@ -207,6 +207,10 @@ fn gh(repo: &std::path::Path, args: &[&str]) -> Result<std::process::Output> {
             sanitise(&args.join(" ")),
             timeout.as_secs()
         ),
+        herd_git::proc::RunError::NeedsTerminal => anyhow!(
+            "gh {} needs terminal input; run it yourself",
+            sanitise(&args.join(" "))
+        ),
         herd_git::proc::RunError::Io(e) => anyhow!(
             "cannot run gh: {}; install GitHub CLI or use another merge.strategy",
             sanitise(&e.to_string())
@@ -577,7 +581,18 @@ async fn finish_recorded(
     out: String,
 ) -> Result<String> {
     let main = cfg.project.main_branch.as_str();
-    let unmerged = herd_git::branch_head(&paths.repo, branch)
+    let head = herd_git::branch_head(&paths.repo, branch);
+    if !wt.exists() && matches!(head, Err(herd_git::GitError::UnknownRev(_))) {
+        // Worktree and branch are both gone: nothing to keep or delete.
+        herd_git::remove_worktree(&paths.repo, wt, None).unwrap_or_else(|e| {
+            eprintln!(
+                "warning: cannot prune worktrees: {}",
+                sanitise(&e.to_string())
+            )
+        });
+        return start_waiting(paths, store, out).await;
+    }
+    let unmerged = head
         .and_then(|h| herd_git::is_ancestor(&paths.repo, &h, main))
         .map(|a| !a);
     let kept_reason = if wt.exists() {
