@@ -41,7 +41,6 @@ use herd_approvals::Policy;
 use herd_core::config::{HerdConfig, ProfileKind, VerifyConfig};
 use herd_core::env::agent_env;
 use herd_core::ids::{PlanId, RunId};
-use herd_core::request::ProfileStatus;
 use herd_core::state::{FailureKind, RunState, TaskKind};
 use herd_git::Worktree;
 use herd_store::{RunRecord, Store, TaskRecord};
@@ -237,14 +236,7 @@ async fn run_to_end(
                 FailureKind::Unknown
             };
             if let Some(u) = unavailable
-                && let Err(e2) = store
-                    .set_profile_status(
-                        &rec.profile,
-                        &ProfileStatus::Unavailable,
-                        &u.0,
-                        crate::lifecycle::now_ms(),
-                    )
-                    .await
+                && let Err(e2) = crate::check::mark_unavailable(store, &rec.profile, &u.0).await
             {
                 log.line(format_args!("cannot mark profile unavailable: {e2}"));
             }

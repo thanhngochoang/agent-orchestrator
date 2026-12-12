@@ -287,6 +287,24 @@ impl std::fmt::Display for ProfileUnavailable {
 
 impl std::error::Error for ProfileUnavailable {}
 
+/// Records `Unavailable` (with `reason`) only when the profile's current status is usable
+/// now (`Ok`, an expired `Cooldown`) or already `Unavailable`. `NeedsLogin`,
+/// `UnsafeAutoApprove` and an active `Cooldown` are kept: only a probe or login clears them.
+pub(crate) async fn mark_unavailable(
+    store: &herd_store::Store,
+    id: &ProfileId,
+    reason: &str,
+) -> Result<()> {
+    let now = crate::lifecycle::now_ms();
+    let (cur, _) = store.get_profile_status(id).await?;
+    if cur.usable(now) || cur == ProfileStatus::Unavailable {
+        store
+            .set_profile_status(id, &ProfileStatus::Unavailable, reason, now)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Run the check for one profile (or all); returns the table and whether every
 /// profile passed (static checks ok, and approval `verified` or `skipped`).
 ///
@@ -325,14 +343,7 @@ pub async fn check_command(
         }
         if let Some(store) = &store {
             if let Some(reason) = unavailable_reason(&s) {
-                store
-                    .set_profile_status(
-                        &pid,
-                        &ProfileStatus::Unavailable,
-                        &reason,
-                        crate::lifecycle::now_ms(),
-                    )
-                    .await?;
+                mark_unavailable(store, &pid, &reason).await?;
             } else if store.get_profile_status(&pid).await?.0 == ProfileStatus::Unavailable {
                 store
                     .set_profile_status(&pid, &ProfileStatus::Ok, "", crate::lifecycle::now_ms())

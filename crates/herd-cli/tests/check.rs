@@ -662,3 +662,26 @@ async fn run_fails_when_binary_missing_and_profile_recovers() {
         .assert()
         .success();
 }
+
+#[tokio::test]
+async fn unsafe_status_survives_missing_binary() {
+    use herd_core::request::ProfileStatus;
+    let env = TestEnv::with_fake_claude("p", "", "");
+    env.store()
+        .await
+        .set_profile_status(&pid("p"), &ProfileStatus::UnsafeAutoApprove, "probe", 0)
+        .await
+        .unwrap();
+    let bin = env.root().join("fake-claude");
+    let moved = env.root().join("fake-claude.away");
+    std::fs::rename(&bin, &moved).unwrap();
+    env.herd(["profile", "check", "--no-probe", "p"])
+        .assert()
+        .code(1);
+    assert_eq!(status_of(&env, "p").await, ProfileStatus::UnsafeAutoApprove);
+    std::fs::rename(&moved, &bin).unwrap();
+    env.herd(["profile", "check", "--no-probe", "p"])
+        .assert()
+        .success();
+    assert_eq!(status_of(&env, "p").await, ProfileStatus::UnsafeAutoApprove);
+}

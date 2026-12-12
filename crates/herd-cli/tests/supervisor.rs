@@ -184,6 +184,27 @@ async fn missing_agent_binary_fails_cleanly() {
 }
 
 #[tokio::test]
+async fn needs_login_status_survives_unavailable_run() {
+    use herd_core::request::ProfileStatus;
+    let env = TestEnv::with_config(
+        "[profiles.c]\nkind = \"codex\"\nhome = \"/nonexistent\"\nbinary = \"/nonexistent/codex\"\n",
+    );
+    let store = env.store().await;
+    store
+        .set_profile_status(&common::pid("c"), &ProfileStatus::NeedsLogin, "expired", 0)
+        .await
+        .unwrap();
+    let run = env.new_run("c").await;
+    spawn(&env, &run);
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, RunState::Failed(FailureKind::ProfileUnavailable));
+    assert_eq!(
+        store.get_profile_status(&common::pid("c")).await.unwrap().0,
+        ProfileStatus::NeedsLogin
+    );
+}
+
+#[tokio::test]
 async fn missing_profile_fails_cleanly() {
     let env = TestEnv::with_exec_profile("e", &["true"]);
     let run = env.new_run("gone").await;
