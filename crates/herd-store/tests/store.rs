@@ -1052,3 +1052,19 @@ async fn reassign_refused_by_pick() {
         TaskState::Ready
     );
 }
+
+#[tokio::test]
+async fn task_pr_url_roundtrip() {
+    let (_d, s) = open_tmp().await;
+    let (t, _run) = running_run(&s, "a").await;
+    assert_eq!(s.get_task(&t).await.unwrap().unwrap().pr_url, None);
+    s.set_task_pr_url(&t, Some("https://example.invalid/pr/1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().pr_url.as_deref(),
+        Some("https://example.invalid/pr/1")
+    );
+    s.set_task_pr_url(&t, None).await.unwrap();
+    assert_eq!(s.get_task(&t).await.unwrap().unwrap().pr_url, None);
+}

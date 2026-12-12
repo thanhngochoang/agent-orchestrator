@@ -86,33 +86,16 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     }
     let cfg = crate::dispatch::load_config(paths)?;
     if cfg.merge.strategy == MergeStrategy::Pr {
-        bail!(
-            "merge strategy \"{}\" is not implemented yet",
-            strategy_name(cfg.merge.strategy)
-        );
+        return merge_pr(paths, &store, &cfg, &rec, confirm).await;
     }
     // Fail fast: a run that cannot ask must not rebase or verify first.
     if confirm == Confirm::Refuse {
         bail!(NO_CONFIRMATION);
     }
 
-    let run_id = rec
-        .picked_run
-        .clone()
-        .ok_or_else(|| anyhow!("task {task} is picked but records no run"))?;
-    let run = store
-        .get_run(&run_id)
-        .await?
-        .ok_or_else(|| anyhow!("picked run {run_id} does not exist"))?;
-    let (Some(wt), Some(branch)) = (run.worktree.clone(), run.branch.clone()) else {
-        bail!("run {run_id} has no worktree");
-    };
-    // herd's git calls use the worktree's git dir as found from the main
-    // repo, never the agent-writable `.git` pointer inside the worktree.
-    let tree = herd_git::run_tree(&paths.repo, &wt, &branch)
-        .map_err(|e| anyhow!("worktree of {run_id} is gone ({}): {e}", wt.display()))?;
+    let (run, wt, branch, tree) = picked_run_tree(paths, &store, &rec).await?;
+    let run_id = run.id.clone();
     let main = cfg.project.main_branch.as_str();
-    let main_ref = format!("refs/heads/{main}");
 
     // 2. Changes made in the worktree after the run ended.
     let manual = commit_manual_changes(&tree, &wt, &rec.title, task, run.profile.as_str())?;
@@ -125,18 +108,7 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     }
 
     // 3. Rebase herd's branch (never main) onto main.
-    match herd_git::rebase(&tree, &main_ref)
-        .with_context(|| format!("cannot rebase onto {main}"))?
-    {
-        RebaseOutcome::Conflict(files) => {
-            store.set_task_conflict(&id, true).await?;
-            bail!(
-                "rebase onto {main} conflicts in: {}; task stays Picked",
-                sanitise(&files)
-            );
-        }
-        RebaseOutcome::Done => store.set_task_conflict(&id, false).await?,
-    }
+    rebase_onto_main(&store, &id, &tree, main).await?;
 
     // 4. Verify what would land on main.
     if !verify_merge(paths, &cfg, &rec, &run_id, &wt).await? {
@@ -171,6 +143,209 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     let out = format!("merged {task}: {main} is now at {sha7} ({n} commit(s))\n");
 
     finish(paths, &store, &cfg, &wt, &branch, out).await
+}
+
+/// The picked run, its worktree and branch, and herd's git handle on it.
+async fn picked_run_tree(
+    paths: &HerdPaths,
+    store: &herd_store::Store,
+    rec: &herd_store::TaskRecord,
+) -> Result<(
+    herd_store::RunRecord,
+    std::path::PathBuf,
+    String,
+    herd_git::RunTree,
+)> {
+    let task = rec.id.as_str();
+    let run_id = rec
+        .picked_run
+        .clone()
+        .ok_or_else(|| anyhow!("task {task} is picked but records no run"))?;
+    let run = store
+        .get_run(&run_id)
+        .await?
+        .ok_or_else(|| anyhow!("picked run {run_id} does not exist"))?;
+    let (Some(wt), Some(branch)) = (run.worktree.clone(), run.branch.clone()) else {
+        bail!("run {run_id} has no worktree");
+    };
+    // herd's git calls use the worktree's git dir as found from the main
+    // repo, never the agent-writable `.git` pointer inside the worktree.
+    let tree = herd_git::run_tree(&paths.repo, &wt, &branch)
+        .map_err(|e| anyhow!("worktree of {run_id} is gone ({}): {e}", wt.display()))?;
+    Ok((run, wt, branch, tree))
+}
+
+/// Rebases herd's branch (never main) onto `main`; a conflict is recorded on
+/// the task and fails the merge.
+async fn rebase_onto_main(
+    store: &herd_store::Store,
+    id: &TaskId,
+    tree: &herd_git::RunTree,
+    main: &str,
+) -> Result<()> {
+    let main_ref = format!("refs/heads/{main}");
+    match herd_git::rebase(tree, &main_ref).with_context(|| format!("cannot rebase onto {main}"))? {
+        RebaseOutcome::Conflict(files) => {
+            store.set_task_conflict(id, true).await?;
+            bail!(
+                "rebase onto {main} conflicts in: {}; task stays Picked",
+                sanitise(&files)
+            );
+        }
+        RebaseOutcome::Done => store.set_task_conflict(id, false).await?,
+    }
+    Ok(())
+}
+
+fn gh(repo: &std::path::Path, args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new("gh")
+        .args(args)
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            anyhow!(
+                "cannot run gh: {}; install GitHub CLI or use another merge.strategy",
+                sanitise(&e.to_string())
+            )
+        })
+}
+
+fn gh_text(o: &std::process::Output) -> String {
+    let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
+    t.push_str(&String::from_utf8_lossy(&o.stderr));
+    sanitise(t.trim())
+}
+
+/// `strategy = "pr"`: push herd's rebased branch and open (or update) a pull
+/// request; the task stays `Picked` until the PR is seen merged.
+async fn merge_pr(
+    paths: &HerdPaths,
+    store: &herd_store::Store,
+    cfg: &herd_core::config::HerdConfig,
+    rec: &herd_store::TaskRecord,
+    confirm: Confirm,
+) -> Result<String> {
+    let task = rec.id.as_str();
+    let main = cfg.project.main_branch.as_str();
+    let remote = cfg.merge.remote.as_str();
+
+    // 1. An earlier pull request: record it if merged, drop it if closed.
+    if let Some(url) = rec.pr_url.as_deref() {
+        let surl = sanitise(url);
+        let cannot = |d: String| anyhow!("cannot read pull request {surl}: {d}; task stays Picked");
+        let o = gh(
+            &paths.repo,
+            &["pr", "view", url, "--json", "state,mergeCommit"],
+        )?;
+        if !o.status.success() {
+            return Err(cannot(gh_text(&o)));
+        }
+        let v: serde_json::Value =
+            serde_json::from_slice(&o.stdout).map_err(|e| cannot(sanitise(&e.to_string())))?;
+        match v.get("state").and_then(|s| s.as_str()) {
+            Some("OPEN") => {}
+            Some("CLOSED") => {
+                store.set_task_pr_url(&rec.id, None).await?;
+                bail!(
+                    "pull request {surl} was closed without merging; task stays Picked \
+                     (the next herd merge opens a new one)"
+                );
+            }
+            Some("MERGED") => {
+                let oid = v
+                    .pointer("/mergeCommit/oid")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| cannot("no merge commit in the answer".into()))?;
+                let sha7 = &oid[..oid.len().min(7)];
+                // An unknown commit means the local main has not got it yet.
+                if !herd_git::is_ancestor(&paths.repo, oid, main).unwrap_or(false) {
+                    bail!(
+                        "pull request {surl} is merged but {main} does not contain {sha7} yet; \
+                         update {main} (git pull) and run herd merge {task} again"
+                    );
+                }
+                store.set_task_merged(&rec.id).await?;
+                store.set_task_conflict(&rec.id, false).await?;
+                let out = format!("merged {task} via {surl}: {main} contains {sha7}\n");
+                let run = match rec.picked_run.as_ref() {
+                    Some(r) => store.get_run(r).await?,
+                    None => None,
+                };
+                return match run.and_then(|r| r.worktree.zip(r.branch)) {
+                    Some((wt, branch)) => finish(paths, store, cfg, &wt, &branch, out).await,
+                    None => Ok(out),
+                };
+            }
+            other => {
+                return Err(cannot(format!(
+                    "unexpected state {}",
+                    sanitise(&format!("{other:?}"))
+                )));
+            }
+        }
+    }
+
+    // Everything below pushes: it needs a confirmation.
+    if confirm == Confirm::Refuse {
+        bail!(NO_CONFIRMATION);
+    }
+    let (run, wt, branch, tree) = picked_run_tree(paths, store, rec).await?;
+
+    // 2. Manual changes, rebase onto the local main, verify.
+    let manual = commit_manual_changes(&tree, &wt, &rec.title, task, run.profile.as_str())?;
+    rebase_onto_main(store, &rec.id, &tree, main).await?;
+    if !verify_merge(paths, cfg, rec, &run.id, &wt).await? {
+        bail!("verify failed after rebase; task stays Picked");
+    }
+
+    // 3. Confirm, then push.
+    let question = match rec.pr_url.as_deref() {
+        None => format!("Push {branch} to {remote} and open a pull request into {main}? [y/N] "),
+        Some(url) => format!(
+            "Push {branch} to {remote} (updates {})? [y/N] ",
+            sanitise(url)
+        ),
+    };
+    if !confirm_question(confirm, &question, manual.len())? {
+        return Ok(format!("not merged; {task} stays Picked\n"));
+    }
+    herd_git::push_branch(&paths.repo, remote, &branch)
+        .map_err(|e| anyhow!("cannot push {branch} to {remote}: {e}; task stays Picked"))?;
+
+    // 4. Open the pull request, or report the update.
+    if let Some(url) = rec.pr_url.as_deref() {
+        return Ok(format!("pushed {branch}; pull request {}\n", sanitise(url)));
+    }
+    let n = task_verify(rec, &cfg.verify).commands.len();
+    let verify_line = if n == 0 {
+        "Verify: no commands configured.".to_string()
+    } else {
+        format!("Verify after rebase onto {main}: passed ({n} command(s)).")
+    };
+    let body = format!(
+        "Opened by herd for task {task} (agent {}).\n\n{verify_line}",
+        run.profile
+    );
+    let o = gh(
+        &paths.repo,
+        &[
+            "pr", "create", "--base", main, "--head", &branch, "--title", &rec.title, "--body",
+            &body,
+        ],
+    )?;
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let url = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .filter(|l| o.status.success() && l.starts_with("https://"));
+    let Some(url) = url else {
+        bail!("gh pr create printed no URL: {}", gh_text(&o));
+    };
+    store.set_task_pr_url(&rec.id, Some(url)).await?;
+    Ok(format!("opened {}\n", sanitise(url)))
 }
 
 /// Lists, then commits, changes made in the worktree after the run ended (by

@@ -352,6 +352,10 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
             let note = match (t.state, reasons.get(&t.id)) {
                 (TaskState::Pending, Some(why)) => format!("queued: {why}"),
                 (TaskState::Blocked, Some(why)) => format!("blocked: {why}"),
+                (TaskState::Picked, _) => match &t.pr_url {
+                    Some(url) => format!("pr {url}"),
+                    None => String::new(),
+                },
                 _ => String::new(),
             };
             vec![

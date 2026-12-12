@@ -219,19 +219,6 @@ async fn merge_requires_picked() {
     assert_eq!(main_snapshot(&env), before);
 }
 
-#[tokio::test]
-async fn pr_strategy_not_implemented_yet() {
-    let head = format!("{VERIFY_TRUE}[merge]\nstrategy = \"pr\"\n");
-    let env = picked(&head, "echo hi > a.txt").await;
-    let before = main_snapshot(&env);
-    env.herd(["merge", "task-1", "--yes"])
-        .assert()
-        .failure()
-        .stderr(contains("merge strategy \"pr\" is not implemented yet"));
-    assert_eq!(main_snapshot(&env), before);
-    assert_eq!(task(&env).await.state, TaskState::Picked);
-}
-
 fn with_strategy(verify: &str, strategy: &str) -> String {
     format!("{verify}[merge]\nstrategy = \"{strategy}\"\n")
 }
@@ -412,4 +399,246 @@ async fn merge_ignores_redirected_dot_git() {
     assert_eq!(env.git_stdout(&["show", "main:manual.txt"]), "by hand");
     assert_eq!(env.git_stdout(&["show", "main:a.txt"]), "hi");
     assert_eq!(env.git_stdout(&["status", "--porcelain", "-uno"]), "");
+}
+
+// ---- strategy = "pr" (a fake `gh` on PATH; never the real gh or the network) ----
+
+const PR_URL: &str = "https://example.invalid/o/r/pull/7";
+
+struct Gh {
+    dir: std::path::PathBuf,
+    remote: std::path::PathBuf,
+}
+
+impl Gh {
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("calls.log")).unwrap_or_default()
+    }
+    /// One entry per gh call, arguments split on the unit separator.
+    fn calls(&self) -> Vec<Vec<String>> {
+        self.log()
+            .split('\u{1e}')
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                let mut v: Vec<String> = r.split('\u{1f}').map(str::to_string).collect();
+                v.pop(); // every argument is followed by the separator
+                v
+            })
+            .collect()
+    }
+    fn set_view(&self, json: &str) {
+        std::fs::write(self.dir.join("view.json"), json).unwrap();
+    }
+    fn remote_has(&self, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.remote)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    }
+}
+
+/// A picked task whose repo has a bare temp remote `origin` and a fake `gh`.
+async fn pr_env(cmd: &str) -> (TestEnv, Gh) {
+    let env = picked(&with_strategy(VERIFY_TRUE, "pr"), cmd).await;
+    let root = env.repo.parent().unwrap().to_path_buf();
+    let remote = root.join("remote.git");
+    std::process::Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    env.git_stdout(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    let dir = root.join("fakegh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gh = dir.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\nprintf '%s\\037' \"$@\" >> \"$FAKE_GH_DIR/calls.log\"\nprintf '\\036' >> \"$FAKE_GH_DIR/calls.log\"\n\
+         case \"$2\" in view) cat \"$FAKE_GH_DIR/view.json\";; *) echo \"$FAKE_GH_URL\";; esac\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (env, Gh { dir, remote })
+}
+
+fn herd_gh<const N: usize>(env: &TestEnv, gh: &Gh, args: [&str; N]) -> assert_cmd::Command {
+    let path = format!(
+        "{}:{}",
+        gh.dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut c = env.herd(args);
+    c.env("PATH", path)
+        .env("FAKE_GH_DIR", &gh.dir)
+        .env("FAKE_GH_URL", PR_URL);
+    c
+}
+
+#[tokio::test]
+async fn pr_opens_pull_request() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    let before = env.git_stdout(&["rev-parse", "refs/heads/main"]);
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains(format!("opened {PR_URL}")));
+    assert!(gh.remote_has("herd/task-1/p"));
+    let calls = gh.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let c = &calls[0];
+    assert_eq!(
+        c[..9],
+        [
+            "pr",
+            "create",
+            "--base",
+            "main",
+            "--head",
+            "herd/task-1/p",
+            "--title",
+            "Add file",
+            "--body"
+        ]
+    );
+    assert_eq!(
+        c[9],
+        "Opened by herd for task task-1 (agent p).\n\nVerify after rebase onto main: passed (1 command(s))."
+    );
+    assert_eq!(env.git_stdout(&["rev-parse", "refs/heads/main"]), before);
+    let t = task(&env).await;
+    assert_eq!(t.state, TaskState::Picked);
+    assert_eq!(t.pr_url.as_deref(), Some(PR_URL));
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains(format!("pr {PR_URL}")));
+}
+
+#[tokio::test]
+async fn pr_second_merge_updates_without_new_pr() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    gh.set_view("{\"state\":\"OPEN\",\"mergeCommit\":null}");
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "pushed herd/task-1/p; pull request {PR_URL}"
+        )));
+    let calls = gh.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1][..3], ["pr", "view", PR_URL]);
+    assert_eq!(calls.iter().filter(|c| c[1] == "create").count(), 1);
+}
+
+#[tokio::test]
+async fn pr_merged_marks_task_merged() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    let oid = env.git_stdout(&["rev-parse", "refs/heads/main"]);
+    gh.set_view(&format!(
+        "{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"{oid}\"}}}}"
+    ));
+    // No --yes and no TTY: recording a merged PR needs no confirmation.
+    herd_gh(&env, &gh, ["merge", "task-1"])
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "merged task-1 via {PR_URL}: main contains {}",
+            &oid[..7]
+        )));
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(!branch_exists(&env, "herd/task-1/p"));
+}
+
+#[tokio::test]
+async fn pr_merged_but_main_stale_errors() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    let oid = env.git_stdout(&["rev-parse", "refs/heads/herd/task-1/p"]);
+    gh.set_view(&format!(
+        "{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"{oid}\"}}}}"
+    ));
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains("git pull"));
+    assert_eq!(task(&env).await.state, TaskState::Picked);
+}
+
+#[tokio::test]
+async fn pr_closed_clears_url() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    gh.set_view("{\"state\":\"CLOSED\",\"mergeCommit\":null}");
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains("was closed without merging"));
+    let t = task(&env).await;
+    assert_eq!(t.state, TaskState::Picked);
+    assert_eq!(t.pr_url, None);
+}
+
+#[tokio::test]
+async fn pr_push_rejected_keeps_task_picked() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    env.git_stdout(&["remote", "set-url", "origin", "/nonexistent/remote.git"]);
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains("cannot push herd/task-1/p to origin"));
+    assert_eq!(task(&env).await.pr_url, None);
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn pr_gh_missing_errors() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    // A PATH with git, sh and true but no gh.
+    let bin = gh.dir.join("nogh");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["git", "sh", "true"] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .unwrap();
+        let found = String::from_utf8(out.stdout).unwrap();
+        std::os::unix::fs::symlink(found.trim(), bin.join(tool)).unwrap();
+    }
+    env.herd(["merge", "task-1", "--yes"])
+        .env("PATH", &bin)
+        .assert()
+        .failure()
+        .stderr(contains("cannot run gh"));
+    let t = task(&env).await;
+    assert_eq!(t.state, TaskState::Picked);
+    assert_eq!(t.pr_url, None);
+}
+
+#[tokio::test]
+async fn pr_without_confirmation_is_refused_before_pushing() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    herd_gh(&env, &gh, ["merge", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains("refusing to merge without confirmation"));
+    assert!(!gh.remote_has("herd/task-1/p"));
 }

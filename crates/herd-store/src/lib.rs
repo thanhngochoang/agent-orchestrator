@@ -95,6 +95,8 @@ pub struct TaskRecord {
     /// Task-specific verify commands; `None` means use `herd.toml`.
     pub verify: Option<Vec<String>>,
     pub allow_overlap: bool,
+    /// Pull request opened by `merge.strategy = "pr"`, until it is merged.
+    pub pr_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +373,7 @@ fn task_from_row(row: &SqliteRow) -> Result<TaskRecord> {
             .map(|r| RunId::parse(&r).map_err(|e| corrupt("picked run id", e)))
             .transpose()?,
         conflict: row.try_get::<i64, _>("conflict")? != 0,
+        pr_url: row.try_get("pr_url")?,
     })
 }
 
@@ -1051,6 +1054,13 @@ impl Store {
     pub async fn set_task_conflict(&self, task: &TaskId, conflict: bool) -> Result<()> {
         let q = sqlx::query("UPDATE tasks SET conflict = ? WHERE seq = ?")
             .bind(i64::from(conflict))
+            .bind(task_seq(task)?);
+        self.update_task(task, q).await
+    }
+
+    pub async fn set_task_pr_url(&self, task: &TaskId, url: Option<&str>) -> Result<()> {
+        let q = sqlx::query("UPDATE tasks SET pr_url = ? WHERE seq = ?")
+            .bind(url)
             .bind(task_seq(task)?);
         self.update_task(task, q).await
     }

@@ -79,6 +79,8 @@ pub enum MergeStrategy {
 pub struct MergeConfig {
     pub strategy: MergeStrategy,
     pub delete_branch_after_merge: bool,
+    /// Remote that `strategy = "pr"` pushes to.
+    pub remote: String,
 }
 
 impl Default for MergeConfig {
@@ -86,6 +88,7 @@ impl Default for MergeConfig {
         Self {
             strategy: MergeStrategy::default(),
             delete_branch_after_merge: true,
+            remote: "origin".into(),
         }
     }
 }
@@ -284,6 +287,14 @@ mod tests {
         assert_eq!(c.verify.timeout, Duration::from_secs(15 * 60));
         assert_eq!(c.merge.strategy, MergeStrategy::Rebase);
         assert!(c.profiles.is_empty());
+    }
+
+    #[test]
+    fn merge_remote_defaults_to_origin() {
+        let c = HerdConfig::from_toml_str("").unwrap();
+        assert_eq!(c.merge.remote, "origin");
+        let c = HerdConfig::from_toml_str("[merge]\nremote = \"up\"\n").unwrap();
+        assert_eq!(c.merge.remote, "up");
     }
 
     #[test]
