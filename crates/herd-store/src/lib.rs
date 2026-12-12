@@ -436,9 +436,6 @@ async fn insert_task(
     depends_on: &[TaskId],
     state: TaskState,
 ) -> Result<TaskId> {
-    fn json<T: serde::Serialize + ?Sized>(what: &str, v: &T) -> Result<String> {
-        serde_json::to_string(v).map_err(|e| corrupt(what, e))
-    }
     for (i, p) in t.agents.iter().enumerate() {
         if t.agents[..i].contains(p) {
             return Err(StoreError::InvalidTask(format!("profile {p} listed twice")));
@@ -452,19 +449,77 @@ async fn insert_task(
     )
     .bind(&t.title)
     .bind(&t.prompt)
-    .bind(json("scope", &t.scope)?)
+    .bind(to_json("scope", &t.scope)?)
     .bind(task_state_str(state))
     .bind(now_ms())
     .bind(t.kind.as_str())
     .bind(plan.map(plan_seq).transpose()?)
     .bind(plan_task)
-    .bind(json("agents", &t.agents)?)
-    .bind(json("depends_on", depends_on)?)
-    .bind(t.verify.as_ref().map(|v| json("verify", v)).transpose()?)
+    .bind(to_json("agents", &t.agents)?)
+    .bind(to_json("depends_on", depends_on)?)
+    .bind(
+        t.verify
+            .as_ref()
+            .map(|v| to_json("verify", v))
+            .transpose()?,
+    )
     .bind(i64::from(t.allow_overlap))
     .fetch_one(conn)
     .await?;
     task_id_from_seq(seq)
+}
+
+/// Local ids in `pt.depends_on` resolved against `ids` (earlier tasks).
+fn resolve_deps(ids: &[(String, TaskId)], pt: &PlannedTask) -> Result<Vec<TaskId>> {
+    pt.depends_on
+        .iter()
+        .map(|d| {
+            ids.iter()
+                .find(|(l, _)| l == d)
+                .map(|(_, id)| id.clone())
+                .ok_or_else(|| {
+                    StoreError::InvalidPlan(format!(
+                        "task {:?} depends on {d:?}, which is not an earlier task",
+                        pt.local_id
+                    ))
+                })
+        })
+        .collect()
+}
+
+fn planned_state(deps: &[TaskId]) -> TaskState {
+    if deps.is_empty() {
+        TaskState::Pending
+    } else {
+        TaskState::Blocked
+    }
+}
+
+/// Inserts one planned task of `plan` and records it in `ids`.
+async fn insert_planned(
+    conn: &mut SqliteConnection,
+    plan: &PlanId,
+    ids: &mut Vec<(String, TaskId)>,
+    pt: &PlannedTask,
+) -> Result<TaskId> {
+    if ids.iter().any(|(l, _)| *l == pt.local_id) {
+        return Err(StoreError::InvalidPlan(format!(
+            "duplicate task id {:?}",
+            pt.local_id
+        )));
+    }
+    let deps = resolve_deps(ids, pt)?;
+    let id = insert_task(
+        conn,
+        &pt.task,
+        Some(plan),
+        Some(&pt.local_id),
+        &deps,
+        planned_state(&deps),
+    )
+    .await?;
+    ids.push((pt.local_id.clone(), id.clone()));
+    Ok(id)
 }
 
 async fn insert_run(
@@ -1262,42 +1317,7 @@ impl Store {
         }
         let mut ids: Vec<(String, TaskId)> = Vec::with_capacity(tasks.len());
         for pt in tasks {
-            if ids.iter().any(|(l, _)| *l == pt.local_id) {
-                return Err(StoreError::InvalidPlan(format!(
-                    "duplicate task id {:?}",
-                    pt.local_id
-                )));
-            }
-            let deps = pt
-                .depends_on
-                .iter()
-                .map(|d| {
-                    ids.iter()
-                        .find(|(l, _)| l == d)
-                        .map(|(_, id)| id.clone())
-                        .ok_or_else(|| {
-                            StoreError::InvalidPlan(format!(
-                                "task {:?} depends on {d:?}, which is not an earlier task",
-                                pt.local_id
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let state = if deps.is_empty() {
-                TaskState::Pending
-            } else {
-                TaskState::Blocked
-            };
-            let id = insert_task(
-                &mut tx,
-                &pt.task,
-                Some(plan),
-                Some(&pt.local_id),
-                &deps,
-                state,
-            )
-            .await?;
-            ids.push((pt.local_id.clone(), id));
+            insert_planned(&mut tx, plan, &mut ids, pt).await?;
         }
         sqlx::query("UPDATE plans SET state = 'approved', decided_ms = ? WHERE seq = ?")
             .bind(now_ms)
@@ -1341,46 +1361,9 @@ impl Store {
                 ids.push((r.try_get("plan_task")?, id));
             }
         }
-        let resolve = |ids: &[(String, TaskId)], pt: &PlannedTask| -> Result<Vec<TaskId>> {
-            pt.depends_on
-                .iter()
-                .map(|d| {
-                    ids.iter()
-                        .find(|(l, _)| l == d)
-                        .map(|(_, id)| id.clone())
-                        .ok_or_else(|| {
-                            StoreError::InvalidPlan(format!(
-                                "task {:?} depends on {d:?}, which is not a task of the plan",
-                                pt.local_id
-                            ))
-                        })
-                })
-                .collect()
-        };
         let mut added = Vec::with_capacity(a.add.len());
         for pt in &a.add {
-            if ids.iter().any(|(l, _)| *l == pt.local_id) {
-                return Err(StoreError::InvalidPlan(format!(
-                    "duplicate task id {:?}",
-                    pt.local_id
-                )));
-            }
-            let deps = resolve(&ids, pt)?;
-            let state = if deps.is_empty() {
-                TaskState::Pending
-            } else {
-                TaskState::Blocked
-            };
-            let id = insert_task(
-                &mut tx,
-                &pt.task,
-                Some(plan),
-                Some(&pt.local_id),
-                &deps,
-                state,
-            )
-            .await?;
-            ids.push((pt.local_id.clone(), id.clone()));
+            let id = insert_planned(&mut tx, plan, &mut ids, pt).await?;
             added.push((pt.local_id.clone(), id));
         }
         for (task, pt) in &a.update {
@@ -1392,12 +1375,8 @@ impl Store {
                     return Err(StoreError::InvalidTask(format!("profile {p} listed twice")));
                 }
             }
-            let deps = resolve(&ids, pt)?;
-            let state = if deps.is_empty() {
-                TaskState::Pending
-            } else {
-                TaskState::Blocked
-            };
+            let deps = resolve_deps(&ids, pt)?;
+            let state = planned_state(&deps);
             sqlx::query(
                 "UPDATE tasks SET title = ?, prompt = ?, scope = ?, agents = ?, depends_on = ?, \
                  verify = ?, allow_overlap = ?, state = ? WHERE seq = ?",

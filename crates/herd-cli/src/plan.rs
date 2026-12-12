@@ -289,6 +289,42 @@ fn confirm(prompt: &str) -> Result<bool> {
     Ok(a == "y" || a == "yes")
 }
 
+/// Errors for every distinct profile of `specs` that is not usable now, as
+/// `task add` requires.
+async fn unusable_profiles(store: &Store, specs: &[PlannedTaskSpec]) -> Result<Vec<String>> {
+    let mut errors = Vec::new();
+    let mut seen: Vec<&ProfileId> = Vec::new();
+    for p in specs.iter().flat_map(|t| &t.agents) {
+        if !seen.contains(&p) {
+            seen.push(p);
+            if let Some(e) = unusable_profile_error(store, p).await? {
+                errors.push(e);
+            }
+        }
+    }
+    Ok(errors)
+}
+
+/// Lists verify commands of `specs` that are not in herd.toml and asks the
+/// user to allow them (`--yes`, or `[y/N]` on a TTY). `Ok(false)` = declined.
+fn confirm_foreign_verify(specs: &[PlannedTaskSpec], cfg: &HerdConfig, yes: bool) -> Result<bool> {
+    let foreign = foreign_verify(specs, cfg);
+    if foreign.is_empty() {
+        return Ok(true);
+    }
+    println!("Verify commands from the plan that are not in herd.toml:");
+    for (task, cmd) in &foreign {
+        println!("  {}: {}", sanitise(task), sanitise(cmd));
+    }
+    if yes {
+        return Ok(true);
+    }
+    if !stdin_is_tty() {
+        bail!("refusing to approve plan verify commands without confirmation; pass --yes");
+    }
+    confirm("Allow these commands to run as verify? [y/N] ")
+}
+
 /// `herd plan approve <plan> [--yes]`: creates the plan's tasks and
 /// dispatches the ones that may start. Returns the text to print.
 pub async fn plan_approve(paths: &HerdPaths, plan: &str, yes: bool) -> Result<String> {
@@ -303,53 +339,15 @@ pub async fn plan_approve(paths: &HerdPaths, plan: &str, yes: bool) -> Result<St
         Err(errors) => bail!("{}", invalid_text(&errors).trim_end()),
     };
 
-    // The profiles must be usable now, as `task add` requires.
-    let mut errors = Vec::new();
-    let mut seen: Vec<&ProfileId> = Vec::new();
-    for p in specs.iter().flat_map(|t| &t.agents) {
-        if !seen.contains(&p) {
-            seen.push(p);
-            if let Some(e) = unusable_profile_error(&store, p).await? {
-                errors.push(e);
-            }
-        }
-    }
+    let errors = unusable_profiles(&store, &specs).await?;
     if !errors.is_empty() {
         bail!("{}", invalid_text(&errors).trim_end());
     }
-
-    let foreign = foreign_verify(&specs, &cfg);
-    if !foreign.is_empty() {
-        println!("Verify commands from the plan that are not in herd.toml:");
-        for (task, cmd) in &foreign {
-            println!("  {}: {}", sanitise(task), sanitise(cmd));
-        }
-        if !yes {
-            if !stdin_is_tty() {
-                bail!("refusing to approve plan verify commands without confirmation; pass --yes");
-            }
-            if !confirm("Allow these commands to run as verify? [y/N] ")? {
-                return Ok(format!("plan {} not approved\n", rec.id));
-            }
-        }
+    if !confirm_foreign_verify(&specs, &cfg, yes)? {
+        return Ok(format!("plan {} not approved\n", rec.id));
     }
 
-    let planned: Vec<PlannedTask> = specs
-        .into_iter()
-        .map(|t| PlannedTask {
-            local_id: t.id,
-            task: NewTask {
-                title: t.title,
-                prompt: t.prompt,
-                scope: t.scope,
-                agents: t.agents,
-                verify: t.verify,
-                allow_overlap: t.allow_overlap,
-                kind: TaskKind::Work,
-            },
-            depends_on: t.depends_on,
-        })
-        .collect();
+    let planned: Vec<PlannedTask> = specs.iter().map(planned_of).collect();
     let ids = match store.approve_plan(&rec.id, &planned, now_ms()).await {
         Ok(ids) => ids,
         Err(StoreError::InvalidPlanState(s)) => {
@@ -567,34 +565,12 @@ pub async fn plan_amend(paths: &HerdPaths, plan: &str, yes: bool) -> Result<(Str
         .cloned()
         .chain(amend.update.iter().map(|(_, s)| s.clone()))
         .collect();
-    let mut errors = Vec::new();
-    let mut seen: Vec<&ProfileId> = Vec::new();
-    for p in touched.iter().flat_map(|t| &t.agents) {
-        if !seen.contains(&p) {
-            seen.push(p);
-            if let Some(e) = unusable_profile_error(&store, p).await? {
-                errors.push(e);
-            }
-        }
-    }
+    let errors = unusable_profiles(&store, &touched).await?;
     if !errors.is_empty() {
         return Ok((invalid_text(&errors) + &retry, 1));
     }
-
-    let foreign = foreign_verify(&touched, &cfg);
-    if !foreign.is_empty() {
-        println!("Verify commands from the plan that are not in herd.toml:");
-        for (task, cmd) in &foreign {
-            println!("  {}: {}", sanitise(task), sanitise(cmd));
-        }
-        if !yes {
-            if !stdin_is_tty() {
-                bail!("refusing to approve plan verify commands without confirmation; pass --yes");
-            }
-            if !confirm("Allow these commands to run as verify? [y/N] ")? {
-                return Ok((format!("plan {} not amended\n", rec.id), 0));
-            }
-        }
+    if !confirm_foreign_verify(&touched, &cfg, yes)? {
+        return Ok((format!("plan {} not amended\n", rec.id), 0));
     }
 
     let amendment = PlanAmendment {

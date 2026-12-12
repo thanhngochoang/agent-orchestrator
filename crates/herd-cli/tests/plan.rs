@@ -895,7 +895,9 @@ fn amend_editor(env: &TestEnv, name: &str, body: &str) -> std::path::PathBuf {
     ed
 }
 
-const APPEND_C: &str = "printf '[[task]]\\nid=\"c\"\\ntitle=\"C\"\\nagents=[\"p\"]\\n' >> \"$1\"";
+// allow_overlap: scope-less task-1 may still be running, and would hold c back.
+const APPEND_C: &str =
+    "printf '[[task]]\\nid=\"c\"\\ntitle=\"C\"\\nagents=[\"p\"]\\nallow_overlap=true\\n' >> \"$1\"";
 
 #[tokio::test]
 async fn plan_amend_adds_task_and_dispatches() {
@@ -909,7 +911,19 @@ async fn plan_amend_adds_task_and_dispatches() {
             .success(),
     );
     assert!(out.contains("+ c -> task-2\n"), "{out}");
-    assert!(out.contains("started task-2-"), "{out}");
+    // Task 1's supervisor may dispatch task 2 first, so check the run, not the output.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while env
+        .store()
+        .await
+        .list_runs(Some(&tid(2)))
+        .await
+        .unwrap()
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "task-2 never started: {out}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let t = env.store().await.get_task(&tid(2)).await.unwrap().unwrap();
     assert_eq!(t.plan_task.as_deref(), Some("c"));
     assert!(plan_file(&env, "plan-1").contains("id=\"c\""));
