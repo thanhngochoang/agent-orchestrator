@@ -2,7 +2,7 @@
 
 > Orchestrator viết bằng Rust, cho nhiều AI coding agent cùng làm việc trên **một repo** — mỗi agent đăng nhập bằng **CLI chính chủ** của nó: **Claude Code**, **Codex**, **Antigravity CLI**, và **local model** (qua một CLI agent có sẵn trỏ vào Ollama, llama.cpp, vLLM, LM Studio).
 
-**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`) M3 (adapter `antigravity` / `codex` / `local` trên một driver chung, `herd __mcp` cho `ask_user`, `herd reassign`) và lõi M4 (bốn `merge.strategy`, huỷ / sửa task đang chờ, `plan amend`, kiểm tra CLI khi bắt đầu run, tách `home` cho nhiều profile agy); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
+**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`) M3 (adapter `antigravity` / `codex` / `local` trên một driver chung, `herd __mcp` cho `ask_user`, `herd reassign`) lõi M4 (bốn `merge.strategy`, huỷ / sửa task đang chờ, `plan amend`, kiểm tra CLI khi bắt đầu run, tách `home` cho nhiều profile agy) và M5 (`herd tui` xem trạng thái + hộp duyệt, timeout cho mọi lệnh git / gh của herd, sửa lỗi nhỏ của `merge` / `pr` / `plan amend`); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
 
 ### Ý tưởng
 
@@ -141,6 +141,25 @@ Nhãn loại request: `COMMAND`, `FILE`, `PERMISSION`, `QUESTION`, `NOTICE`. Vă
 - **Câu trả lời** chỉ gửi cho agent đã hỏi; `herd answer <id> "..." --all` gửi thêm, như một ghi chú (kèm câu hỏi và câu trả lời), cho mọi run chưa kết thúc (`Starting`, `Running`, `Waiting`) của cùng plan, trừ run đã hỏi. Request không thuộc plan nào → lỗi trước khi quyết định gì (request vẫn `pending`). Run không nhận được ghi chú (ví dụ `exec`) được đếm riêng: `noted for N run(s); skipped M run(s) that cannot receive notes`. Ghi chú chỉ được giao **giữa các lượt**: đến giữa lượt thì được giữ lại, gộp thành một message `user` và gửi khi lượt hiện tại kết thúc (agent làm thêm một lượt để xử lý nó); nếu run `claude` đang chờ trả lời câu hỏi cuối lượt thì gửi ngay; run agy / codex / `local` (CLI dạng server, mỗi lúc chỉ một lượt) thì giữ lại và gửi **cùng** câu trả lời trong một message (câu trả lời, dòng trống, rồi các ghi chú); nếu câu hỏi bị từ chối / hết hạn thì run kết thúc và ghi chú đang giữ bị bỏ.
 - Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). **Câu hỏi cuối lượt (M2, `claude`):** nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool (dòng không rỗng cuối cùng của kết quả, sau khi bỏ khoảng trắng và các ký tự `*` `_` `"` `` ` `` `)` ở cuối, kết thúc bằng `?` hoặc `？`), herd tạo request `question` (đoạn cuối, tối đa 2000 ký tự), run vào `Waiting`, và `herd answer` gửi câu trả lời như message `user` kế tiếp **trong cùng process** (không dùng `--resume`). Mỗi lúc chỉ một câu hỏi như vậy đang chờ. Bạn `deny` hoặc request hết hạn → run kết thúc với kết quả cuối cùng, không treo. `herd profile check` không bao giờ chờ cơ chế này.
 
+### `herd tui`
+
+`herd tui` mở một giao diện terminal (ratatui) gồm ba khung — Tasks, Runs (của task đang chọn), Requests — và một khung chi tiết (đuôi log 200 dòng, diff, hoặc toàn bộ một request). Dữ liệu làm mới mỗi giây; herd cũng dọn run mất supervisor mỗi 10 giây, như `herd status`. TUI **chỉ xem và trả lời hộp duyệt**: nó ghi đúng những gì `herd approve|deny|answer [--all]` ghi (cộng việc dọn run mất supervisor); `pick`, `merge`, `abort`, `reassign` vẫn dùng CLI.
+
+| Phím | Tác dụng |
+|---|---|
+| `Tab` / `Shift-Tab` | đổi khung (Tasks → Runs → Requests) |
+| `↑` / `k`, `↓` / `j` | đổi dòng đang chọn |
+| `l` / `d` | mở log / diff của run đang chọn |
+| `Enter` (khung Requests) | xem đầy đủ request đang chọn |
+| `Esc` | đóng khung chi tiết |
+| `y` | duyệt request (COMMAND, FILE, PERMISSION, NOTICE) — hỏi lại `approve #<id>? [y/N]`, chỉ `y` mới duyệt |
+| `n` | từ chối — hỏi `deny #<id>? reason (Enter = none):`, `Enter` để gửi, `Esc` để bỏ |
+| `a` / `A` | trả lời một QUESTION / trả lời kèm `--all` — gõ nội dung rồi `Enter` (trống thì không gửi); `Esc` để bỏ |
+| `r` | làm mới ngay |
+| `q` / `Ctrl-C` | thoát (terminal luôn được khôi phục) |
+
+Không phím đơn nào tự quyết định một request: thanh dưới cùng hiện request đang được xác nhận. Phím giữ lâu (auto-repeat) và nhả phím không bao giờ xác nhận. Nếu request đã được quyết định ở nơi khác (một `herd approve` khác, hết hạn) khi thanh xác nhận đang mở, TUI không ghi đè mà hiện lỗi `request #<id> is already approved` ở dòng trạng thái. Lỗi đọc DB tạm thời khi làm mới giữ nguyên ảnh cũ và hiện lỗi. Văn bản do agent viết (tiêu đề, tóm tắt, log, diff) được làm sạch trước khi vẽ. Thứ tự kiểm tra khi chạy, trước khi mở DB hay terminal: có `HERD_RUN_ID` → từ chối (`refusing to start the TUI inside an agent run (HERD_RUN_ID is set)`); chưa có `.herd/` → in thông báo như `herd status`, thoát 0, không tạo gì; stdin / stdout không phải TTY → `herd tui needs a terminal`.
+
 ## Cài đặt
 
 Yêu cầu:
@@ -191,6 +210,9 @@ approval_timeout = "30m"
 [verify]
 commands = ["cargo build --all-targets", "cargo test", "cargo clippy -- -D warnings"]
 timeout  = "15m"
+
+[git]
+timeout = "5m"             # tối đa cho MỖI lệnh git / gh herd chạy; phải > 0
 
 [merge]
 strategy = "rebase"        # rebase (rồi fast-forward) | merge | squash | pr
@@ -310,12 +332,12 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 
 - `rebase` (mặc định): rebase branch của run lên `main` (xung đột → đánh dấu conflict, task giữ `Picked`), verify lại (`verify-merge.json`), hỏi `Fast-forward main to <sha> (...)? [y/N]`, rồi fast-forward `main`.
 - `merge` / `squash`: dựng commit ứng viên bằng `git merge-tree --write-tree` + `commit-tree` (**cần git >= 2.38**; không đụng worktree hay ref), verify trên commit đó trong worktree tạm `{worktree_root}/.merge-{task}` (luôn bị xoá sau đó), xác nhận, rồi fast-forward `main` đúng tới commit đã xác nhận. Xung đột → đánh dấu conflict, task giữ `Picked`. `merge` tạo merge commit `herd: merge {title} ({task}, {profile})`; `squash` gộp thành một commit `herd: {title} ({task}, {profile})`.
-- `pr`: rebase lên `main` local, verify, xác nhận, push `--force-with-lease` (tắt hook) lên `merge.remote` (mặc định `origin`) rồi `gh pr create`. URL PR lưu trên task và hiện trong `herd status` dạng `pr <url>`. **Task giữ `Picked` cho tới khi PR được merge _và_ `main` local chứa commit merge**: sau khi PR merge trên GitHub, chạy `git pull` rồi `herd merge <task>` — lần này herd gọi `gh pr view`; PR `MERGED` và `main` local đã có commit merge → task thành `Merged` (không cần `--yes`, không push, không đổi `main`); PR `MERGED` nhưng `main` local chưa cập nhật → lỗi nhắc `git pull`; PR `CLOSED` → xoá URL PR; PR còn `OPEN` → push lại sau khi xác nhận. URL PR bị xoá khi chọn run khác (`pick`) hoặc `reassign`. Với `strategy = "pr"`, `merge.remote` phải là repo mà `gh` coi là mặc định (`gh` tự xác định repo đích). Khi PR đã `MERGED` mà worktree còn thay đổi chưa commit hoặc nhánh còn commit chưa có trên `main`, task vẫn thành `Merged` nhưng herd **giữ lại** worktree và nhánh (kèm cảnh báo) thay vì xoá. Cần `gh` đã đăng nhập (herd không đọc token của `gh`).
+- `pr`: rebase lên `main` local, verify, xác nhận, push `--force-with-lease` (tắt hook) lên `merge.remote` (mặc định `origin`) rồi `gh pr create`. URL PR lưu trên task và hiện trong `herd status` dạng `pr <url>`. **Task giữ `Picked` cho tới khi PR được merge _và_ `main` local chứa commit merge**: sau khi PR merge trên GitHub, chạy `git pull` rồi `herd merge <task>` — lần này herd gọi `gh pr view`; PR `MERGED` và `main` local đã có commit merge → task thành `Merged` (không cần `--yes`, không push, không đổi `main`); PR `MERGED` nhưng `main` local chưa cập nhật → lỗi nhắc `git pull`; PR `CLOSED` → xoá URL PR; PR còn `OPEN` → push lại sau khi xác nhận. URL PR bị xoá khi chọn run khác (`pick`) hoặc `reassign`. Với `strategy = "pr"`, `merge.remote` phải là repo mà `gh` coi là mặc định (`gh` tự xác định repo đích). Khi PR đã `MERGED` mà worktree còn thay đổi chưa commit, nhánh còn commit chưa có trên `main` (bình thường sau squash / rebase merge trên GitHub), hoặc không kiểm tra được worktree, task vẫn thành `Merged` nhưng herd **giữ lại** worktree và nhánh kèm cảnh báo theo đúng lý do (`warning: kept … : …`; cả khi worktree đã mất thì vẫn giữ nhánh nếu nó còn commit chưa có trên `main`) thay vì xoá. Nếu `gh pr create` lỗi, herd tìm PR đang mở của nhánh và ghi nhận nó (`found open pull request <url>; recorded it`). `pick` run khác hoặc `reassign` mà task đang có PR mở thì in `note: pull request <url> is still open; close it on GitHub if you no longer need it` (herd không tự đóng PR). Cần `gh` đã đăng nhập (herd không đọc token của `gh`).
 
 ### Huỷ / sửa task đang chờ, `plan amend`
 
 - `herd task cancel <task>` và `herd task edit <task> [--title] [--prompt] [--scope ... | --clear-scope] [--agents a,b] [--allow-overlap true|false]` chỉ áp dụng cho task **còn trong hàng đợi** (`Pending` / `Blocked` và chưa có run nào; kiểm tra lại trong transaction ghi), và không cho task thuộc plan (báo dùng `plan amend`). Từ chối bên trong run của agent. `task edit` xong thì đẩy hàng đợi lại.
-- `herd plan amend <plan> [--yes]` sửa plan **đã duyệt**: mở bản nháp `.herd/plans/<plan>.amend.toml` trong editor (giữ lại nếu có lỗi bất kỳ; đổi tên đè lên file plan khi thành công). Thêm task, sửa hoặc huỷ task còn chờ; từ chối đổi task đã bắt đầu hay dùng lại id của task đã huỷ. Tất cả trong một transaction; lệnh verify ngoài `herd.toml` của task thêm / sửa phải xác nhận (như `plan approve`).
+- `herd plan amend <plan> [--yes]` sửa plan **đã duyệt**: mở bản nháp `.herd/plans/<plan>.amend.toml` trong editor (giữ lại nếu có lỗi bất kỳ; đổi tên đè lên file plan khi thành công). Thêm task, sửa hoặc huỷ task còn chờ; từ chối đổi task đã bắt đầu, sửa / huỷ task không thuộc plan, hay dùng lại id của task đã huỷ. Tất cả trong một transaction; lệnh verify ngoài `herd.toml` của task thêm / sửa phải xác nhận (như `plan approve`).
 
 ### `herd reassign`
 
@@ -351,7 +373,8 @@ Run mới **chạy ngay** theo luật hàng đợi trong một transaction, ho�
 - Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID` (chặn này có giới hạn đã nêu ở trên: agent có pty vượt được bằng `env -u HERD_RUN_ID`, nên chỉ ngăn lỗi vô tình). herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
 - Với hàng đợi (M2), run có thể khởi chạy khi bạn không ngồi trước máy: chạy `herd profile check` **trước** `herd plan approve`.
 - **Giới hạn M3 còn mở:** adapter Codex / `local` chưa được thử với CLI thật; prompt của lượt probe viết "Use the Bash tool" (cách nói của claude) nên chưa rõ agy / codex thật có phát sinh yêu cầu `COMMAND` không; prompt của `exec` đi qua biến môi trường (prompt `reassign` rất lớn có thể chạm giới hạn đối số trên Linux). Agy: MCP toàn cục luôn hỏi; cô lập `home` của agy chưa kiểm chứng với CLI thật.
-- **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver); không có timeout cho lệnh git của herd.
+- **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver); (M5) mỗi lệnh git / gh của herd có timeout `[git].timeout`.
+- Timeout git / gh (M5): `[git].timeout` (mặc định `5m`) áp cho mọi lệnh git và gh herd chạy; quá hạn thì cả process group bị SIGKILL và lệnh báo `git … timed out after N s` (không retry). Sau khi tiến trình con thoát, herd chờ tối đa 500 ms cho pipe đóng nên tiến trình con cháu tách rời không làm herd treo. Đường dẫn `config_dir` / `home` của các profile không được lồng nhau.
 - Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
 
 ## Chính sách nhà cung cấp
@@ -379,7 +402,7 @@ herd/
 │   │   (MCP server ask_user = herd-cli/src/mcp.rs; reassign = herd-cli/src/reassign.rs)
 │   ├── herd-verify/           # chạy verify commands, thu kết quả
 │   ├── herd-store/            # SQLite: plans, tasks, runs, requests; transcript JSONL
-│   └── herd-cli/              # clap CLI, supervisor (herd __supervise); ratatui TUI sau
+│   └── herd-cli/              # clap CLI, supervisor (herd __supervise); ratatui TUI (`herd tui`)
 └── docs/
     ├── PLAN.md                # kết quả khảo sát M-1
     ├── m1/                    # fixture + script thử của M-1
@@ -387,7 +410,7 @@ herd/
     └── superpowers/specs/     # tài liệu thiết kế
 ```
 
-Crate dự kiến: `tokio`, `serde` / `serde_json`, `toml`, `clap`, `sqlx` (SQLite), `tracing`, một thư viện MCP server, `shell-words`, `ratatui` (giai đoạn sau).
+Crate dự kiến: `tokio`, `serde` / `serde_json`, `toml`, `clap`, `sqlx` (SQLite), `tracing`, một thư viện MCP server, `shell-words`, `ratatui`.
 
 ## Roadmap
 
@@ -424,7 +447,12 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [x] Hoàn thiện lõi: `merge.strategy` = `rebase` | `merge` | `squash` | `pr` (qua `gh`, `merge.remote`); `task cancel` / `task edit` / `plan amend`; kiểm tra CLI của profile khi bắt đầu run (lỗi → run `Failed(profile-unavailable)`, profile `unavailable` tới khi `profile check` đạt lại)
 - [x] Nhiều profile Antigravity bằng `home` riêng (`--app-data-dir` / `--gemini-dir`) — code xong, **chờ kiểm chứng thủ công** (`docs/m4/probes/agy_isolation.md`)
 - [ ] Nghiệm thu `pr` với một PR thật — xem `docs/PLAN.md`
-- [ ] TUI (ratatui), sandbox Linux, daemon nếu cần realtime
+
+**M5 — TUI và timeout**
+- [x] `herd tui`: xem task / run / request, log, diff, duyệt / từ chối / trả lời (`answer --all`) trong hộp duyệt
+- [x] `[git] timeout` cho mọi lệnh git / gh; sửa lỗi nhỏ của M4 (giữ nhánh theo lý do, ghi nhận PR đã mở, ghi chú PR còn mở, `plan amend` chỉ động tới task của plan, không lồng `config_dir` / `home`)
+- [ ] Nghiệm thu thủ công `herd tui` với run thật — xem `docs/PLAN.md`
+- [ ] Sandbox Linux, daemon nếu cần realtime, park-and-resume (`blocking_approval = false`), resume phiên sau khi supervisor chết
 
 ## Non-goals
 
