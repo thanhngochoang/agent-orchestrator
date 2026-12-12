@@ -49,3 +49,37 @@ fn large_output_does_not_deadlock() {
     let o = output_with_timeout(&mut c, Duration::from_secs(10)).unwrap();
     assert_eq!(o.stdout.len(), 1_000_000);
 }
+
+/// A shell snippet that sleeps 30 s in its own session, or None if no tool.
+fn detached_sleep() -> Option<&'static str> {
+    let has = |b: &str| Command::new(b).arg("--version").output().is_ok();
+    if has("python3") {
+        Some("python3 -c 'import os,time; os.setsid(); time.sleep(30)'")
+    } else if has("perl") {
+        Some("perl -e 'use POSIX; setsid(); sleep 30'")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn detached_descendant_does_not_hang_normal_exit() {
+    let Some(d) = detached_sleep() else { return };
+    let mut c = Command::new("sh");
+    c.args(["-c", &format!("({d}) & echo started")]);
+    let start = Instant::now();
+    let o = output_with_timeout(&mut c, Duration::from_secs(10)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(o.stdout, b"started\n");
+}
+
+#[test]
+fn detached_descendant_does_not_hang_timeout() {
+    let Some(d) = detached_sleep() else { return };
+    let mut c = Command::new("sh");
+    c.args(["-c", &format!("({d}) & sleep 30")]);
+    let start = Instant::now();
+    let r = output_with_timeout(&mut c, Duration::from_millis(300));
+    assert!(matches!(r, Err(RunError::TimedOut)));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}

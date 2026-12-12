@@ -34,9 +34,10 @@ pub mod proc;
 static COMMAND_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(300_000);
 
-/// Deadline for each git (and gh) command herd runs; default 300 s.
+/// Deadline for each git (and gh) command herd runs; default 300 s. A zero
+/// duration is clamped to 1 ms.
 pub fn set_command_timeout(d: std::time::Duration) {
-    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1);
     COMMAND_TIMEOUT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
