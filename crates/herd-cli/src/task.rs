@@ -307,6 +307,9 @@ pub struct EditArgs {
 /// `herd task edit`: changes a queued task, then dispatches (the new scope
 /// or agents may let it start now). Returns the text to print and the exit code.
 pub async fn edit_task(paths: &HerdPaths, task: &str, args: EditArgs) -> Result<(String, i32)> {
+    if std::env::var_os("HERD_RUN_ID").is_some() {
+        bail!("refusing to change tasks from inside an agent run");
+    }
     if args.scope.is_empty()
         && !args.clear_scope
         && args.title.is_none()

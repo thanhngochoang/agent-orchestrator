@@ -290,6 +290,27 @@ impl HerdConfig {
                 }
             }
         }
+        let all: Vec<(&String, &PathBuf)> = self
+            .profiles
+            .iter()
+            .flat_map(|(id, p)| {
+                [&p.config_dir, &p.home]
+                    .into_iter()
+                    .flatten()
+                    .map(move |d| (id, d))
+            })
+            .collect();
+        for (i, (ida, a)) in all.iter().enumerate() {
+            for (idb, b) in &all[i + 1..] {
+                if ida != idb && (a.starts_with(b) || b.starts_with(a)) && a != b {
+                    return invalid(format!(
+                        "profiles.{ida} and profiles.{idb} use nested paths {} and {}",
+                        a.display(),
+                        b.display()
+                    ));
+                }
+            }
+        }
         if let Some(planner) = &self.routing.planner
             && !self.profiles.contains_key(planner)
         {
@@ -504,6 +525,22 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn nested_profile_paths_invalid() {
+        let t = |a: &str, b: &str| {
+            HerdConfig::from_toml_str(&format!(
+                "[profiles.a]\nkind = \"codex\"\nhome = \"{a}\"\n[profiles.b]\nkind = \"claude\"\nconfig_dir = \"{b}\"\n"
+            ))
+        };
+        match t("/x", "/x/y") {
+            Err(ConfigError::Invalid(m)) => {
+                assert!(m.contains("use nested paths /x and /x/y"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(t("/x", "/xy").is_ok());
     }
 
     #[test]

@@ -1389,6 +1389,20 @@ impl Store {
             return Err(StoreError::InvalidPlanState(current));
         }
         for t in a.update.iter().map(|(t, _)| t).chain(&a.cancel) {
+            let owner: Option<Option<i64>> =
+                sqlx::query_scalar("SELECT plan_seq FROM tasks WHERE seq = ?")
+                    .bind(task_seq(t)?)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            match owner {
+                None => return Err(StoreError::NotFound(format!("task {t}"))),
+                Some(o) if o != Some(plan_seq(plan)?) => {
+                    return Err(StoreError::Refused(format!(
+                        "task {t} does not belong to plan {plan}"
+                    )));
+                }
+                Some(_) => {}
+            }
             ensure_queued_on(&mut tx, t).await?;
         }
         let rows = sqlx::query(

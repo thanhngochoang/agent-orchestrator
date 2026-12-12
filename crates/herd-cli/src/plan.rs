@@ -307,7 +307,12 @@ async fn unusable_profiles(store: &Store, specs: &[PlannedTaskSpec]) -> Result<V
 
 /// Lists verify commands of `specs` that are not in herd.toml and asks the
 /// user to allow them (`--yes`, or `[y/N]` on a TTY). `Ok(false)` = declined.
-fn confirm_foreign_verify(specs: &[PlannedTaskSpec], cfg: &HerdConfig, yes: bool) -> Result<bool> {
+fn confirm_foreign_verify(
+    specs: &[PlannedTaskSpec],
+    cfg: &HerdConfig,
+    yes: bool,
+    action: &str,
+) -> Result<bool> {
     let foreign = foreign_verify(specs, cfg);
     if foreign.is_empty() {
         return Ok(true);
@@ -320,6 +325,11 @@ fn confirm_foreign_verify(specs: &[PlannedTaskSpec], cfg: &HerdConfig, yes: bool
         return Ok(true);
     }
     if !stdin_is_tty() {
+        if action == "amend" {
+            bail!(
+                "refusing to apply plan verify commands without confirmation; pass --yes (the draft is kept)"
+            );
+        }
         bail!("refusing to approve plan verify commands without confirmation; pass --yes");
     }
     confirm("Allow these commands to run as verify? [y/N] ")
@@ -343,7 +353,7 @@ pub async fn plan_approve(paths: &HerdPaths, plan: &str, yes: bool) -> Result<St
     if !errors.is_empty() {
         bail!("{}", invalid_text(&errors).trim_end());
     }
-    if !confirm_foreign_verify(&specs, &cfg, yes)? {
+    if !confirm_foreign_verify(&specs, &cfg, yes, "approve")? {
         return Ok(format!("plan {} not approved\n", rec.id));
     }
 
@@ -569,7 +579,7 @@ pub async fn plan_amend(paths: &HerdPaths, plan: &str, yes: bool) -> Result<(Str
     if !errors.is_empty() {
         return Ok((invalid_text(&errors) + &retry, 1));
     }
-    if !confirm_foreign_verify(&touched, &cfg, yes)? {
+    if !confirm_foreign_verify(&touched, &cfg, yes, "amend")? {
         return Ok((format!("plan {} not amended\n", rec.id), 0));
     }
 

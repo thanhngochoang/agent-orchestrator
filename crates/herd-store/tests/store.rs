@@ -1332,6 +1332,26 @@ async fn amend_plan_updates_and_cancels() {
 }
 
 #[tokio::test]
+async fn amend_plan_refuses_foreign_task() {
+    let (_d, s) = open_tmp().await;
+    let p = approved_plan(&s, &[planned("a", &[])]).await;
+    let loose = s.create_task("loose", "p", &[]).await.unwrap();
+    let amend = PlanAmendment {
+        add: vec![planned("n", &[])],
+        cancel: vec![loose.clone()],
+        ..Default::default()
+    };
+    let e = s.amend_plan(&p, &amend, 9).await.unwrap_err();
+    assert!(e.to_string().contains("does not belong to plan"), "{e}");
+    assert!(e.to_string().contains(loose.as_str()), "{e}");
+    assert_eq!(s.list_tasks().await.unwrap().len(), 2);
+    assert_eq!(
+        s.get_task(&loose).await.unwrap().unwrap().state,
+        TaskState::Pending
+    );
+}
+
+#[tokio::test]
 async fn amend_is_atomic_when_a_task_started_meanwhile() {
     let (_d, s) = open_tmp().await;
     let p = approved_plan(&s, &[planned("a", &[])]).await;

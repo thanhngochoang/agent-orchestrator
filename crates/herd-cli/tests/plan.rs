@@ -979,7 +979,7 @@ async fn plan_amend_no_changes() {
 }
 
 #[tokio::test]
-async fn plan_amend_foreign_verify_needs_yes() {
+async fn amend_without_tty_or_yes_names_amend() {
     let env = approved_one_task().await;
     let ed = amend_editor(
         &env,
@@ -992,7 +992,7 @@ async fn plan_amend_foreign_verify_needs_yes() {
         .assert()
         .failure()
         .stderr(contains(
-            "refusing to approve plan verify commands without confirmation; pass --yes",
+            "refusing to apply plan verify commands without confirmation; pass --yes (the draft is kept)",
         ));
     assert_eq!(env.store().await.list_tasks().await.unwrap().len(), 1);
     assert!(env.paths.herd_dir.join("plans/plan-1.amend.toml").exists());

@@ -347,3 +347,11 @@ async fn protocol_error_scrubbed_in_supervisor_log() {
     );
     assert!(!log.contains(&token), "{log}");
 }
+
+#[test]
+fn agy_login_without_home_is_bare() {
+    let env = TestEnv::with_fake_cli("ag", "antigravity", "exit 0\n", "");
+    env.herd(["profile", "login", "ag"]).assert().success();
+    let argv = std::fs::read_to_string(env.cli_dir("ag").join("argv.txt")).unwrap();
+    assert_eq!(argv, "");
+}

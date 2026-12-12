@@ -468,3 +468,16 @@ async fn task_cancel_refused_inside_agent() {
     assert_eq!(t.state, herd_core::state::TaskState::Pending);
     env.kill_runs().await;
 }
+
+#[tokio::test]
+async fn task_edit_inside_agent_refused_first() {
+    let env = two_scoped(SLEEP30);
+    env.herd(["task", "edit", "task-2"])
+        .env("HERD_RUN_ID", "task-1-e")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "refusing to change tasks from inside an agent run",
+        ));
+    env.kill_runs().await;
+}
