@@ -878,3 +878,143 @@ async fn planner_prompt_lists_every_profile_kind() {
     );
     env.kill_runs().await;
 }
+
+// ---- amend ----
+
+/// Approves a one-task plan `plan-1` (task a -> task-1) with exec profile p.
+async fn approved_one_task() -> TestEnv {
+    let env = exec_env();
+    draft_plan(&env, "[[task]]\nid=\"a\"\ntitle=\"A\"\nagents=[\"p\"]\n").await;
+    env.herd(["plan", "approve", "plan-1"]).assert().success();
+    env
+}
+
+fn amend_editor(env: &TestEnv, name: &str, body: &str) -> std::path::PathBuf {
+    let ed = env.herd_home.join(name);
+    common::write_executable(&ed, &format!("#!/bin/sh\n{body}\n"));
+    ed
+}
+
+const APPEND_C: &str = "printf '[[task]]\\nid=\"c\"\\ntitle=\"C\"\\nagents=[\"p\"]\\n' >> \"$1\"";
+
+#[tokio::test]
+async fn plan_amend_adds_task_and_dispatches() {
+    let env = approved_one_task().await;
+    let ed = amend_editor(&env, "ed.sh", APPEND_C);
+    let out = out_of(
+        &env.herd(["plan", "amend", "plan-1"])
+            .env_remove("VISUAL")
+            .env("EDITOR", &ed)
+            .assert()
+            .success(),
+    );
+    assert!(out.contains("+ c -> task-2\n"), "{out}");
+    assert!(out.contains("started task-2-"), "{out}");
+    let t = env.store().await.get_task(&tid(2)).await.unwrap().unwrap();
+    assert_eq!(t.plan_task.as_deref(), Some("c"));
+    assert!(plan_file(&env, "plan-1").contains("id=\"c\""));
+    assert!(!env.paths.herd_dir.join("plans/plan-1.amend.toml").exists());
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn plan_amend_invalid_keeps_copy() {
+    let env = approved_one_task().await;
+    let before = plan_file(&env, "plan-1");
+    let bad = amend_editor(&env, "bad.sh", "printf '[[task' >> \"$1\"");
+    env.herd(["plan", "amend", "plan-1"])
+        .env_remove("VISUAL")
+        .env("EDITOR", &bad)
+        .assert()
+        .code(1)
+        .stdout(contains("invalid:"))
+        .stdout(contains(
+            "edit again with: herd plan amend plan-1; discard with: rm ",
+        ));
+    let copy = env.paths.herd_dir.join("plans/plan-1.amend.toml");
+    assert!(copy.exists());
+    assert_eq!(plan_file(&env, "plan-1"), before);
+    assert_eq!(env.store().await.list_tasks().await.unwrap().len(), 1);
+    // Re-running opens the kept copy (the editor sees the broken text).
+    let probe = amend_editor(
+        &env,
+        "probe.sh",
+        "grep -q '^\\[\\[task$' \"$1\" || exit 3\nprintf '\\n' >> \"$1\"",
+    );
+    env.herd(["plan", "amend", "plan-1"])
+        .env_remove("VISUAL")
+        .env("EDITOR", &probe)
+        .assert()
+        .code(1)
+        .stdout(contains("invalid:"));
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn plan_amend_no_changes() {
+    let env = approved_one_task().await;
+    let ed = amend_editor(&env, "noop.sh", "exit 0");
+    env.herd(["plan", "amend", "plan-1"])
+        .env_remove("VISUAL")
+        .env("EDITOR", &ed)
+        .assert()
+        .success()
+        .stdout(contains("no changes"));
+    assert!(!env.paths.herd_dir.join("plans/plan-1.amend.toml").exists());
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn plan_amend_foreign_verify_needs_yes() {
+    let env = approved_one_task().await;
+    let ed = amend_editor(
+        &env,
+        "v.sh",
+        "printf '[[task]]\\nid=\"c\"\\ntitle=\"C\"\\nagents=[\"p\"]\\nverify=[\"make lint\"]\\n' >> \"$1\"",
+    );
+    env.herd(["plan", "amend", "plan-1"])
+        .env_remove("VISUAL")
+        .env("EDITOR", &ed)
+        .assert()
+        .failure()
+        .stderr(contains(
+            "refusing to approve plan verify commands without confirmation; pass --yes",
+        ));
+    assert_eq!(env.store().await.list_tasks().await.unwrap().len(), 1);
+    assert!(env.paths.herd_dir.join("plans/plan-1.amend.toml").exists());
+    // The kept copy already holds the change: a no-op editor with --yes applies it.
+    let noop = amend_editor(&env, "noop.sh", "exit 0");
+    env.herd(["plan", "amend", "plan-1", "--yes"])
+        .env_remove("VISUAL")
+        .env("EDITOR", &noop)
+        .assert()
+        .success()
+        .stdout(contains("  c: make lint"))
+        .stdout(contains("+ c -> task-2"));
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn plan_amend_refuses_draft_plan() {
+    let env = exec_env();
+    draft_plan(&env, &two_task_plan()).await;
+    env.herd(["plan", "amend", "plan-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "plan plan-1 is draft; only approved plans can be amended (use herd plan edit for drafts)",
+        ));
+}
+
+#[tokio::test]
+async fn plan_amend_refused_inside_agent() {
+    let env = approved_one_task().await;
+    env.herd(["plan", "amend", "plan-1"])
+        .env("HERD_RUN_ID", "task-9-p")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "refusing to amend a plan from inside an agent run",
+        ));
+    env.kill_runs().await;
+}

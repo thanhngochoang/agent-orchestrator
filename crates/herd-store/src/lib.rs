@@ -129,6 +129,16 @@ pub struct PlannedTask {
     pub depends_on: Vec<String>,
 }
 
+/// Changes to an approved plan: `add` (topologically ordered, inserted
+/// first), `update` (queued tasks replaced by the given definition) and
+/// `cancel` (queued tasks discarded).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlanAmendment {
+    pub add: Vec<PlannedTask>,
+    pub update: Vec<(TaskId, PlannedTask)>,
+    pub cancel: Vec<TaskId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanRecord {
     pub id: PlanId,
@@ -411,6 +421,10 @@ fn task_seq(id: &TaskId) -> Result<i64> {
         .strip_prefix("task-")
         .and_then(|n| n.parse().ok())
         .ok_or_else(|| corrupt("task id", id))
+}
+
+fn to_json<T: serde::Serialize + ?Sized>(what: &str, v: &T) -> Result<String> {
+    serde_json::to_string(v).map_err(|e| corrupt(what, e))
 }
 
 /// Inserts a task; the id is allocated atomically with the insert.
@@ -1292,6 +1306,128 @@ impl Store {
             .await?;
         tx.commit().await?;
         Ok(ids)
+    }
+
+    /// Applies `a` to an `Approved` plan in one transaction. Every task in
+    /// `update` / `cancel` must still be queued (`pending|blocked`, no run),
+    /// else `TaskState` and nothing is written. Local ids in `depends_on`
+    /// resolve against the plan's non-discarded tasks (not those being
+    /// cancelled) plus `add`. Returns the (local id, task) pairs of added tasks.
+    pub async fn amend_plan(
+        &self,
+        plan: &PlanId,
+        a: &PlanAmendment,
+        _now_ms: i64,
+    ) -> Result<Vec<(String, TaskId)>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = plan_state_on(&mut tx, plan).await?;
+        if current != PlanState::Approved {
+            return Err(StoreError::InvalidPlanState(current));
+        }
+        for t in a.update.iter().map(|(t, _)| t).chain(&a.cancel) {
+            ensure_queued_on(&mut tx, t).await?;
+        }
+        let rows = sqlx::query(
+            "SELECT seq, plan_task FROM tasks WHERE plan_seq = ? AND plan_task IS NOT NULL \
+             AND state != 'discarded' AND kind = 'work'",
+        )
+        .bind(plan_seq(plan)?)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut ids: Vec<(String, TaskId)> = Vec::new();
+        for r in &rows {
+            let id = task_id_from_seq(r.try_get("seq")?)?;
+            if !a.cancel.contains(&id) {
+                ids.push((r.try_get("plan_task")?, id));
+            }
+        }
+        let resolve = |ids: &[(String, TaskId)], pt: &PlannedTask| -> Result<Vec<TaskId>> {
+            pt.depends_on
+                .iter()
+                .map(|d| {
+                    ids.iter()
+                        .find(|(l, _)| l == d)
+                        .map(|(_, id)| id.clone())
+                        .ok_or_else(|| {
+                            StoreError::InvalidPlan(format!(
+                                "task {:?} depends on {d:?}, which is not a task of the plan",
+                                pt.local_id
+                            ))
+                        })
+                })
+                .collect()
+        };
+        let mut added = Vec::with_capacity(a.add.len());
+        for pt in &a.add {
+            if ids.iter().any(|(l, _)| *l == pt.local_id) {
+                return Err(StoreError::InvalidPlan(format!(
+                    "duplicate task id {:?}",
+                    pt.local_id
+                )));
+            }
+            let deps = resolve(&ids, pt)?;
+            let state = if deps.is_empty() {
+                TaskState::Pending
+            } else {
+                TaskState::Blocked
+            };
+            let id = insert_task(
+                &mut tx,
+                &pt.task,
+                Some(plan),
+                Some(&pt.local_id),
+                &deps,
+                state,
+            )
+            .await?;
+            ids.push((pt.local_id.clone(), id.clone()));
+            added.push((pt.local_id.clone(), id));
+        }
+        for (task, pt) in &a.update {
+            if pt.task.agents.is_empty() {
+                return Err(StoreError::InvalidTask("no agents".into()));
+            }
+            for (i, p) in pt.task.agents.iter().enumerate() {
+                if pt.task.agents[..i].contains(p) {
+                    return Err(StoreError::InvalidTask(format!("profile {p} listed twice")));
+                }
+            }
+            let deps = resolve(&ids, pt)?;
+            let state = if deps.is_empty() {
+                TaskState::Pending
+            } else {
+                TaskState::Blocked
+            };
+            sqlx::query(
+                "UPDATE tasks SET title = ?, prompt = ?, scope = ?, agents = ?, depends_on = ?, \
+                 verify = ?, allow_overlap = ?, state = ? WHERE seq = ?",
+            )
+            .bind(&pt.task.title)
+            .bind(&pt.task.prompt)
+            .bind(to_json("scope", &pt.task.scope)?)
+            .bind(to_json("agents", &pt.task.agents)?)
+            .bind(to_json("depends_on", &deps)?)
+            .bind(
+                pt.task
+                    .verify
+                    .as_ref()
+                    .map(|v| to_json("verify", v))
+                    .transpose()?,
+            )
+            .bind(i64::from(pt.task.allow_overlap))
+            .bind(task_state_str(state))
+            .bind(task_seq(task)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for task in &a.cancel {
+            sqlx::query("UPDATE tasks SET state = 'discarded' WHERE seq = ?")
+                .bind(task_seq(task)?)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(added)
     }
 
     /// Read-only view for the scheduler.

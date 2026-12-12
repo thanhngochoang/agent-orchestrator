@@ -222,6 +222,13 @@ enum PlanCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Edit an approved plan: add tasks, change or cancel queued ones
+    Amend {
+        plan: String,
+        /// Also allow verify commands that are not in herd.toml
+        #[arg(long)]
+        yes: bool,
+    },
     /// Reject a draft plan
     Reject { plan: String },
 }
@@ -364,6 +371,11 @@ fn run(cli: Cli) -> Result<i32> {
                         block_on(herd_cli::plan::plan_approve(&paths, &plan, yes))?
                     );
                     Ok(0)
+                }
+                PlanCmd::Amend { plan, yes } => {
+                    let (out, code) = block_on(herd_cli::plan::plan_amend(&paths, &plan, yes))?;
+                    print!("{out}");
+                    Ok(code)
                 }
                 PlanCmd::Reject { plan } => {
                     print!("{}", block_on(herd_cli::plan::plan_reject(&paths, &plan))?);

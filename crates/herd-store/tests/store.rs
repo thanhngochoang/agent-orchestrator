@@ -1,7 +1,7 @@
 use herd_core::ids::{PlanId, ProfileId, RunId, TaskId};
 use herd_core::request::{Ask, ProfileStatus, RequestKind, RequestState};
 use herd_core::state::{FailureKind, PlanState, RunState, TaskKind, TaskState};
-use herd_store::{NewTask, PlannedTask, Store, StoreError};
+use herd_store::{NewTask, PlanAmendment, PlannedTask, Store, StoreError};
 use tempfile::TempDir;
 
 async fn open_tmp() -> (TempDir, Store) {
@@ -1242,4 +1242,104 @@ async fn edit_refuses_running_task() {
         other => panic!("{other:?}"),
     }
     assert_eq!(s.get_task(&t).await.unwrap().unwrap().title, "t");
+}
+
+async fn approved_plan(s: &Store, tasks: &[PlannedTask]) -> PlanId {
+    let p = s.create_plan("g", 1).await.unwrap();
+    s.set_plan_state(&p, &[PlanState::Drafting], PlanState::Draft, 2)
+        .await
+        .unwrap();
+    s.approve_plan(&p, tasks, 3).await.unwrap();
+    p
+}
+
+#[tokio::test]
+async fn amend_plan_inserts_with_deps_on_existing() {
+    let (_d, s) = open_tmp().await;
+    let p = approved_plan(&s, &[planned("a", &[])]).await;
+    let a = TaskId::from_seq(1);
+    let r = s.create_run(&a, &pid("a")).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Running).await.unwrap();
+    s.set_run_state(
+        &r.id,
+        &RunState::Done {
+            verify_passed: None,
+        },
+    )
+    .await
+    .unwrap();
+    s.set_task_picked(&a, Some(&r.id)).await.unwrap();
+    s.set_task_merged(&a).await.unwrap();
+    let amend = PlanAmendment {
+        add: vec![planned("n", &["a"])],
+        ..Default::default()
+    };
+    let ids = s.amend_plan(&p, &amend, 9).await.unwrap();
+    assert_eq!(ids, vec![("n".to_string(), TaskId::from_seq(2))]);
+    let n = s.get_task(&ids[0].1).await.unwrap().unwrap();
+    assert_eq!(n.state, TaskState::Blocked);
+    assert_eq!(n.depends_on, vec![a]);
+    assert_eq!(n.plan, Some(p));
+    assert_eq!(n.plan_task.as_deref(), Some("n"));
+    s.claim(|_| vec![]).await.unwrap();
+    assert_eq!(
+        s.get_task(&ids[0].1).await.unwrap().unwrap().state,
+        TaskState::Pending
+    );
+}
+
+#[tokio::test]
+async fn amend_plan_updates_and_cancels() {
+    let (_d, s) = open_tmp().await;
+    let p = approved_plan(&s, &[planned("a", &[]), planned("b", &["a"])]).await;
+    let mut changed = planned("a", &[]);
+    changed.task.title = "new title".into();
+    let amend = PlanAmendment {
+        update: vec![(TaskId::from_seq(1), changed)],
+        cancel: vec![TaskId::from_seq(2)],
+        ..Default::default()
+    };
+    s.amend_plan(&p, &amend, 9).await.unwrap();
+    let a = s.get_task(&TaskId::from_seq(1)).await.unwrap().unwrap();
+    assert_eq!(a.title, "new title");
+    assert_eq!(a.state, TaskState::Pending);
+    assert_eq!(
+        s.get_task(&TaskId::from_seq(2))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        TaskState::Discarded
+    );
+}
+
+#[tokio::test]
+async fn amend_is_atomic_when_a_task_started_meanwhile() {
+    let (_d, s) = open_tmp().await;
+    let p = approved_plan(&s, &[planned("a", &[])]).await;
+    let a = TaskId::from_seq(1);
+    s.claim(|_| vec![a.clone()]).await.unwrap();
+    let mut changed = planned("a", &[]);
+    changed.task.title = "new".into();
+    let amend = PlanAmendment {
+        add: vec![planned("n", &[])],
+        update: vec![(a.clone(), changed)],
+        cancel: vec![],
+    };
+    match s.amend_plan(&p, &amend, 9).await {
+        Err(StoreError::TaskState { task, .. }) => assert_eq!(task, "task-1"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.list_tasks().await.unwrap().len(), 1);
+    assert_ne!(s.get_task(&a).await.unwrap().unwrap().title, "new");
+}
+
+#[tokio::test]
+async fn amend_plan_requires_approved() {
+    let (_d, s) = open_tmp().await;
+    let p = s.create_plan("g", 1).await.unwrap();
+    assert!(matches!(
+        s.amend_plan(&p, &PlanAmendment::default(), 1).await,
+        Err(StoreError::InvalidPlanState(PlanState::Drafting))
+    ));
 }

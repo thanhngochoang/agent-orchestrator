@@ -4,10 +4,11 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
 use herd_core::config::HerdConfig;
+use herd_core::ids::TaskId;
 use herd_core::ids::{PlanId, ProfileId};
 use herd_core::plan::{PlannedTaskSpec, foreign_verify, parse_plan};
-use herd_core::state::{PlanState, RunState, TaskKind};
-use herd_store::{NewTask, PlanRecord, PlannedTask, Store, StoreError, TaskRecord};
+use herd_core::state::{PlanState, RunState, TaskKind, TaskState};
+use herd_store::{NewTask, PlanAmendment, PlanRecord, PlannedTask, Store, StoreError, TaskRecord};
 
 use crate::dispatch::{dispatch, load_config, waiting_reasons};
 use crate::inbox::sanitise;
@@ -236,15 +237,8 @@ fn require_draft(rec: &PlanRecord, verb: &str) -> Result<()> {
     Ok(())
 }
 
-/// `herd plan edit <plan>`: runs the editor, then validates like `show`.
-/// Returns the text to print and the exit code (1 when the file is invalid).
-pub async fn plan_edit(paths: &HerdPaths, plan: &str) -> Result<(String, i32)> {
-    let (_store, rec) = load_plan(paths, plan).await?;
-    require_draft(&rec, "edited")?;
-    let file = plan_path(paths, &rec.id);
-    if !file.exists() {
-        bail!("plan file {} is missing", file.display());
-    }
+/// Opens `file` in `$VISUAL` / `$EDITOR` (default `vi`); fails if it exits non-zero.
+fn run_editor(file: &std::path::Path) -> Result<()> {
     let editor = ["VISUAL", "EDITOR"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
@@ -254,11 +248,24 @@ pub async fn plan_edit(paths: &HerdPaths, plan: &str) -> Result<(String, i32)> {
         .arg("-c")
         .arg("$0 \"$1\"")
         .arg(&editor)
-        .arg(&file)
+        .arg(file)
         .status()?;
     if !status.success() {
         bail!("editor exited with {status}");
     }
+    Ok(())
+}
+
+/// `herd plan edit <plan>`: runs the editor, then validates like `show`.
+/// Returns the text to print and the exit code (1 when the file is invalid).
+pub async fn plan_edit(paths: &HerdPaths, plan: &str) -> Result<(String, i32)> {
+    let (_store, rec) = load_plan(paths, plan).await?;
+    require_draft(&rec, "edited")?;
+    let file = plan_path(paths, &rec.id);
+    if !file.exists() {
+        bail!("plan file {} is missing", file.display());
+    }
+    run_editor(&file)?;
     let cfg = load_config(paths)?;
     let (out, ok) = validation_text(paths, &rec.id, &cfg)?;
     Ok((out, i32::from(!ok)))
@@ -389,5 +396,361 @@ pub async fn plan_reject(paths: &HerdPaths, plan: &str) -> Result<String> {
             s.as_str()
         ),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// What `herd plan amend` will do, computed from the edited plan file and
+/// the plan's tasks.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AmendPlan {
+    add: Vec<PlannedTaskSpec>,
+    update: Vec<(TaskId, PlannedTaskSpec)>,
+    cancel: Vec<(String, TaskId)>,
+}
+
+impl AmendPlan {
+    fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.update.is_empty() && self.cancel.is_empty()
+    }
+}
+
+fn is_queued_state(s: TaskState) -> bool {
+    matches!(s, TaskState::Pending | TaskState::Blocked)
+}
+
+/// Compares the file's `specs` with the plan's work tasks `existing` (those
+/// with a `plan_task`). The store re-checks that each touched task is still
+/// queued; this only decides by state.
+fn plan_amendment(
+    specs: &[PlannedTaskSpec],
+    existing: &[TaskRecord],
+) -> Result<AmendPlan, Vec<String>> {
+    let local_of = |id: &TaskId| -> Option<&str> {
+        existing
+            .iter()
+            .find(|t| &t.id == id)
+            .and_then(|t| t.plan_task.as_deref())
+    };
+    let changed = |spec: &PlannedTaskSpec, t: &TaskRecord| -> bool {
+        let mut a: Vec<Option<&str>> = t.depends_on.iter().map(local_of).collect();
+        let mut b: Vec<Option<&str>> = spec.depends_on.iter().map(|d| Some(d.as_str())).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        spec.title != t.title
+            || spec.prompt != t.prompt
+            || spec.agents != t.agents
+            || spec.scope != t.scope
+            || spec.verify != t.verify
+            || spec.allow_overlap != t.allow_overlap
+            || a != b
+    };
+    let mut plan = AmendPlan::default();
+    let mut errors = Vec::new();
+    for spec in specs {
+        let same: Vec<&TaskRecord> = existing
+            .iter()
+            .filter(|t| t.plan_task.as_deref() == Some(spec.id.as_str()))
+            .collect();
+        // A live task wins over a cancelled one with the same id.
+        match same
+            .iter()
+            .find(|t| t.state != TaskState::Discarded)
+            .or(same.first())
+        {
+            None => plan.add.push(spec.clone()),
+            Some(t) if t.state == TaskState::Discarded => errors.push(format!(
+                "task {} ({}) was cancelled; remove its entry or give it a new id",
+                spec.id, t.id
+            )),
+            Some(t) if !changed(spec, t) => {}
+            Some(t) if is_queued_state(t.state) => plan.update.push((t.id.clone(), spec.clone())),
+            Some(t) => errors.push(format!(
+                "task {} ({}) is {}; its entry cannot change",
+                spec.id,
+                t.id,
+                task_state_str(t.state).to_lowercase()
+            )),
+        }
+    }
+    for t in existing {
+        let Some(local) = t.plan_task.as_deref() else {
+            continue;
+        };
+        if specs.iter().any(|s| s.id == local) || t.state == TaskState::Discarded {
+            continue;
+        }
+        if is_queued_state(t.state) {
+            plan.cancel.push((local.to_string(), t.id.clone()));
+        } else {
+            errors.push(format!(
+                "task {local} ({}) is {}; it cannot be removed",
+                t.id,
+                task_state_str(t.state).to_lowercase()
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(plan)
+    } else {
+        Err(errors)
+    }
+}
+
+fn planned_of(t: &PlannedTaskSpec) -> PlannedTask {
+    PlannedTask {
+        local_id: t.id.clone(),
+        task: NewTask {
+            title: t.title.clone(),
+            prompt: t.prompt.clone(),
+            scope: t.scope.clone(),
+            agents: t.agents.clone(),
+            verify: t.verify.clone(),
+            allow_overlap: t.allow_overlap,
+            kind: TaskKind::Work,
+        },
+        depends_on: t.depends_on.clone(),
+    }
+}
+
+/// `herd plan amend <plan> [--yes]`: edits an approved plan's file in a
+/// draft copy, then adds, changes or cancels its queued tasks. Returns the
+/// text to print and the exit code (1 when the copy is invalid; it is kept).
+pub async fn plan_amend(paths: &HerdPaths, plan: &str, yes: bool) -> Result<(String, i32)> {
+    if std::env::var_os("HERD_RUN_ID").is_some() {
+        bail!("refusing to amend a plan from inside an agent run");
+    }
+    let (store, rec) = load_plan(paths, plan).await?;
+    if rec.state != PlanState::Approved {
+        bail!(
+            "plan {} is {}; only approved plans can be amended (use herd plan edit for drafts)",
+            rec.id,
+            rec.state.as_str()
+        );
+    }
+    let cfg = load_config(paths)?;
+    let file = plan_path(paths, &rec.id);
+    let copy = file.with_extension("amend.toml");
+    if !copy.exists() {
+        std::fs::copy(&file, &copy)
+            .map_err(|e| anyhow::anyhow!("cannot copy plan file {}: {e}", file.display()))?;
+    }
+    run_editor(&copy)?;
+    let retry = format!(
+        "edit again with: herd plan amend {}; discard with: rm {}\n",
+        rec.id,
+        copy.display()
+    );
+    let text = std::fs::read_to_string(&copy)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", copy.display()))?;
+    let specs = match parse_plan(&text, &cfg) {
+        Ok(s) => s,
+        Err(errors) => return Ok((invalid_text(&errors) + &retry, 1)),
+    };
+    let existing: Vec<TaskRecord> = store
+        .list_tasks()
+        .await?
+        .into_iter()
+        .filter(|t| t.plan.as_ref() == Some(&rec.id) && t.kind == TaskKind::Work)
+        .collect();
+    let amend = match plan_amendment(&specs, &existing) {
+        Ok(a) => a,
+        Err(errors) => return Ok((invalid_text(&errors) + &retry, 1)),
+    };
+    if amend.is_empty() {
+        let _ = std::fs::remove_file(&copy);
+        return Ok(("no changes\n".to_string(), 0));
+    }
+
+    let touched: Vec<PlannedTaskSpec> = amend
+        .add
+        .iter()
+        .cloned()
+        .chain(amend.update.iter().map(|(_, s)| s.clone()))
+        .collect();
+    let mut errors = Vec::new();
+    let mut seen: Vec<&ProfileId> = Vec::new();
+    for p in touched.iter().flat_map(|t| &t.agents) {
+        if !seen.contains(&p) {
+            seen.push(p);
+            if let Some(e) = unusable_profile_error(&store, p).await? {
+                errors.push(e);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Ok((invalid_text(&errors) + &retry, 1));
+    }
+
+    let foreign = foreign_verify(&touched, &cfg);
+    if !foreign.is_empty() {
+        println!("Verify commands from the plan that are not in herd.toml:");
+        for (task, cmd) in &foreign {
+            println!("  {}: {}", sanitise(task), sanitise(cmd));
+        }
+        if !yes {
+            if !stdin_is_tty() {
+                bail!("refusing to approve plan verify commands without confirmation; pass --yes");
+            }
+            if !confirm("Allow these commands to run as verify? [y/N] ")? {
+                return Ok((format!("plan {} not amended\n", rec.id), 0));
+            }
+        }
+    }
+
+    let amendment = PlanAmendment {
+        add: amend.add.iter().map(planned_of).collect(),
+        update: amend
+            .update
+            .iter()
+            .map(|(id, s)| (id.clone(), planned_of(s)))
+            .collect(),
+        cancel: amend.cancel.iter().map(|(_, id)| id.clone()).collect(),
+    };
+    let added = match store.amend_plan(&rec.id, &amendment, now_ms()).await {
+        Ok(a) => a,
+        Err(StoreError::TaskState { task, state }) => bail!(
+            "task {task} changed meanwhile ({state}); nothing was changed, run herd plan amend {} again",
+            rec.id
+        ),
+        Err(StoreError::InvalidPlanState(s)) => bail!(
+            "plan {} is {}; only approved plans can be amended (use herd plan edit for drafts)",
+            rec.id,
+            s.as_str()
+        ),
+        Err(e) => return Err(e.into()),
+    };
+    std::fs::rename(&copy, &file)
+        .map_err(|e| anyhow::anyhow!("cannot replace {}: {e}", file.display()))?;
+    let mut out = String::new();
+    for (local, task) in &added {
+        let _ = writeln!(out, "+ {} -> {task}", sanitise(local));
+    }
+    for (id, spec) in &amend.update {
+        let _ = writeln!(out, "~ {} ({id})", sanitise(&spec.id));
+    }
+    for (local, id) in &amend.cancel {
+        let _ = writeln!(out, "- {} ({id}) cancelled", sanitise(local));
+    }
+    for r in dispatch(paths, &store).await? {
+        out.push_str(&crate::dispatch::started_line(&r));
+    }
+    Ok((out, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use herd_core::ids::PlanId;
+
+    fn spec(id: &str, deps: &[&str]) -> PlannedTaskSpec {
+        PlannedTaskSpec {
+            id: id.into(),
+            title: format!("title {id}"),
+            prompt: String::new(),
+            agents: vec![ProfileId::parse("p").unwrap()],
+            depends_on: deps.iter().map(ToString::to_string).collect(),
+            scope: vec![],
+            verify: None,
+            allow_overlap: false,
+        }
+    }
+
+    fn rec(n: u64, spec: &PlannedTaskSpec, deps: &[u64], state: TaskState) -> TaskRecord {
+        TaskRecord {
+            id: TaskId::from_seq(n),
+            title: spec.title.clone(),
+            prompt: spec.prompt.clone(),
+            scope: spec.scope.clone(),
+            state,
+            created_ms: 0,
+            picked_run: None,
+            conflict: false,
+            kind: TaskKind::Work,
+            plan: Some(PlanId::from_seq(1)),
+            plan_task: Some(spec.id.clone()),
+            agents: spec.agents.clone(),
+            depends_on: deps.iter().map(|d| TaskId::from_seq(*d)).collect(),
+            verify: spec.verify.clone(),
+            allow_overlap: spec.allow_overlap,
+            pr_url: None,
+        }
+    }
+
+    #[test]
+    fn amend_adds_updates_cancels() {
+        let (a, b, c) = (spec("a", &[]), spec("b", &[]), spec("c", &[]));
+        let existing = [
+            rec(1, &a, &[], TaskState::Pending),
+            rec(2, &b, &[], TaskState::Pending),
+            rec(3, &c, &[], TaskState::Blocked),
+        ];
+        let mut a2 = a.clone();
+        a2.title = "other".into();
+        let n = spec("n", &["a"]);
+        let got = plan_amendment(&[a2.clone(), b.clone(), n.clone()], &existing).unwrap();
+        assert_eq!(
+            got,
+            AmendPlan {
+                add: vec![n],
+                update: vec![(TaskId::from_seq(1), a2)],
+                cancel: vec![("c".into(), TaskId::from_seq(3))],
+            }
+        );
+        // Unchanged file: nothing to do.
+        let same = plan_amendment(&[a, b, c], &existing).unwrap();
+        assert!(same.is_empty());
+    }
+
+    #[test]
+    fn amend_refuses_change_to_started_task() {
+        let a = spec("a", &[]);
+        let existing = [rec(1, &a, &[], TaskState::Running)];
+        let mut a2 = a.clone();
+        a2.prompt = "x".into();
+        assert_eq!(
+            plan_amendment(&[a2], &existing).unwrap_err(),
+            vec!["task a (task-1) is running; its entry cannot change".to_string()]
+        );
+        // An unchanged started task is fine.
+        assert!(plan_amendment(&[a], &existing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn amend_refuses_removing_started_task() {
+        let a = spec("a", &[]);
+        let existing = [rec(1, &a, &[], TaskState::Merged)];
+        assert_eq!(
+            plan_amendment(&[], &existing).unwrap_err(),
+            vec!["task a (task-1) is merged; it cannot be removed".to_string()]
+        );
+    }
+
+    #[test]
+    fn amend_refuses_reusing_cancelled_id() {
+        let a = spec("a", &[]);
+        let existing = [rec(1, &a, &[], TaskState::Discarded)];
+        assert_eq!(
+            plan_amendment(std::slice::from_ref(&a), &existing).unwrap_err(),
+            vec!["task a (task-1) was cancelled; remove its entry or give it a new id".to_string()]
+        );
+        // Leaving it out is fine.
+        assert!(plan_amendment(&[], &existing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn amend_detects_depends_on_change() {
+        let (a, b) = (spec("a", &[]), spec("b", &["a"]));
+        let existing = [
+            rec(1, &a, &[], TaskState::Pending),
+            rec(2, &b, &[1], TaskState::Blocked),
+        ];
+        assert!(
+            plan_amendment(&[a.clone(), b.clone()], &existing)
+                .unwrap()
+                .is_empty()
+        );
+        let b2 = spec("b", &[]);
+        let got = plan_amendment(&[a, b2.clone()], &existing).unwrap();
+        assert_eq!(got.update, vec![(TaskId::from_seq(2), b2)]);
     }
 }
