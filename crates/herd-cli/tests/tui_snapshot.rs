@@ -159,13 +159,24 @@ async fn request_without_run_is_kept() {
         .create_request(&run, &ask("orphan"), now_ms())
         .await
         .unwrap();
-    // The sqlite3 CLI does not enforce foreign keys, so the run can go.
-    let st = std::process::Command::new("/usr/bin/sqlite3")
-        .arg(&env.paths.db)
-        .arg(format!("DELETE FROM runs WHERE id = '{}'", run.as_str()))
-        .status()
-        .unwrap();
-    assert!(st.success());
+    // With foreign keys off on a raw connection, the run can go.
+    {
+        use sqlx::Connection;
+        let mut conn =
+            sqlx::SqliteConnection::connect(&format!("sqlite://{}", env.paths.db.display()))
+                .await
+                .unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM runs WHERE id = ?")
+            .bind(run.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
     let snap = Snapshot::load(&env.paths, &store).await.unwrap();
     assert_eq!(snap.requests.len(), 1);
     assert!(

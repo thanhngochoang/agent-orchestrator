@@ -206,6 +206,14 @@ async fn resume_with_unknown_session_fails_cleanly() {
     assert!(log.contains("agent exited with code Some(0)"), "{log}");
     assert!(started.elapsed() < Duration::from_secs(15));
     assert!(r.agent_pgid.is_none() || group_gone(r.agent_pgid.unwrap()));
+    // A failed resume suggests continuing the task elsewhere.
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(format!(
+            "herd reassign {} --to",
+            r.task
+        )));
     // It was the resumed agent that failed, not anything before it.
     assert_eq!(log.matches("agent started").count(), 2, "{log}");
     assert!(
@@ -622,16 +630,15 @@ async fn resumed_run_is_not_reaped_before_supervisor_registers() {
     let run = lost_runs(&env, &[("c", Some("s"))]).await.remove(0);
     // An old run from another boot, as after a reboot.
     let db = env.paths.db.clone();
-    let out = std::process::Command::new("sqlite3")
-        .arg(&db)
-        .arg(format!(
+    exec_sql(
+        &db,
+        &format!(
             "UPDATE runs SET started_ms = started_ms - 1000000, \
              heartbeat_ms = started_ms - 1000000, supervisor_pid = 999999, \
              agent_pgid = NULL, boot_id = 'foreign-boot' WHERE id = '{run}'"
-        ))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+        ),
+    )
+    .await;
     let store = env.store().await;
     store.resume_run(&run, |_| Ok(())).await.unwrap();
     // No supervisor registered yet: a reap must leave it alone.
@@ -665,4 +672,14 @@ async fn status_no_resume_hint_for_picked_task() {
         .assert()
         .success()
         .stdout(contains("herd resume").not());
+}
+
+/// Runs one statement straight on the database file (no sqlite3 CLI).
+async fn exec_sql(db: &Path, sql: &str) {
+    use sqlx::Connection;
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    sqlx::query(sql).execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
 }

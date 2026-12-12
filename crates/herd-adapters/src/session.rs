@@ -163,8 +163,8 @@ impl<P: Protocol, W: AsyncWrite + Unpin> Out<P, W> {
 /// Park mode state ([`DriveOptions::park`]).
 #[derive(Default)]
 struct Parking {
-    /// One-shot grants `(kind, detail)` from parked asks the user approved.
-    grants: Vec<(RequestKind, serde_json::Value)>,
+    /// One-shot grants: the whole [`Ask`] of each parked ask the user approved.
+    grants: Vec<Ask>,
     /// Asks parked since the last resume, in ask order, with their decision
     /// once known.
     parked: Vec<(Ask, Option<Decision>)>,
@@ -177,20 +177,21 @@ struct Parking {
 impl Parking {
     /// The immediate answer to `ask`, in this order: the broker's own
     /// auto-decision; a matching one-shot grant (used up); otherwise the ask
-    /// is parked (once: an ask equal in `kind` and `detail` to one already
+    /// is parked (once: an ask equal (the whole [`Ask`]) to one already
     /// parked is not put to the broker again) and the answer is [`PARK_MESSAGE`].
     fn answer<B: Broker>(&mut self, ask: Ask, broker: &Arc<B>) -> Decision {
         if let Some(d) = broker.auto(&ask) {
             return d;
         }
-        let same = |kind: &RequestKind, detail: &serde_json::Value| {
-            *kind == ask.kind && *detail == ask.detail
-        };
-        if let Some(i) = self.grants.iter().position(|(k, d)| same(k, d)) {
+        if let Some(i) = self.grants.iter().position(|g| *g == ask) {
             self.grants.remove(i);
+            broker.note(&format!(
+                "allowed by one-shot grant: {}",
+                sanitise(&ask.summary)
+            ));
             return Decision::Allow;
         }
-        if !self.parked.iter().any(|(a, _)| same(&a.kind, &a.detail)) {
+        if !self.parked.iter().any(|(a, _)| *a == ask) {
             let i = self.parked.len();
             self.parked.push((ask.clone(), None));
             let broker = broker.clone();
@@ -239,7 +240,7 @@ impl Parking {
             let summary = sanitise(&ask.summary);
             let line = match d {
                 Some(Decision::Allow) => {
-                    self.grants.push((ask.kind, ask.detail));
+                    self.grants.push(ask);
                     format!(
                         "- {summary}: approved. Do it now; the same request will be allowed once."
                     )
@@ -565,7 +566,9 @@ mod tests {
                     ask: Ask {
                         kind: RequestKind::Command,
                         summary: cmd.into(),
-                        detail: if cmd == "ls" {
+                        detail: if let Some(d) = v.get("detail") {
+                            d.clone()
+                        } else if cmd == "ls" {
                             json!({})
                         } else {
                             json!({"cmd": cmd})
@@ -831,6 +834,7 @@ mod tests {
     /// Broker whose decisions arrive later, one per `decide` call, through `tx`.
     struct ParkBroker {
         auto: Option<Decision>,
+        noted: std::sync::Mutex<Vec<String>>,
         calls: std::sync::atomic::AtomicUsize,
         decisions: tokio::sync::Mutex<mpsc::Receiver<Decision>>,
     }
@@ -844,6 +848,9 @@ mod tests {
         }
         fn auto(&self, _ask: &Ask) -> Option<Decision> {
             self.auto.clone()
+        }
+        fn note(&self, text: &str) {
+            self.noted.lock().unwrap().push(text.into());
         }
     }
 
@@ -864,6 +871,7 @@ mod tests {
             let (ntx, nrx) = mpsc::channel(16);
             let broker = Arc::new(ParkBroker {
                 auto,
+                noted: Default::default(),
                 calls: Default::default(),
                 decisions: tokio::sync::Mutex::new(drx),
             });
@@ -995,6 +1003,53 @@ mod tests {
             "{got}"
         );
         assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_grant_needs_the_whole_ask_not_just_detail() {
+        let mut p = Park::start(true, None).opened().await;
+        p.emit(json!({"ask": "k1", "cmd": "ls", "detail": {"x": 1}}))
+            .await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide.send(Decision::Allow).await.unwrap();
+        assert_eq!(p.line().await, resumed(&[format!("- ls{APPROVED}")]));
+        // Same detail, different command: the grant does not cover it.
+        p.emit(json!({"ask": "k2", "cmd": "rm", "detail": {"x": 1}}))
+            .await;
+        assert_eq!(p.line().await, parked("k2"));
+        // The identical ask is still allowed once.
+        p.emit(json!({"ask": "k3", "cmd": "ls", "detail": {"x": 1}}))
+            .await;
+        assert_eq!(p.line().await, "answer k3 allow");
+    }
+
+    #[tokio::test]
+    async fn park_asks_sharing_detail_are_not_deduplicated() {
+        let mut p = Park::start(true, None).opened().await;
+        p.emit(json!({"ask": "k1", "cmd": "ls", "detail": {"x": 1}}))
+            .await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.emit(json!({"ask": "k2", "cmd": "rm", "detail": {"x": 1}}))
+            .await;
+        assert_eq!(p.line().await, parked("k2"));
+        p.expect_calls(2).await;
+    }
+
+    #[tokio::test]
+    async fn park_grant_allow_leaves_a_note() {
+        let mut p = Park::start(true, None).opened().await;
+        p.ask("k1").await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide.send(Decision::Allow).await.unwrap();
+        let _ = p.line().await;
+        p.ask("k2").await;
+        assert_eq!(p.line().await, "answer k2 allow");
+        assert_eq!(
+            *p.broker.noted.lock().unwrap(),
+            ["allowed by one-shot grant: ls"]
+        );
     }
 
     #[tokio::test]

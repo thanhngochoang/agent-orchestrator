@@ -504,7 +504,7 @@ pub async fn status_view(paths: &HerdPaths, store: &Store) -> Result<StatusView>
         .await
         .unwrap_or_default();
     let now = now_ms();
-    let mut hints = quota_hints(paths, store, &runs, now).await;
+    let mut hints = quota_hints(paths, store, &tasks, &runs, now).await;
     hints.extend(resume_hints(paths, &tasks, &runs));
     let mut plans = Vec::new();
     for p in store.list_plans().await? {
@@ -604,10 +604,13 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
 
 /// For each quota-exhausted run, the `herd reassign` command to continue its
 /// task elsewhere: the first profile (config order) that is runnable, usable
-/// now and has no run in the task, else a `<profile>` placeholder.
+/// now and has no run in the task, else a `<profile>` placeholder. A run that
+/// was resumed and then failed (other than `SupervisorLost`, which `herd
+/// resume` handles) gets the same hint while its task is running/ready.
 async fn quota_hints(
     paths: &HerdPaths,
     store: &Store,
+    tasks: &[TaskRecord],
     runs: &[RunRecord],
     now: i64,
 ) -> std::collections::HashMap<herd_core::ids::RunId, String> {
@@ -615,10 +618,16 @@ async fn quota_hints(
     let quota: Vec<&RunRecord> = runs
         .iter()
         .filter(|r| {
-            matches!(
-                r.state,
-                RunState::Failed(FailureKind::QuotaExhausted { .. })
-            )
+            let failed_after_resume = r.resumes > 0
+                && matches!(&r.state, RunState::Failed(k) if *k != FailureKind::SupervisorLost)
+                && tasks.iter().any(|t| {
+                    t.id == r.task && matches!(t.state, TaskState::Running | TaskState::Ready)
+                });
+            failed_after_resume
+                || matches!(
+                    r.state,
+                    RunState::Failed(FailureKind::QuotaExhausted { .. })
+                )
         })
         .collect();
     if quota.is_empty() {

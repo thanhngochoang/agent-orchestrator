@@ -868,6 +868,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sqlx",
  "tempfile",
  "tokio",
  "toml_edit",

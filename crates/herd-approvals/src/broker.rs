@@ -183,6 +183,10 @@ impl Broker for StoreBroker {
         Some(Decision::Allow)
     }
 
+    fn note(&self, text: &str) {
+        (self.note)(text);
+    }
+
     /// Fail-open: a write error is noted, never fatal.
     async fn record_session(&self, id: &str) {
         if let Err(e) = self.store.set_session_id(&self.run, id).await {
