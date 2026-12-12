@@ -1,13 +1,13 @@
 mod common;
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use common::{TestEnv, now_ms};
 use herd_cli::paths::HerdPaths;
 use herd_cli::tui::snapshot::Snapshot;
-use herd_cli::tui::{EventSource, SnapshotLoader, StoreLoader, run_loop, with_restore};
+use herd_cli::tui::{EventSource, SnapshotLoader, StoreLoader, TuiEvent, run_loop, with_restore};
 use herd_core::request::{Ask, RequestKind, RequestState};
 use herd_core::state::RunState;
 use herd_store::Store;
@@ -18,6 +18,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 struct Keys {
     q: VecDeque<KeyEvent>,
     calls: usize,
+    /// Fake clock: each event arrives one second after the previous one, so
+    /// two `y`s are deliberate presses, not a held key.
+    start: Instant,
+    step: Duration,
     /// (call index, hook) run just before that key is returned.
     hook: Option<(usize, Box<dyn FnMut() + Send>)>,
 }
@@ -33,12 +37,18 @@ fn keys(s: &str) -> Keys {
     Keys {
         q,
         calls: 0,
+        start: Instant::now(),
+        step: Duration::from_secs(1),
         hook: None,
     }
 }
 
 impl EventSource for Keys {
-    fn next(&mut self, _t: Duration) -> Result<Option<KeyEvent>> {
+    fn now(&mut self) -> Instant {
+        self.start + self.step * u32::try_from(self.calls).unwrap()
+    }
+
+    fn next(&mut self, _t: Duration) -> Result<Option<TuiEvent>> {
         if let Some((at, h)) = &mut self.hook
             && *at == self.calls
         {
@@ -46,7 +56,7 @@ impl EventSource for Keys {
             self.hook = None;
         }
         self.calls += 1;
-        Ok(self.q.pop_front())
+        Ok(self.q.pop_front().map(TuiEvent::Key))
     }
 }
 
@@ -129,6 +139,28 @@ async fn approve_flow_decides_request() {
         RunState::Waiting
     );
     assert!(screen(&t).contains("request #1 approved"));
+}
+
+#[tokio::test]
+async fn held_y_does_not_approve() {
+    let env = TestEnv::new();
+    let (store, _run) = waiting_with_request(&env).await;
+    let mut t = term();
+    let mut ev = keys("Tab Tab y y y x q");
+    ev.step = Duration::from_millis(50);
+    run_loop(
+        &mut t,
+        &env.paths,
+        &store,
+        &mut ev,
+        &mut StoreLoader::new(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.get_request(1).await.unwrap().unwrap().state,
+        RequestState::Pending
+    );
 }
 
 #[tokio::test]

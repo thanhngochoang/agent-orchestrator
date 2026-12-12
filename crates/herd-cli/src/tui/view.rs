@@ -4,13 +4,68 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 use super::app::{App, Detail, Input, Pane};
 use crate::inbox::sanitise;
 
-const HELP: &str = "Tab pane  j/k move  l log  d diff  Enter open  y approve  n deny  a answer  A answer all  r refresh  Esc close  q quit";
+const HELP: &str = "Tab pane  j/k move  l log  d diff  Enter open  PgUp/PgDn scroll  y approve  n deny  a answer  A answer all  r refresh  Esc close  q quit";
+
+/// Splits `s` into pieces at most `width` columns wide (by character, so a
+/// long JSON string or command is shown whole).
+fn wrap_into(s: &str, width: usize, out: &mut Vec<String>) {
+    let mut cur = String::new();
+    let mut w = 0;
+    for (i, c) in s.char_indices() {
+        let cw = if c.is_ascii() {
+            1
+        } else {
+            Span::raw(&s[i..i + c.len_utf8()]).width()
+        };
+        if w + cw > width && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            w = 0;
+        }
+        cur.push(c);
+        w += cw;
+    }
+    out.push(cur);
+}
+
+/// The detail pane: sanitised, wrapped for a log or request (a diff keeps
+/// its columns), scrolled to `app.detail_scroll` (`None` = bottom). Records
+/// the page size for the page keys.
+fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let title = match &app.detail {
+        Detail::Log(r) => format!("Log {r}"),
+        Detail::Diff(r) => format!("Diff {r}"),
+        Detail::Request(id) => format!("Request #{id}"),
+        Detail::None => String::new(),
+    };
+    let width = usize::from(area.width.saturating_sub(2));
+    let height = usize::from(area.height.saturating_sub(2));
+    let wrap = matches!(app.detail, Detail::Log(_) | Detail::Request(_)) && width > 0;
+    let mut lines = Vec::new();
+    for l in &app.detail_lines {
+        let l = sanitise(l);
+        if wrap {
+            wrap_into(&l, width, &mut lines);
+        } else {
+            lines.push(l);
+        }
+    }
+    let max_top = lines.len().saturating_sub(height);
+    app.detail_view.set((max_top, height));
+    let top = app.detail_scroll.unwrap_or(max_top).min(max_top);
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(top)
+        .take(height)
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(shown).block(block(&title, false)), area);
+}
 
 fn block(title: &str, focused: bool) -> Block<'static> {
     let b = Block::default()
@@ -146,18 +201,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     );
 
     if let Some(area) = detail {
-        let title = match &app.detail {
-            Detail::Log(r) => format!("Log {r}"),
-            Detail::Diff(r) => format!("Diff {r}"),
-            Detail::Request(id) => format!("Request #{id}"),
-            Detail::None => String::new(),
-        };
-        let lines: Vec<Line> = app
-            .detail_lines
-            .iter()
-            .map(|l| Line::from(sanitise(l)))
-            .collect();
-        frame.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
+        render_detail(frame, app, area);
     }
 
     let (bar, acts_on) = match &app.input {
@@ -285,6 +329,57 @@ mod tests {
         let s = draw(&app_with_title("evil\x1b[2J"), 120, 40);
         assert!(!s.contains('\x1b'));
         assert!(s.contains('\u{FFFD}'));
+    }
+
+    /// The text inside the detail pane (the bottom half), whitespace removed.
+    fn detail_text(app: &App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut s = String::new();
+        // Rows of the bottom half, inside the border.
+        for y in (h / 2 + 1)..(h - 2) {
+            for x in 1..(w - 1) {
+                s.push_str(buf[(x, y)].symbol());
+            }
+        }
+        s.split_whitespace().collect()
+    }
+
+    #[test]
+    fn long_request_wraps_whole() {
+        let mut a = app_with_title("hello");
+        let cmd: String = (0..300)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        a.open_detail(
+            Detail::Request(7),
+            vec!["{".into(), format!("  \"command\": \"{cmd}\""), "}".into()],
+        );
+        let s = detail_text(&a, 100, 40);
+        assert!(s.contains(&cmd), "{s}");
+    }
+
+    #[test]
+    fn log_opens_at_bottom_and_scrolls() {
+        let mut a = app_with_title("hello");
+        let lines: Vec<String> = (1..=200).map(|i| format!("L{i:03}")).collect();
+        a.open_detail(Detail::Log(RunId::parse("task-3-claude").unwrap()), lines);
+        let s = draw(&a, 100, 40);
+        assert!(s.contains("L200"), "last line shown at open");
+        assert!(!s.contains("L001"));
+        a.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        let s = draw(&a, 100, 40);
+        assert!(!s.contains("L200"), "PgUp moved up");
+        assert!(s.contains("L180"), "{s}");
+        a.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert!(draw(&a, 100, 40).contains("L001"));
+        // A refresh while scrolled up keeps the position.
+        a.detail_lines.push("L201".into());
+        assert!(draw(&a, 100, 40).contains("L001"));
+        a.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        a.detail_lines.push("L202".into());
+        assert!(draw(&a, 100, 40).contains("L202"), "End follows again");
     }
 
     #[test]

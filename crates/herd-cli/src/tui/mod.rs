@@ -12,7 +12,9 @@ use anyhow::Result;
 use herd_store::Store;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEvent, KeyEventKind,
+};
 
 use self::app::{Action, App, Detail};
 use self::snapshot::{Snapshot, expand_tabs, run_diff, transcript_tail};
@@ -26,10 +28,23 @@ const REFRESH_EVERY: Duration = Duration::from_secs(1);
 const REAP_EVERY: Duration = Duration::from_secs(10);
 const LOG_LINES: usize = 200;
 
-/// Source of key presses for the loop.
+/// What the loop reacts to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuiEvent {
+    Key(KeyEvent),
+    /// Text pasted with bracketed paste on.
+    Paste(String),
+}
+
+/// Source of key presses and pastes for the loop.
 pub trait EventSource {
-    /// Waits up to `timeout` for a key press; `None` when there is none.
-    fn next(&mut self, timeout: Duration) -> Result<Option<KeyEvent>>;
+    /// Waits up to `timeout` for an event; `None` when there is none.
+    fn next(&mut self, timeout: Duration) -> Result<Option<TuiEvent>>;
+
+    /// When the last event arrived (a test source may use a fake clock).
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Only a key press counts: a held key (Repeat) must not confirm an approval,
@@ -41,13 +56,21 @@ pub fn press_only(ev: Event) -> Option<KeyEvent> {
     }
 }
 
+/// Key presses (see [`press_only`]) and pastes; everything else is dropped.
+pub fn tui_event(ev: Event) -> Option<TuiEvent> {
+    match ev {
+        Event::Paste(text) => Some(TuiEvent::Paste(text)),
+        ev => press_only(ev).map(TuiEvent::Key),
+    }
+}
+
 /// The real terminal's events.
 pub struct CrosstermEvents;
 
 impl EventSource for CrosstermEvents {
-    fn next(&mut self, timeout: Duration) -> Result<Option<KeyEvent>> {
+    fn next(&mut self, timeout: Duration) -> Result<Option<TuiEvent>> {
         if event::poll(timeout)? {
-            Ok(press_only(event::read()?))
+            Ok(tui_event(event::read()?))
         } else {
             Ok(None)
         }
@@ -63,6 +86,12 @@ pub trait SnapshotLoader {
     fn take_warning(&mut self) -> Option<String> {
         None
     }
+
+    /// Whether the last load may have printed to stderr (reaping warns
+    /// there), so the screen must be redrawn from scratch.
+    fn take_redraw(&mut self) -> bool {
+        false
+    }
 }
 
 /// `Snapshot::load`, optionally reaping lost supervisors every 10 s first.
@@ -70,6 +99,7 @@ pub struct StoreLoader {
     reap: bool,
     last_reap: Option<Instant>,
     warning: Option<String>,
+    redraw: bool,
 }
 
 impl StoreLoader {
@@ -78,6 +108,7 @@ impl StoreLoader {
             reap,
             last_reap: None,
             warning: None,
+            redraw: false,
         }
     }
 }
@@ -86,8 +117,12 @@ impl SnapshotLoader for StoreLoader {
     async fn load(&mut self, paths: &HerdPaths, store: &Store) -> Result<Snapshot> {
         if self.reap && self.last_reap.is_none_or(|t| t.elapsed() >= REAP_EVERY) {
             self.last_reap = Some(Instant::now());
-            if let Err(e) = lifecycle::reap(paths, store, now_ms()).await {
-                self.warning = Some(format!("reap failed: {}", sanitise(&format!("{e:#}"))));
+            match lifecycle::reap(paths, store, now_ms()).await {
+                Ok(reaped) => self.redraw |= !reaped.is_empty(),
+                Err(e) => {
+                    self.redraw = true;
+                    self.warning = Some(format!("reap failed: {}", sanitise(&format!("{e:#}"))));
+                }
             }
         }
         Snapshot::load(paths, store).await
@@ -95,6 +130,10 @@ impl SnapshotLoader for StoreLoader {
 
     fn take_warning(&mut self) -> Option<String> {
         self.warning.take()
+    }
+
+    fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.redraw)
     }
 }
 
@@ -114,15 +153,31 @@ pub async fn run(paths: &HerdPaths) -> Result<()> {
     }
     let store = open_store(paths).await?;
     let mut terminal = ratatui::init();
-    let result = run_loop(
-        &mut terminal,
-        paths,
-        &store,
-        &mut CrosstermEvents,
-        &mut StoreLoader::new(true),
-    )
-    .await;
-    with_restore(result, ratatui::restore)
+    // ratatui::init's panic hook restores the terminal; turn paste off too.
+    let ratatui_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+        ratatui_hook(info);
+    }));
+    let result = match ratatui::crossterm::execute!(std::io::stdout(), EnableBracketedPaste) {
+        Ok(()) => {
+            run_loop(
+                &mut terminal,
+                paths,
+                &store,
+                &mut CrosstermEvents,
+                &mut StoreLoader::new(true),
+            )
+            .await
+        }
+        Err(e) => Err(e.into()),
+    };
+    with_restore(result, restore_terminal)
+}
+
+fn restore_terminal() {
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
 }
 
 /// Runs `restore` exactly once, whatever `result` is, and passes `result` on.
@@ -144,11 +199,17 @@ where
     let mut app = App::new(loader.load(paths, store).await?);
     let mut last_load = Instant::now();
     loop {
+        if loader.take_redraw() {
+            terminal.clear()?;
+        }
         terminal.draw(|f| view::render(f, &app))?;
         let mut decided = false;
         let mut reload = last_load.elapsed() >= REFRESH_EVERY;
-        if let Some(key) = events.next(KEY_WAIT)? {
-            let action = app.on_key(key);
+        if let Some(ev) = events.next(KEY_WAIT)? {
+            let action = match ev {
+                TuiEvent::Key(key) => app.on_key_at(key, events.now()),
+                TuiEvent::Paste(text) => app.on_paste(&text),
+            };
             let decision = matches!(action, Action::Decide { .. } | Action::AnswerAll { .. });
             reload |= decision || matches!(action, Action::Refresh);
             decided = decision;
@@ -216,26 +277,26 @@ pub async fn apply(
             };
         }
         Action::OpenLog(run) => {
-            match transcript_tail(paths, &run, LOG_LINES) {
-                Ok(lines) => app.detail_lines = lines,
-                Err(e) => app.detail_lines = vec![sanitise(&format!("{e:#}"))],
-            }
-            app.detail = Detail::Log(run);
+            let lines = match transcript_tail(paths, &run, LOG_LINES) {
+                Ok(lines) => lines,
+                Err(e) => vec![sanitise(&format!("{e:#}"))],
+            };
+            app.open_detail(Detail::Log(run), lines);
         }
         Action::OpenDiff(run) => {
-            app.detail_lines = match run_diff(paths, &run) {
+            let lines = match run_diff(paths, &run) {
                 Ok(Some(d)) => d.lines().map(str::to_string).collect(),
                 Ok(None) => vec!["no diff yet".to_string()],
                 Err(e) => vec![sanitise(&format!("{e:#}"))],
             };
-            app.detail = Detail::Diff(run);
+            app.open_detail(Detail::Diff(run), lines);
         }
         Action::OpenRequest(id) => {
-            app.detail_lines = match inbox::show(paths, id).await {
+            let lines = match inbox::show(paths, id).await {
                 Ok(text) => text.lines().map(|l| sanitise(&expand_tabs(l))).collect(),
                 Err(e) => vec![sanitise(&format!("{e:#}"))],
             };
-            app.detail = Detail::Request(id);
+            app.open_detail(Detail::Request(id), lines);
         }
     }
     Ok(true)
@@ -262,6 +323,20 @@ mod tests {
         assert!(press_only(k(KeyEventKind::Release)).is_none());
         assert!(press_only(Event::FocusGained).is_none());
         assert!(press_only(Event::Resize(1, 1)).is_none());
+    }
+
+    #[test]
+    fn pastes_and_presses_are_tui_events() {
+        assert_eq!(
+            tui_event(Event::Paste("a\nb".into())),
+            Some(TuiEvent::Paste("a\nb".into()))
+        );
+        assert!(matches!(
+            tui_event(k(KeyEventKind::Press)),
+            Some(TuiEvent::Key(_))
+        ));
+        assert_eq!(tui_event(k(KeyEventKind::Repeat)), None);
+        assert_eq!(tui_event(Event::FocusLost), None);
     }
 
     #[test]
