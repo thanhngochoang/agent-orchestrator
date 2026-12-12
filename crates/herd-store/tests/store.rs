@@ -1467,6 +1467,10 @@ async fn resume_run_restarts_lost_run() {
     assert_eq!(r.resumes, 1);
     assert_eq!(r.ended_ms, None);
     assert_eq!(r.session_id.as_deref(), Some("s1"));
+    // Fresh heartbeat and no boot id: the run must not look lost before the
+    // new supervisor registers.
+    assert!(r.heartbeat_ms.is_some());
+    assert_eq!(r.boot_id, None);
     assert_eq!(s.get_run(&id).await.unwrap().unwrap(), r);
     assert_eq!(s.list_tasks().await.unwrap()[0].state, TaskState::Running);
 }

@@ -338,6 +338,7 @@ async fn resume_agy_uses_session_load() {
 // ---- `herd resume` (the command) ----
 
 use common::pid;
+use herd_core::ids::TaskId;
 use predicates::prelude::*;
 use predicates::str::contains;
 
@@ -613,4 +614,55 @@ async fn status_suggests_resume() {
             .and(contains("--agent b").not())
             .and(contains("--agent e").not()),
     );
+}
+
+#[tokio::test]
+async fn resumed_run_is_not_reaped_before_supervisor_registers() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = lost_runs(&env, &[("c", Some("s"))]).await.remove(0);
+    // An old run from another boot, as after a reboot.
+    let db = env.paths.db.clone();
+    let out = std::process::Command::new("sqlite3")
+        .arg(&db)
+        .arg(format!(
+            "UPDATE runs SET started_ms = started_ms - 1000000, \
+             heartbeat_ms = started_ms - 1000000, supervisor_pid = 999999, \
+             agent_pgid = NULL, boot_id = 'foreign-boot' WHERE id = '{run}'"
+        ))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let store = env.store().await;
+    store.resume_run(&run, |_| Ok(())).await.unwrap();
+    // No supervisor registered yet: a reap must leave it alone.
+    let reaped = herd_cli::lifecycle::reap(&env.paths, &store, common::now_ms())
+        .await
+        .unwrap();
+    assert!(reaped.is_empty(), "{reaped:?}");
+    let r = store.get_run(&run).await.unwrap().unwrap();
+    assert_eq!(r.state, RunState::Starting);
+    env.herd(["resume", "task-1", "--agent", "c"])
+        .assert()
+        .failure()
+        .stderr(contains("is starting, not supervisor-lost"));
+    assert_eq!(
+        store.get_run(&run).await.unwrap().unwrap().resumes,
+        1,
+        "no second resume"
+    );
+}
+
+#[tokio::test]
+async fn status_no_resume_hint_for_picked_task() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = lost_runs(&env, &[("c", Some("s"))]).await.remove(0);
+    let store = env.store().await;
+    store
+        .set_task_picked(&TaskId::parse("task-1").unwrap(), Some(&run))
+        .await
+        .unwrap();
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains("herd resume").not());
 }

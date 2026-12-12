@@ -1673,10 +1673,13 @@ impl Store {
         pick(&snap).map_err(StoreError::Refused)?;
         sqlx::query(
             "UPDATE runs SET state = 'starting', failure_kind = NULL, retry_after_secs = NULL, \
-             ended_ms = NULL, heartbeat_ms = NULL, supervisor_pid = NULL, agent_pgid = NULL, \
-             exit_code = NULL, verify_passed = NULL, abort_requested = 0, \
+             ended_ms = NULL, heartbeat_ms = ?, supervisor_pid = NULL, agent_pgid = NULL, \
+             boot_id = NULL, exit_code = NULL, verify_passed = NULL, abort_requested = 0, \
              resumes = resumes + 1 WHERE id = ?",
         )
+        // A fresh heartbeat and no boot id: until the new supervisor registers,
+        // the run must not look lost (old started_ms / foreign boot).
+        .bind(now_ms())
         .bind(run.as_str())
         .execute(&mut *tx)
         .await?;

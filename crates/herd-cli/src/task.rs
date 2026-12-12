@@ -505,7 +505,7 @@ pub async fn status_view(paths: &HerdPaths, store: &Store) -> Result<StatusView>
         .unwrap_or_default();
     let now = now_ms();
     let mut hints = quota_hints(paths, store, &runs, now).await;
-    hints.extend(resume_hints(paths, &runs));
+    hints.extend(resume_hints(paths, &tasks, &runs));
     let mut plans = Vec::new();
     for p in store.list_plans().await? {
         if p.state != herd_core::state::PlanState::Rejected {
@@ -654,10 +654,21 @@ async fn quota_hints(
 /// broken herd.toml just loses the suggestion.
 fn resume_hints(
     paths: &HerdPaths,
+    tasks: &[TaskRecord],
     runs: &[RunRecord],
 ) -> std::collections::HashMap<herd_core::ids::RunId, String> {
+    // `herd resume` only takes running|ready work tasks.
+    let resumable = |r: &&RunRecord| {
+        tasks.iter().any(|t| {
+            t.id == r.task
+                && t.kind == TaskKind::Work
+                && matches!(t.state, TaskState::Running | TaskState::Ready)
+        })
+    };
     let lost = |r: &&RunRecord| {
-        r.state == RunState::Failed(FailureKind::SupervisorLost) && r.session_id.is_some()
+        r.state == RunState::Failed(FailureKind::SupervisorLost)
+            && r.session_id.is_some()
+            && resumable(r)
     };
     let mut hints = std::collections::HashMap::new();
     let Some(cfg) = load_config(paths).ok() else {
