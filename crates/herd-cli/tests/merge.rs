@@ -473,7 +473,7 @@ fn pr_setup(env: TestEnv) -> (TestEnv, Gh) {
         "#!/bin/sh\nprintf '%s\\037' \"$@\" >> \"$FAKE_GH_DIR/calls.log\"\nprintf '\\036' >> \"$FAKE_GH_DIR/calls.log\"\n\
          if [ -e \"$FAKE_GH_DIR/stop\" ]; then kill -STOP $$; fi\n\
          case \"$2\" in view) cat \"$FAKE_GH_DIR/view.json\";; \
-         list) cat \"$FAKE_GH_DIR/list.txt\" 2>/dev/null;; \
+         list) if [ -e \"$FAKE_GH_DIR/list_fails\" ]; then echo 'boom' >&2; exit 1; fi; cat \"$FAKE_GH_DIR/list.txt\" 2>/dev/null;; \
          create) if [ -e \"$FAKE_GH_DIR/create_fails\" ]; then echo 'already exists' >&2; exit 1; fi; echo \"$FAKE_GH_URL\";; \
          *) echo \"$FAKE_GH_URL\";; esac\n",
     )
@@ -845,6 +845,20 @@ async fn pr_create_failure_without_open_pr_keeps_error() {
         .failure()
         .stderr(contains("gh pr create printed no URL"));
     assert_eq!(task(&env).await.pr_url, None);
+}
+
+#[tokio::test]
+async fn gh_pr_list_failure_is_warned() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    std::fs::write(gh.dir.join("create_fails"), "").unwrap();
+    std::fs::write(gh.dir.join("list_fails"), "").unwrap();
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "warning: cannot look up an open pull request for herd/task-1/",
+        ))
+        .stderr(contains("gh pr create printed no URL"));
 }
 
 #[tokio::test]

@@ -365,16 +365,33 @@ async fn merge_pr(
     let Some(url) = url else {
         let failure = format!("gh pr create printed no URL: {}", gh_text(&o));
         // An open PR for this branch (a re-run after a lost reply) is reused.
-        let existing = gh(
+        let listed = gh(
             &paths.repo,
             &[
                 "pr", "list", "--head", &branch, "--base", main, "--state", "open", "--json",
                 "url", "--jq", ".[0].url",
             ],
-        )
-        .ok()
-        .filter(|l| l.status.success())
-        .and_then(|l| {
+        );
+        let listed = match listed {
+            Ok(l) if l.status.success() => Some(l),
+            Ok(l) => {
+                eprintln!(
+                    "warning: cannot look up an open pull request for {}: {}",
+                    sanitise(&branch),
+                    gh_text(&l)
+                );
+                None
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot look up an open pull request for {}: {}",
+                    sanitise(&branch),
+                    sanitise(&format!("{e:#}"))
+                );
+                None
+            }
+        };
+        let existing = listed.and_then(|l| {
             String::from_utf8_lossy(&l.stdout)
                 .lines()
                 .map(str::trim)

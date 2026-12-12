@@ -332,3 +332,39 @@ async fn refused_target_in_cooldown() {
         TaskState::Ready
     );
 }
+
+#[tokio::test]
+async fn reassign_note_printed_when_start_fails() {
+    let env = env_with("", "echo picked-work > a.txt; echo e-done");
+    add_and_finish(&env, "e").await;
+    let store = env.store().await;
+    let src = run("task-1-e");
+    store.set_task_picked(&tid(1), Some(&src)).await.unwrap();
+    store.set_task_conflict(&tid(1), true).await.unwrap();
+    store
+        .set_task_pr_url(&tid(1), Some("https://example.invalid/o/r/pull/9"))
+        .await
+        .unwrap();
+    // The run directory cannot be created: the supervisor cannot be spawned.
+    std::fs::write(env.paths.runs.join("task-1-f"), "").unwrap();
+    env.herd(["reassign", "task-1", "--to", "f"])
+        .assert()
+        .failure()
+        .stdout(contains(
+            "note: pull request https://example.invalid/o/r/pull/9 is still open;",
+        ))
+        .stderr(contains("could not start task-1-f"));
+    assert_eq!(store.get_task(&tid(1)).await.unwrap().unwrap().pr_url, None);
+}
+
+#[tokio::test]
+async fn cli_errors_are_sanitised() {
+    let env = env_with("", "true");
+    // A config error that quotes the offending text, escape sequence included.
+    std::fs::write(&env.paths.config, "[verify]\ncommands = \"\u{1b}[2J\"\n").unwrap();
+    env.herd(["dispatch"])
+        .assert()
+        .failure()
+        .stderr(contains("\u{1b}").not())
+        .stderr(contains("\u{fffd}"));
+}

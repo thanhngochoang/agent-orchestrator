@@ -242,13 +242,16 @@ pub async fn reassign(
     let mut runs = [run];
     spawn_runs(paths, &store, &mut runs).await;
     let [run] = runs;
+    // The store already dropped pr_url: say so even if the start failed.
+    let note = dropped_pr
+        .map(|url| crate::merge::open_pr_note(&url))
+        .unwrap_or_default();
     if matches!(run.state, RunState::Failed(_)) {
+        print!("{note}");
         bail!("could not start {}", run.id);
     }
     let mut out = started_line(&run);
-    if let Some(url) = dropped_pr {
-        out.push_str(&crate::merge::open_pr_note(&url));
-    }
+    out.push_str(&note);
     Ok(out)
 }
 

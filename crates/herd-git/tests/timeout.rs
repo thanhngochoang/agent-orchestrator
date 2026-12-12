@@ -133,3 +133,35 @@ fn timeout_names_stale_index_lock() {
     // herd never deletes it.
     assert!(lock.exists());
 }
+
+#[test]
+fn lock_present_before_is_not_blamed() {
+    set_command_timeout(Duration::from_secs(1));
+    let (d, wt) = diverged();
+    git(d.path(), &["config", "filter.slow.clean", "sleep 30"]);
+    std::fs::create_dir_all(d.path().join(".git/info")).unwrap();
+    std::fs::write(d.path().join(".git/info/attributes"), "*.txt filter=slow\n").unwrap();
+    std::fs::write(wt.path.join("new.txt"), "x\n").unwrap();
+    // Someone else's lock: `git add` fails at once on it, so use a command
+    // that hangs without needing the lock instead.
+    let lock = wt.git_dir.join("index.lock");
+    std::fs::write(&lock, "").unwrap();
+    let gpg = d.path().join("gpg.sh");
+    std::fs::write(&gpg, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&gpg, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    git(d.path(), &["config", "commit.gpgsign", "true"]);
+    git(d.path(), &["config", "gpg.program", gpg.to_str().unwrap()]);
+    let err = rebase(&wt.tree(), "refs/heads/main").unwrap_err();
+    assert!(matches!(err, GitError::Timeout { .. }), "{err}");
+    let text = err.to_string();
+    assert!(!text.contains("git left"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "; {} exists (it was already there when this git command started): another git \
+             process may be running; remove it only once none is, then check git status",
+            lock.display()
+        )),
+        "{text}"
+    );
+    assert!(lock.exists());
+}

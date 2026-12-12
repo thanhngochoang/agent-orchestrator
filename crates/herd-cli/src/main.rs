@@ -570,7 +570,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
-            eprintln!("herd: {e:#}");
+            eprintln!("herd: {}", herd_core::text::sanitise(&format!("{e:#}")));
             ExitCode::from(1)
         }
     }

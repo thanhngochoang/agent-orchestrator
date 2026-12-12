@@ -25,11 +25,17 @@ pub enum GitError {
     Refused(String),
     /// `left_behind`: the git dir's `index.lock`, when the killed git left
     /// it (herd never deletes it).
-    #[error("git {args} timed out after {secs} s{}", lock_note(.left_behind.as_deref()))]
+    /// `lock_preexisting`: the lock was already there before the command
+    /// started, so the killed git is not to blame.
+    #[error(
+        "git {args} timed out after {secs} s{}",
+        lock_note(.left_behind.as_deref(), *.lock_preexisting)
+    )]
     Timeout {
         args: String,
         secs: u64,
         left_behind: Option<PathBuf>,
+        lock_preexisting: bool,
     },
     /// git (or a child such as ssh) stopped trying to read the terminal.
     #[error(
@@ -48,8 +54,13 @@ pub enum GitError {
 pub mod proc;
 
 /// The suffix of a timeout error naming a lock file the killed git left.
-fn lock_note(left_behind: Option<&Path>) -> String {
+fn lock_note(left_behind: Option<&Path>, preexisting: bool) -> String {
     match left_behind {
+        Some(p) if preexisting => format!(
+            "; {} exists (it was already there when this git command started): another git \
+             process may be running; remove it only once none is, then check git status",
+            p.display()
+        ),
         Some(p) => format!(
             "; git left {} behind: remove it once no git process is running, then check git status",
             p.display()
@@ -183,6 +194,7 @@ fn git_cmd(dir: &Path, tree: Option<&RunTree>, args: &[&str]) -> Result<Out, Git
         cmd.env("GIT_DIR", &t.git_dir).env("GIT_WORK_TREE", &t.path);
     }
     let timeout = command_timeout();
+    let lock_before = stale_index_lock(dir, tree).is_some();
     let out = proc::output_with_timeout(&mut cmd, timeout).map_err(|e| match e {
         proc::RunError::Io(e) => GitError::Io(e),
         proc::RunError::NeedsTerminal => GitError::NeedsTerminal {
@@ -192,6 +204,7 @@ fn git_cmd(dir: &Path, tree: Option<&RunTree>, args: &[&str]) -> Result<Out, Git
             args: args.join(" "),
             secs: timeout.as_secs(),
             left_behind: stale_index_lock(dir, tree),
+            lock_preexisting: lock_before,
         },
     })?;
     Ok(Out {
@@ -642,7 +655,7 @@ fn abort_after_failed_rebase(t: &RunTree, err: GitError) -> GitError {
     GitError::Stuck(format!(
         "{what} and could not be aborted; run: git -C {} rebase --abort{}",
         t.path.display(),
-        lock_note(stale_index_lock(&t.path, Some(t)).as_deref())
+        lock_note(stale_index_lock(&t.path, Some(t)).as_deref(), false)
     ))
 }
 
@@ -848,6 +861,7 @@ mod tests {
             args: "status".into(),
             secs: 1,
             left_behind: stale_index_lock(d.path(), None),
+            lock_preexisting: false,
         };
         assert_eq!(none.to_string(), "git status timed out after 1 s");
         let lock = d.path().join(".git/index.lock");
@@ -856,6 +870,7 @@ mod tests {
             args: "status".into(),
             secs: 1,
             left_behind: stale_index_lock(d.path(), None),
+            lock_preexisting: false,
         };
         assert_eq!(
             err.to_string(),
