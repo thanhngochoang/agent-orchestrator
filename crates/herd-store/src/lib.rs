@@ -99,6 +99,17 @@ pub struct TaskRecord {
     pub pr_url: Option<String>,
 }
 
+/// Fields of a queued task `edit_queued_task` may change; `None` keeps the
+/// stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskEdit {
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub scope: Option<Vec<String>>,
+    pub agents: Option<Vec<ProfileId>>,
+    pub allow_overlap: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
     pub title: String,
@@ -533,6 +544,34 @@ async fn plan_state_on(conn: &mut SqliteConnection, plan: &PlanId) -> Result<Pla
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("plan {plan}")))?;
     PlanState::parse(&state).ok_or_else(|| corrupt("plan state", state))
+}
+
+/// Inside a write transaction: succeeds only for a queued task, i.e. one in
+/// state `pending` or `blocked` that has no run. Otherwise `TaskState` with
+/// the current state, or `"started"` when a run exists; no such task is
+/// `NotFound`.
+async fn ensure_queued_on(conn: &mut SqliteConnection, task: &TaskId) -> Result<()> {
+    let seq = task_seq(task)?;
+    let state: String = sqlx::query_scalar("SELECT state FROM tasks WHERE seq = ?")
+        .bind(seq)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("task {task}")))?;
+    let refuse = |state: &str| StoreError::TaskState {
+        task: task.to_string(),
+        state: state.to_string(),
+    };
+    if !matches!(state.as_str(), "pending" | "blocked") {
+        return Err(refuse(&state));
+    }
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_seq = ?")
+        .bind(seq)
+        .fetch_one(&mut *conn)
+        .await?;
+    if runs > 0 {
+        return Err(refuse("started"));
+    }
+    Ok(())
 }
 
 /// Total time `Store::open` keeps retrying a racing open before giving up.
@@ -1105,6 +1144,62 @@ impl Store {
         if n == 0 {
             return Err(StoreError::NotFound(format!("plan {plan}")));
         }
+        Ok(())
+    }
+
+    /// Discards a queued task (`pending`/`blocked`, no run), checked inside
+    /// the write transaction; otherwise `TaskState`.
+    pub async fn cancel_queued_task(&self, task: &TaskId) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_queued_on(&mut tx, task).await?;
+        sqlx::query("UPDATE tasks SET state = 'discarded' WHERE seq = ?")
+            .bind(task_seq(task)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Applies `edit` to a queued task (`pending`/`blocked`, no run), checked
+    /// inside the write transaction; otherwise `TaskState`. `None` fields keep
+    /// their value. Agents must be non-empty and distinct.
+    pub async fn edit_queued_task(&self, task: &TaskId, edit: &TaskEdit) -> Result<()> {
+        if let Some(agents) = &edit.agents {
+            if agents.is_empty() {
+                return Err(StoreError::InvalidTask("no agents".into()));
+            }
+            for (i, p) in agents.iter().enumerate() {
+                if agents[..i].contains(p) {
+                    return Err(StoreError::InvalidTask(format!("profile {p} listed twice")));
+                }
+            }
+        }
+        let scope = edit
+            .scope
+            .as_ref()
+            .map(|v| serde_json::to_string(v).map_err(|e| corrupt("scope", e)))
+            .transpose()?;
+        let agents = edit
+            .agents
+            .as_ref()
+            .map(|v| serde_json::to_string(v).map_err(|e| corrupt("agents", e)))
+            .transpose()?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_queued_on(&mut tx, task).await?;
+        sqlx::query(
+            "UPDATE tasks SET title = COALESCE(?, title), prompt = COALESCE(?, prompt), \
+             scope = COALESCE(?, scope), agents = COALESCE(?, agents), \
+             allow_overlap = COALESCE(?, allow_overlap) WHERE seq = ?",
+        )
+        .bind(edit.title.as_deref())
+        .bind(edit.prompt.as_deref())
+        .bind(scope)
+        .bind(agents)
+        .bind(edit.allow_overlap.map(i64::from))
+        .bind(task_seq(task)?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 

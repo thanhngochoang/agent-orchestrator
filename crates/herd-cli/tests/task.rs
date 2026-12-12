@@ -272,3 +272,199 @@ async fn task_add_queues_on_cooldown_and_refuses_needs_login() {
         .stderr(contains("is needs-login: expired").and(contains("herd profile login e")));
     assert_eq!(store.list_tasks().await.unwrap().len(), 1);
 }
+
+const SLEEP30: &str = "sleep 30";
+
+fn two_scoped(sleep: &str) -> TestEnv {
+    let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
+        "",
+        &[("e", sleep), ("f", sleep)],
+    ));
+    env.herd(["task", "add", "A", "--agents", "e", "--scope", "src"])
+        .assert()
+        .success();
+    env.herd(["task", "add", "B", "--agents", "f", "--scope", "src"])
+        .assert()
+        .success()
+        .stdout(contains("task-2 queued: scope overlaps task-1"));
+    env
+}
+
+#[tokio::test]
+async fn task_cancel_queued() {
+    let env = two_scoped("sleep 2");
+    env.herd(["task", "cancel", "task-2"])
+        .assert()
+        .success()
+        .stdout(contains("cancelled task-2"));
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains("Discarded"));
+    env.wait_task_ready("task-1").await;
+    // Give the finished supervisor's dispatch time to (not) start task 2.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let store = env.store().await;
+    assert!(
+        store
+            .list_runs(Some(&common::tid(2)))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn task_cancel_running_suggests_abort() {
+    let env = TestEnv::with_exec_profile("e", &["sh", "-c", SLEEP30]);
+    env.herd(["task", "add", "A", "--agents", "e"])
+        .assert()
+        .success();
+    env.herd(["task", "cancel", "task-1"])
+        .assert()
+        .failure()
+        .stderr(
+            contains(
+                "task task-1 is running; only a queued task (pending or blocked, no runs) can be cancelled; use herd abort task-1",
+            ),
+        );
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn task_cancel_plan_task_refused() {
+    use herd_core::state::PlanState;
+    let env = TestEnv::with_exec_profile("e", &["true"]);
+    let store = env.store().await;
+    let plan = store.create_plan("goal", 1).await.unwrap();
+    store
+        .set_plan_state(&plan, &[PlanState::Drafting], PlanState::Draft, 2)
+        .await
+        .unwrap();
+    store
+        .approve_plan(
+            &plan,
+            &[herd_store::PlannedTask {
+                local_id: "a".into(),
+                task: herd_store::NewTask {
+                    title: "a".into(),
+                    prompt: "a".into(),
+                    scope: vec![],
+                    agents: vec![common::pid("e")],
+                    verify: None,
+                    allow_overlap: false,
+                    kind: herd_core::state::TaskKind::Work,
+                },
+                depends_on: vec![],
+            }],
+            3,
+        )
+        .await
+        .unwrap();
+    env.herd(["task", "cancel", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "task task-1 belongs to plan plan-1; change it with herd plan amend plan-1",
+        ));
+    env.herd(["task", "edit", "task-1", "--title", "x"])
+        .assert()
+        .failure()
+        .stderr(contains("herd plan amend plan-1"));
+}
+
+#[tokio::test]
+async fn task_edit_scope_unblocks() {
+    let env = two_scoped(SLEEP30);
+    env.herd(["task", "edit", "task-2", "--scope", "other/"])
+        .assert()
+        .success()
+        .stdout(contains("updated task-2").and(contains("task-2-f")));
+    let store = env.store().await;
+    let t = store.get_task(&common::tid(2)).await.unwrap().unwrap();
+    assert_eq!(t.scope, vec!["other/".to_string()]);
+    assert_eq!(store.list_runs(Some(&t.id)).await.unwrap().len(), 1);
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn task_edit_other_flags_and_errors() {
+    let env = two_scoped(SLEEP30);
+    env.herd(["task", "edit", "task-2"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "nothing to change; pass --title, --prompt, --scope, --clear-scope, --agents or --allow-overlap",
+        ));
+    env.herd(["task", "edit", "task-2", "--scope", "x", "--clear-scope"])
+        .assert()
+        .failure();
+    env.herd([
+        "task",
+        "edit",
+        "task-2",
+        "--title",
+        "New",
+        "--allow-overlap",
+        "true",
+    ])
+    .assert()
+    .success()
+    .stdout(contains("updated task-2").and(contains("task-2-f")));
+    let t = env
+        .store()
+        .await
+        .get_task(&common::tid(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.title, "New");
+    assert_eq!(t.prompt, "B");
+    assert!(t.allow_overlap);
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn task_edit_unknown_agent_refused() {
+    let env = two_scoped(SLEEP30);
+    env.herd(["task", "edit", "task-2", "--agents", "nope", "--title", "X"])
+        .assert()
+        .failure()
+        .stderr(contains("nope"));
+    let t = env
+        .store()
+        .await
+        .get_task(&common::tid(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.title, "B");
+    assert_eq!(t.agents, vec![common::pid("f")]);
+    env.kill_runs().await;
+}
+
+#[tokio::test]
+async fn task_cancel_refused_inside_agent() {
+    let env = two_scoped(SLEEP30);
+    for args in [
+        vec!["task", "cancel", "task-2"],
+        vec!["task", "edit", "task-2", "--title", "x"],
+    ] {
+        env.herd(args)
+            .env("HERD_RUN_ID", "task-1-e")
+            .assert()
+            .failure()
+            .stderr(contains(
+                "refusing to change tasks from inside an agent run",
+            ));
+    }
+    let t = env
+        .store()
+        .await
+        .get_task(&common::tid(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.state, herd_core::state::TaskState::Pending);
+    env.kill_runs().await;
+}

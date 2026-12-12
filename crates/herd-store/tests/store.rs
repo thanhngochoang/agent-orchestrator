@@ -1117,3 +1117,129 @@ async fn pr_url_cleared_when_picked_run_changes() {
         .unwrap();
     assert_eq!(get().await, None);
 }
+
+#[tokio::test]
+async fn cancel_queued_task_discards() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a"]), None)
+        .await
+        .unwrap();
+    s.cancel_queued_task(&t).await.unwrap();
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Discarded
+    );
+    // A second cancel reports the state it found.
+    match s.cancel_queued_task(&t).await {
+        Err(StoreError::TaskState { state, .. }) => assert_eq!(state, "discarded"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cancel_refuses_task_with_run() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a"]), None)
+        .await
+        .unwrap();
+    let runs = s.claim(|_| vec![t.clone()]).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    match s.cancel_queued_task(&t).await {
+        Err(StoreError::TaskState { task, state }) => {
+            assert_eq!(task, "task-1");
+            assert_eq!(state, "running");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        s.get_task(&t).await.unwrap().unwrap().state,
+        TaskState::Running
+    );
+    // Pending but with a run row (state not yet recomputed): "started".
+    let t2 = s
+        .create_task_queued(&new_task("u", &["a"]), None)
+        .await
+        .unwrap();
+    s.create_run(&t2, &pid("a")).await.unwrap();
+    match s.cancel_queued_task(&t2).await {
+        Err(StoreError::TaskState { state, .. }) => assert_eq!(state, "started"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn edit_queued_task_updates_fields() {
+    let (_d, s) = open_tmp().await;
+    let mut nt = new_task("old", &["a"]);
+    nt.scope = vec!["src".into()];
+    let t = s.create_task_queued(&nt, None).await.unwrap();
+    s.edit_queued_task(
+        &t,
+        &herd_store::TaskEdit {
+            title: Some("new".into()),
+            agents: Some(vec![pid("b"), pid("c")]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!(r.title, "new");
+    assert_eq!(r.prompt, "do old", "prompt untouched");
+    assert_eq!(r.scope, vec!["src".to_string()]);
+    assert_eq!(r.agents, vec![pid("b"), pid("c")]);
+    assert!(!r.allow_overlap);
+    s.edit_queued_task(
+        &t,
+        &herd_store::TaskEdit {
+            prompt: Some("p".into()),
+            scope: Some(vec![]),
+            allow_overlap: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r = s.get_task(&t).await.unwrap().unwrap();
+    assert_eq!((r.title.as_str(), r.prompt.as_str()), ("new", "p"));
+    assert!(r.scope.is_empty() && r.allow_overlap);
+    assert_eq!(r.agents, vec![pid("b"), pid("c")]);
+    // Duplicate agents are refused, nothing changes.
+    let e = s
+        .edit_queued_task(
+            &t,
+            &herd_store::TaskEdit {
+                agents: Some(vec![pid("a"), pid("a")]),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(e, Err(StoreError::InvalidTask(_))), "{e:?}");
+    assert_eq!(s.get_task(&t).await.unwrap().unwrap().agents.len(), 2);
+}
+
+#[tokio::test]
+async fn edit_refuses_running_task() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a"]), None)
+        .await
+        .unwrap();
+    s.claim(|_| vec![t.clone()]).await.unwrap();
+    let e = s
+        .edit_queued_task(
+            &t,
+            &herd_store::TaskEdit {
+                title: Some("x".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    match e {
+        Err(StoreError::TaskState { state, .. }) => assert_eq!(state, "running"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.get_task(&t).await.unwrap().unwrap().title, "t");
+}

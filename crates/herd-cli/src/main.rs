@@ -171,6 +171,28 @@ enum TaskCmd {
         #[arg(long)]
         allow_overlap: bool,
     },
+    /// Cancel a queued task (pending or blocked, no runs yet)
+    Cancel { task: String },
+    /// Change a queued task (pending or blocked, no runs yet)
+    Edit {
+        task: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Replace the scope (repeatable)
+        #[arg(long, conflicts_with = "clear_scope")]
+        scope: Vec<String>,
+        /// Empty the scope (= the whole repo)
+        #[arg(long)]
+        clear_scope: bool,
+        /// Replace the agents (comma-separated profile ids)
+        #[arg(long, value_delimiter = ',')]
+        agents: Option<Vec<String>>,
+        /// Whether the task may start despite a scope overlap
+        #[arg(long, value_name = "true|false")]
+        allow_overlap: Option<bool>,
+    },
 }
 
 /// `herd plan "<goal>" [--agent <p>]`; subcommands on plans will sit next
@@ -294,6 +316,33 @@ fn run(cli: Cli) -> Result<i32> {
                 allow_overlap,
             };
             let (out, code) = block_on(task::add_task(&paths, args))?;
+            print!("{out}");
+            Ok(code)
+        }
+        Cmd::Task(TaskCmd::Cancel { task }) => {
+            let paths = paths()?;
+            print!("{}", block_on(task::cancel_task(&paths, &task))?);
+            Ok(0)
+        }
+        Cmd::Task(TaskCmd::Edit {
+            task,
+            title,
+            prompt,
+            scope,
+            clear_scope,
+            agents,
+            allow_overlap,
+        }) => {
+            let paths = paths()?;
+            let args = task::EditArgs {
+                title,
+                prompt,
+                scope,
+                clear_scope,
+                agents,
+                allow_overlap,
+            };
+            let (out, code) = block_on(task::edit_task(&paths, &task, args))?;
             print!("{out}");
             Ok(code)
         }

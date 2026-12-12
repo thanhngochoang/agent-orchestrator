@@ -10,7 +10,7 @@ use herd_core::config::HerdConfig;
 use herd_core::ids::{ProfileId, TaskId};
 use herd_core::request::ProfileStatus;
 use herd_core::state::{FailureKind, RunState, TaskKind, TaskState};
-use herd_store::{NewTask, RunRecord, Store};
+use herd_store::{NewTask, RunRecord, Store, TaskEdit, TaskRecord};
 
 use crate::dispatch::{dispatch, load_config, waiting_reasons};
 use crate::lifecycle::now_ms;
@@ -113,29 +113,7 @@ pub struct AddArgs {
 pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)> {
     // Validate everything before creating anything.
     let cfg = load_config(paths)?;
-    let mut profiles: Vec<ProfileId> = Vec::new();
-    for a in &args.agents {
-        let id = ProfileId::parse(a)?;
-        if !cfg.profiles.contains_key(id.as_str()) {
-            bail!("unknown profile '{id}' (see `herd profile list`)");
-        }
-        if profiles.contains(&id) {
-            bail!("profile '{id}' given more than once in --agents");
-        }
-        profiles.push(id);
-    }
-    if profiles.is_empty() {
-        bail!("--agents needs at least one profile");
-    }
-    // A task wider than max_parallel could never start and would hold up
-    // every task queued after it.
-    let max = cfg.project.max_parallel;
-    if profiles.len() > max as usize {
-        bail!(
-            "task needs {} agents but max_parallel is {max}",
-            profiles.len()
-        );
-    }
+    let profiles = parse_agents(&cfg, &args.agents)?;
     require_main_commit(paths, &cfg)?;
 
     warn_unignored_worktree_root(&cfg);
@@ -158,19 +136,58 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
             None,
         )
         .await?;
-    let runs = dispatch(paths, &store).await?;
-    let (mine, others): (Vec<_>, Vec<_>) = runs.iter().partition(|r| r.task == task);
+    dispatch_and_report(paths, &store, &task).await
+}
+
+/// Parses `--agents` values: defined profiles, no duplicates, at least one,
+/// and no more than `max_parallel` (a wider task could never start and would
+/// hold up every task queued after it).
+fn parse_agents(cfg: &HerdConfig, agents: &[String]) -> Result<Vec<ProfileId>> {
+    let mut profiles: Vec<ProfileId> = Vec::new();
+    for a in agents {
+        let id = ProfileId::parse(a)?;
+        if !cfg.profiles.contains_key(id.as_str()) {
+            bail!("unknown profile '{id}' (see `herd profile list`)");
+        }
+        if profiles.contains(&id) {
+            bail!("profile '{id}' given more than once in --agents");
+        }
+        profiles.push(id);
+    }
+    if profiles.is_empty() {
+        bail!("--agents needs at least one profile");
+    }
+    let max = cfg.project.max_parallel;
+    if profiles.len() > max as usize {
+        bail!(
+            "task needs {} agents but max_parallel is {max}",
+            profiles.len()
+        );
+    }
+    Ok(profiles)
+}
+
+/// Dispatches the queue and describes what happened to `task`: its runs, or
+/// why it waits, then runs of other tasks that started. Returns the text to
+/// print and the exit code.
+async fn dispatch_and_report(
+    paths: &HerdPaths,
+    store: &Store,
+    task: &TaskId,
+) -> Result<(String, i32)> {
+    let runs = dispatch(paths, store).await?;
+    let (mine, others): (Vec<_>, Vec<_>) = runs.iter().partition(|r| &r.task == task);
     let mut out = String::new();
     if mine.is_empty() {
-        let reasons = waiting_reasons(paths, &store).await?;
-        match reasons.get(&task) {
+        let reasons = waiting_reasons(paths, store).await?;
+        match reasons.get(task) {
             Some(why) => {
                 let _ = writeln!(out, "{task} queued: {why}");
             }
             None => {
                 // Started meanwhile by another dispatcher, or startable next time.
                 let _ = writeln!(out, "{task}");
-                for r in store.list_runs(Some(&task)).await? {
+                for r in store.list_runs(Some(task)).await? {
                     let _ = writeln!(out, "  {} ({})", r.id, r.profile);
                 }
             }
@@ -204,6 +221,135 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
             failed.join(", ")
         )
     }
+}
+
+/// The refusal for a task that is no longer in the queue (`state` is the
+/// task's state, or `started` when it already has a run).
+fn not_queued(task: &TaskId, state: &str, verb: &str) -> anyhow::Error {
+    let abort = if state == "running" && verb == "cancelled" {
+        format!("; use herd abort {task}")
+    } else {
+        String::new()
+    };
+    anyhow!(
+        "task {task} is {state}; only a queued task (pending or blocked, no runs) can be {verb}{abort}"
+    )
+}
+
+/// Early, readable refusal of a task that is not queued; the store checks
+/// again inside its write transaction (which also covers "has a run").
+pub(crate) fn queued_only(task: &TaskRecord, verb: &str) -> Result<()> {
+    if matches!(task.state, TaskState::Pending | TaskState::Blocked) {
+        return Ok(());
+    }
+    Err(not_queued(
+        &task.id,
+        &task_state_str(task.state).to_lowercase(),
+        verb,
+    ))
+}
+
+/// Shared checks of `task cancel` / `task edit`; returns the open store and
+/// the task, which belongs to no plan and is still queued.
+async fn queued_task_for_change(
+    paths: &HerdPaths,
+    task: &str,
+    verb: &str,
+) -> Result<(Store, TaskRecord)> {
+    if std::env::var_os("HERD_RUN_ID").is_some() {
+        bail!("refusing to change tasks from inside an agent run");
+    }
+    let id = TaskId::parse(task)?;
+    let store = require_store(paths).await?;
+    // A dead supervisor's run would otherwise keep the task "started".
+    crate::lifecycle::reap(paths, &store, now_ms()).await?;
+    let rec = store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| anyhow!("unknown task '{id}'"))?;
+    if let Some(plan) = &rec.plan {
+        bail!("task {id} belongs to plan {plan}; change it with herd plan amend {plan}");
+    }
+    queued_only(&rec, verb)?;
+    Ok((store, rec))
+}
+
+/// Maps the store's "no longer queued" refusal to the user-facing message.
+fn map_queue_error(e: herd_store::StoreError, task: &TaskId, verb: &str) -> anyhow::Error {
+    match e {
+        herd_store::StoreError::TaskState { state, .. } => not_queued(task, &state, verb),
+        e => e.into(),
+    }
+}
+
+/// `herd task cancel`: discards a queued task. Returns the line to print.
+pub async fn cancel_task(paths: &HerdPaths, task: &str) -> Result<String> {
+    let (store, rec) = queued_task_for_change(paths, task, "cancelled").await?;
+    store
+        .cancel_queued_task(&rec.id)
+        .await
+        .map_err(|e| map_queue_error(e, &rec.id, "cancelled"))?;
+    Ok(format!("cancelled {}\n", rec.id))
+}
+
+pub struct EditArgs {
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub scope: Vec<String>,
+    pub clear_scope: bool,
+    pub agents: Option<Vec<String>>,
+    pub allow_overlap: Option<bool>,
+}
+
+/// `herd task edit`: changes a queued task, then dispatches (the new scope
+/// or agents may let it start now). Returns the text to print and the exit code.
+pub async fn edit_task(paths: &HerdPaths, task: &str, args: EditArgs) -> Result<(String, i32)> {
+    if args.scope.is_empty()
+        && !args.clear_scope
+        && args.title.is_none()
+        && args.prompt.is_none()
+        && args.agents.is_none()
+        && args.allow_overlap.is_none()
+    {
+        bail!(
+            "nothing to change; pass --title, --prompt, --scope, --clear-scope, --agents or --allow-overlap"
+        );
+    }
+    if args.clear_scope && !args.scope.is_empty() {
+        bail!("--scope and --clear-scope cannot be used together");
+    }
+    let (store, rec) = queued_task_for_change(paths, task, "edited").await?;
+    let agents = match &args.agents {
+        Some(a) => {
+            let cfg = load_config(paths)?;
+            let profiles = parse_agents(&cfg, a)?;
+            refuse_unusable_profiles(&store, &profiles).await?;
+            Some(profiles)
+        }
+        None => None,
+    };
+    let scope = if args.clear_scope {
+        Some(Vec::new())
+    } else if args.scope.is_empty() {
+        None
+    } else {
+        Some(args.scope)
+    };
+    store
+        .edit_queued_task(
+            &rec.id,
+            &TaskEdit {
+                title: args.title,
+                prompt: args.prompt,
+                scope,
+                agents,
+                allow_overlap: args.allow_overlap,
+            },
+        )
+        .await
+        .map_err(|e| map_queue_error(e, &rec.id, "edited"))?;
+    let (out, code) = dispatch_and_report(paths, &store, &rec.id).await?;
+    Ok((format!("updated {}\n{out}", rec.id), code))
 }
 
 pub(crate) fn task_state_str(s: TaskState) -> &'static str {
