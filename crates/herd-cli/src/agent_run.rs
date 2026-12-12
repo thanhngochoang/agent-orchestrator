@@ -34,7 +34,7 @@ const DEFAULT_COOLDOWN_SECS: u64 = 3600;
 /// [`profile_env`] entries (and never `HERD_PROMPT`).
 ///
 /// - claude: `claude <claude::argv>`;
-/// - antigravity: `agy acp`;
+/// - antigravity: `agy acp` (plus `--app-data-dir`/`--gemini-dir` under the profile's `home`);
 /// - codex and local: `codex app-server`.
 pub(crate) fn command(
     profile: &ProfileConfig,
@@ -43,7 +43,7 @@ pub(crate) fn command(
 ) -> Command {
     let (default_bin, args) = match profile.kind {
         ProfileKind::Claude => ("claude", claude::argv(profile.model.as_deref())),
-        ProfileKind::Antigravity => ("agy", acp::argv()),
+        ProfileKind::Antigravity => ("agy", acp::argv(profile.home.as_deref())),
         ProfileKind::Codex | ProfileKind::Local => ("codex", codex::argv()),
         k => unreachable!("no command for kind {k:?}: checked by start_agent"),
     };
@@ -61,8 +61,8 @@ pub(crate) fn command(
 }
 
 /// The profile-specific env of a driven profile (claude: `CLAUDE_CONFIG_DIR`;
-/// codex and local: `CODEX_HOME`; antigravity: nothing, agy uses the OS
-/// user's own config).
+/// codex and local: `CODEX_HOME`; antigravity: nothing, its isolation is
+/// argv flags).
 pub(crate) fn profile_env(
     id: &ProfileId,
     profile: &ProfileConfig,

@@ -98,7 +98,73 @@ fn add_validates_input() {
         .success();
     env.herd(["profile", "add", "ag2", "--kind", "antigravity"])
         .assert()
-        .failure();
+        .success();
+}
+
+fn mode(p: &std::path::Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn profile_add_agy_writes_home_0700() {
+    let env = TestEnv::new();
+    env.herd(["profile", "add", "ag", "--kind", "antigravity"])
+        .assert()
+        .success();
+    let home = env.herd_home.join("profiles/ag");
+    for d in [home.clone(), home.join("app-data"), home.join("gemini")] {
+        assert_eq!(mode(&d), 0o700, "{}", d.display());
+    }
+    let cfg = HerdConfig::load(&env.repo.join("herd.toml")).unwrap();
+    assert_eq!(cfg.profiles["ag"].home.as_deref(), Some(home.as_path()));
+}
+
+#[test]
+fn profile_add_second_agy_ok_with_home() {
+    let env = TestEnv::new();
+    for id in ["a", "b"] {
+        env.herd(["profile", "add", id, "--kind", "antigravity"])
+            .assert()
+            .success();
+    }
+    let cfg = HerdConfig::load(&env.repo.join("herd.toml")).unwrap();
+    assert_ne!(cfg.profiles["a"].home, cfg.profiles["b"].home);
+}
+
+#[test]
+fn profile_add_second_agy_refused_when_first_has_no_home() {
+    let env = TestEnv::new();
+    std::fs::write(
+        env.repo.join("herd.toml"),
+        "[profiles.old]\nkind = \"antigravity\"\n",
+    )
+    .unwrap();
+    env.herd(["profile", "add", "new", "--kind", "antigravity"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "antigravity profile \"old\" uses the OS user's agy config; give it a home (see README) before adding another",
+        ));
+}
+
+#[test]
+fn profile_login_agy_with_home_uses_isolation_flags() {
+    let cfg =
+        HerdConfig::from_toml_str("[profiles.ag]\nkind = \"antigravity\"\nhome = \"/x/ag\"\n")
+            .unwrap();
+    let c = login_command(&pid("ag"), &cfg.profiles["ag"]).unwrap();
+    assert_eq!(c.get_program(), "agy");
+    assert_eq!(
+        c.get_args().collect::<Vec<_>>(),
+        [
+            "acp",
+            "--login",
+            "--app-data-dir",
+            "/x/ag/app-data",
+            "--gemini-dir",
+            "/x/ag/gemini"
+        ]
+    );
 }
 
 #[test]

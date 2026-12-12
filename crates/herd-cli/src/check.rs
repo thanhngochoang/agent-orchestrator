@@ -106,10 +106,10 @@ fn resolve_binary(bin: &Path) -> Option<PathBuf> {
 }
 
 /// Run `bin arg` with a timeout; stdout, falling back to stderr when stdout is empty.
-fn run_probe(bin: &Path, arg: &str) -> Option<String> {
+fn run_probe(bin: &Path, args: &[&str]) -> Option<String> {
     let limit = static_probe_timeout();
     let mut cmd = Command::new(bin);
-    cmd.arg(arg)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -208,14 +208,14 @@ pub fn check_profile(_id: &ProfileId, p: &ProfileConfig) -> CheckStatus {
         };
     };
 
-    let Some(ver_out) = run_probe(&resolved, "--version") else {
+    let Some(ver_out) = run_probe(&resolved, &["--version"]) else {
         return CheckStatus::NotConfigured {
             reason: "`--version` failed or timed out".into(),
         };
     };
     let version = ver_out.lines().next().unwrap_or("").trim().to_string();
 
-    let Some(help) = run_probe(&resolved, "--help") else {
+    let Some(help) = run_probe(&resolved, &["--help"]) else {
         return CheckStatus::NotConfigured {
             reason: "`--help` failed or timed out".into(),
         };
@@ -229,10 +229,35 @@ pub fn check_profile(_id: &ProfileId, p: &ProfileConfig) -> CheckStatus {
         return CheckStatus::Unsupported { version, missing };
     }
 
+    if p.kind == ProfileKind::Antigravity && p.home.is_some() {
+        let Some(acp_help) = run_probe(&resolved, &["acp", "--help"]) else {
+            return CheckStatus::NotConfigured {
+                reason: "`acp --help` failed or timed out".into(),
+            };
+        };
+        let missing: Vec<String> = ["--app-data-dir", "--gemini-dir"]
+            .iter()
+            .filter(|f| !acp_help.contains(**f))
+            .map(|f| (*f).to_string())
+            .collect();
+        if !missing.is_empty() {
+            return CheckStatus::Unsupported { version, missing };
+        }
+    }
+
     if let Some(dir) = p.config_dir.as_ref().or(p.home.as_ref())
         && let Some(bad) = check_dir(dir)
     {
         return bad;
+    }
+    if p.kind == ProfileKind::Antigravity
+        && let Some(home) = &p.home
+    {
+        for sub in ["app-data", "gemini"] {
+            if let Some(bad) = check_dir(&home.join(sub)) {
+                return bad;
+            }
+        }
     }
 
     if p.kind == ProfileKind::Local && (p.endpoint.is_none() || p.model.is_none()) {

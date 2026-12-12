@@ -113,11 +113,14 @@ pub fn add_profile(
         bail!("profile \"{id}\" already exists");
     }
     if kind == ProfileKind::Antigravity {
-        let existing = profiles
-            .iter()
-            .find(|(_, v)| v.get("kind").and_then(Item::as_str) == Some("antigravity"));
+        let existing = profiles.iter().find(|(_, v)| {
+            v.get("kind").and_then(Item::as_str) == Some("antigravity") && v.get("home").is_none()
+        });
         if let Some((other, _)) = existing {
-            bail!("antigravity supports one profile per OS user; \"{other}\" already exists");
+            bail!(
+                "antigravity profile \"{other}\" uses the OS user's agy config; give it a home \
+                 (see README) before adding another"
+            );
         }
     }
 
@@ -128,7 +131,7 @@ pub fn add_profile(
         ProfileKind::Claude => {
             entry.insert("config_dir", value(profile_dir.to_string_lossy().as_ref()));
         }
-        ProfileKind::Codex | ProfileKind::Local => {
+        ProfileKind::Codex | ProfileKind::Local | ProfileKind::Antigravity => {
             entry.insert("home", value(profile_dir.to_string_lossy().as_ref()));
         }
         _ => {}
@@ -146,12 +149,16 @@ pub fn add_profile(
 
     if matches!(
         kind,
-        ProfileKind::Claude | ProfileKind::Codex | ProfileKind::Local
+        ProfileKind::Claude | ProfileKind::Codex | ProfileKind::Local | ProfileKind::Antigravity
     ) {
         std::fs::create_dir_all(&paths.herd_home)
             .with_context(|| format!("cannot create {}", paths.herd_home.display()))?;
         mkdir_0700(&paths.herd_home.join("profiles"))?;
         mkdir_0700(&profile_dir)?;
+        if kind == ProfileKind::Antigravity {
+            mkdir_0700(&profile_dir.join("app-data"))?;
+            mkdir_0700(&profile_dir.join("gemini"))?;
+        }
     }
     let mut notes = Vec::new();
     if let (ProfileKind::Local, Some(e), Some(m)) = (kind, endpoint, model) {
@@ -254,7 +261,14 @@ pub fn login_command(_id: &ProfileId, p: &ProfileConfig) -> Option<Command> {
             }
             Some(c)
         }
-        ProfileKind::Antigravity => Some(Command::new(bin("agy"))),
+        ProfileKind::Antigravity => {
+            let mut c = Command::new(bin("agy"));
+            if let Some(h) = &p.home {
+                c.args(["acp", "--login"])
+                    .args(herd_adapters::acp::isolation_args(h));
+            }
+            Some(c)
+        }
         ProfileKind::Exec => None,
     }
 }

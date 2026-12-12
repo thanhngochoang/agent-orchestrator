@@ -242,6 +242,28 @@ impl HerdConfig {
                 _ => {}
             }
         }
+        let mut agy_without_home: Option<&String> = None;
+        let mut dirs: BTreeMap<&PathBuf, &String> = BTreeMap::new();
+        for (id, p) in &self.profiles {
+            if p.kind == ProfileKind::Antigravity && p.home.is_none() {
+                if agy_without_home.is_some() {
+                    return invalid(format!(
+                        "profiles.{id}: only one antigravity profile may omit home"
+                    ));
+                }
+                agy_without_home = Some(id);
+            }
+            for dir in [&p.config_dir, &p.home].into_iter().flatten() {
+                if let Some(other) = dirs.insert(dir, id)
+                    && other != id
+                {
+                    return invalid(format!(
+                        "profiles.{other} and profiles.{id} share {}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
         if let Some(planner) = &self.routing.planner
             && !self.profiles.contains_key(planner)
         {
@@ -392,6 +414,46 @@ mod tests {
         }
         let ok = HerdConfig::from_toml_str("[project]\nworktree_root = \"wt/here\"\n").unwrap();
         assert_eq!(ok.project.worktree_root, PathBuf::from("wt/here"));
+    }
+
+    #[test]
+    fn two_agy_without_home_invalid() {
+        match HerdConfig::from_toml_str(
+            "[profiles.a]\nkind = \"antigravity\"\n[profiles.b]\nkind = \"antigravity\"\n",
+        ) {
+            Err(ConfigError::Invalid(m)) => {
+                assert!(
+                    m.contains("profiles.b: only one antigravity profile may omit home"),
+                    "{m}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_home_invalid() {
+        for toml in [
+            "[profiles.a]\nkind = \"codex\"\nhome = \"/x\"\n[profiles.b]\nkind = \"antigravity\"\nhome = \"/x\"\n",
+            "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x\"\n[profiles.b]\nkind = \"codex\"\nhome = \"/x\"\n",
+        ] {
+            match HerdConfig::from_toml_str(toml) {
+                Err(ConfigError::Invalid(m)) => {
+                    assert!(m.contains("profiles.a and profiles.b share /x"), "{m}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn agy_with_and_without_home_ok() {
+        assert!(
+            HerdConfig::from_toml_str(
+                "[profiles.a]\nkind = \"antigravity\"\n[profiles.b]\nkind = \"antigravity\"\nhome = \"/x/b\"\n[profiles.c]\nkind = \"antigravity\"\nhome = \"/x/c\"\n",
+            )
+            .is_ok()
+        );
     }
 
     #[test]

@@ -129,12 +129,13 @@ fn cli_exit_code_reflects_status() {
     let env = TestEnv::new();
     let f = fake_cli("2.1.319", CLAUDE_HELP_FULL);
     let good = dir_0700();
+    let bad = dir_0700();
     let toml = format!(
         "[profiles.good]\nkind = \"claude\"\nconfig_dir = \"{}\"\nbinary = \"{}\"\n\n\
          [profiles.bad]\nkind = \"claude\"\nconfig_dir = \"{}\"\nbinary = \"/nonexistent/claude\"\n",
         good.path().display(),
         f.bin.display(),
-        good.path().display()
+        bad.path().display()
     );
     std::fs::write(&env.paths.config, toml).unwrap();
     let out = env
@@ -349,6 +350,78 @@ fn static_probe_timeout_is_overridable() {
         stdout.contains("`--version` failed or timed out"),
         "{stdout}"
     );
+}
+
+// ---- antigravity with a home ----
+
+fn agy_fake(acp_help: &str) -> Fake {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("agy");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1 $2\" in\n  --version*) echo '1.5.28' ;;\n  --help*) echo 'acp  Start ACP' ;;\n  'acp --help') echo '{acp_help}' ;;\nesac\n"
+    );
+    common::write_executable(&bin, &script);
+    Fake { _dir: dir, bin }
+}
+
+fn agy_profile(bin: PathBuf, home: &std::path::Path) -> ProfileConfig {
+    ProfileConfig {
+        kind: ProfileKind::Antigravity,
+        config_dir: None,
+        home: Some(home.to_path_buf()),
+        binary: Some(bin),
+        model: None,
+        endpoint: None,
+        command: vec![],
+        max_concurrent: 1,
+        auto_approve: vec![],
+    }
+}
+
+fn agy_home() -> TempDir {
+    let h = dir_0700();
+    for d in ["app-data", "gemini"] {
+        std::fs::create_dir(h.path().join(d)).unwrap();
+        std::fs::set_permissions(h.path().join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    h
+}
+
+#[test]
+fn check_agy_home_ok() {
+    let f = agy_fake("--app-data-dir --gemini-dir --login");
+    let h = agy_home();
+    assert!(check_profile(&pid("a"), &agy_profile(f.bin.clone(), h.path())).is_ok());
+    std::fs::remove_dir(h.path().join("gemini")).unwrap();
+    assert!(matches!(
+        check_profile(&pid("a"), &agy_profile(f.bin.clone(), h.path())),
+        CheckStatus::NotConfigured { .. }
+    ));
+}
+
+#[test]
+fn check_agy_home_bad_subdir_permissions() {
+    let f = agy_fake("--app-data-dir --gemini-dir --login");
+    let h = agy_home();
+    std::fs::set_permissions(
+        h.path().join("app-data"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(matches!(
+        check_profile(&pid("a"), &agy_profile(f.bin.clone(), h.path())),
+        CheckStatus::BadPermissions { mode: 0o755, .. }
+    ));
+}
+
+#[test]
+fn check_agy_home_missing_flags_unsupported() {
+    let f = agy_fake("--app-data-dir --login");
+    let h = agy_home();
+    match check_profile(&pid("a"), &agy_profile(f.bin.clone(), h.path())) {
+        CheckStatus::Unsupported { missing, .. } => assert_eq!(missing, ["--gemini-dir"]),
+        other => panic!("{other:?}"),
+    }
 }
 
 // ---- probes of antigravity, codex and local ----

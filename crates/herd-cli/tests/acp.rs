@@ -53,6 +53,40 @@ fn execute_scenario() -> String {
 }
 
 #[tokio::test]
+async fn agy_run_with_home_passes_flags() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::with_fake_cli("ag", "antigravity", &execute_scenario(), "");
+    let home = env.root().join("agyhome");
+    for d in [home.clone(), home.join("app-data"), home.join("gemini")] {
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let toml = std::fs::read_to_string(&env.paths.config).unwrap();
+    let toml = toml.replacen(
+        "kind = \"antigravity\"\n",
+        &format!("kind = \"antigravity\"\nhome = \"{}\"\n", home.display()),
+        1,
+    );
+    std::fs::write(&env.paths.config, toml).unwrap();
+    let run = env.start_run("ag").await;
+    let reqs = env.wait_requests(&run, 1).await;
+    let store = env.store().await;
+    decide(&store, reqs[0].id, Verdict::Approve, common::now_ms())
+        .await
+        .unwrap();
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, DONE_NO_VERIFY, "{}", env.supervisor_log(&run));
+    let argv = std::fs::read_to_string(env.cli_dir("ag").join("argv.txt")).unwrap();
+    assert_eq!(
+        argv,
+        format!(
+            "acp\n--app-data-dir\n{h}/app-data\n--gemini-dir\n{h}/gemini\n",
+            h = home.display()
+        )
+    );
+}
+
+#[tokio::test]
 async fn acp_run_done() {
     let env = TestEnv::with_fake_cli("ag", "antigravity", &execute_scenario(), "");
     let run = env.start_run("ag").await;

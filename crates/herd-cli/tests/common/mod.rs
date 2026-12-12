@@ -330,6 +330,9 @@ case "$1" in
   --version) echo '1.5.28'; exit 0 ;;
   --help) echo 'Usage: agy [command]'; echo '  acp   Start the Agent Client Protocol server'; exit 0 ;;
 esac
+if [ "$1 $2" = "acp --help" ]; then
+  echo 'Usage: agy acp [flags]'; echo '  --app-data-dir string'; echo '  --gemini-dir string'; echo '  --login'; exit 0
+fi
 D='{q}'
 {FAKE_CLI_LOOP}"#
     )

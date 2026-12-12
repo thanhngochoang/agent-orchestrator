@@ -28,9 +28,25 @@ pub const TOKEN_ENV: &str = "HERD_MCP_TOKEN";
 
 const REDACTED: &str = "<redacted>";
 
-/// Arguments after the binary.
-pub fn argv() -> Vec<String> {
-    vec!["acp".into()]
+/// Arguments after the binary. With a profile `home`, agy's app data and
+/// gemini config live under it (`<home>/app-data`, `<home>/gemini`); without
+/// one agy uses the OS user's own config.
+pub fn argv(home: Option<&Path>) -> Vec<String> {
+    let mut a = vec!["acp".to_string()];
+    if let Some(h) = home {
+        a.extend(isolation_args(h));
+    }
+    a
+}
+
+/// `--app-data-dir <home>/app-data --gemini-dir <home>/gemini`.
+pub fn isolation_args(home: &Path) -> [String; 4] {
+    [
+        "--app-data-dir".into(),
+        home.join("app-data").to_string_lossy().into_owned(),
+        "--gemini-dir".into(),
+        home.join("gemini").to_string_lossy().into_owned(),
+    ]
 }
 
 /// herd's MCP server entry for `session/new`.
@@ -519,8 +535,27 @@ mod tests {
                     "\n\nIf you need information you do not have, call the ask_user tool instead of guessing."
                 )
         );
-        assert_eq!(argv(), ["acp"]);
+        assert_eq!(argv(None), ["acp"]);
         assert!(p.is_server());
+    }
+
+    #[test]
+    fn acp_argv_without_home() {
+        assert_eq!(argv(None), ["acp"]);
+    }
+
+    #[test]
+    fn acp_argv_with_home() {
+        assert_eq!(
+            argv(Some(Path::new("/h/a"))),
+            [
+                "acp",
+                "--app-data-dir",
+                "/h/a/app-data",
+                "--gemini-dir",
+                "/h/a/gemini"
+            ]
+        );
     }
 
     #[test]
