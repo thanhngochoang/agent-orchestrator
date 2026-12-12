@@ -1432,3 +1432,98 @@ async fn set_profile_status_if_guards_transitions() {
     );
     assert_eq!(s.get_profile_status(&a).await.unwrap().0, un);
 }
+
+async fn lost_run(s: &Store) -> herd_core::ids::RunId {
+    let t = s.create_task("t", "p", &[]).await.unwrap();
+    let r = s.create_run(&t, &pid("a")).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Failed(FailureKind::SupervisorLost))
+        .await
+        .unwrap();
+    r.id
+}
+
+#[tokio::test]
+async fn session_id_round_trips() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("t", "p", &[]).await.unwrap();
+    let r = s.create_run(&t, &pid("a")).await.unwrap();
+    assert_eq!(r.session_id, None);
+    s.set_session_id(&r.id, "s1").await.unwrap();
+    let got = s.get_run(&r.id).await.unwrap().unwrap();
+    assert_eq!(got.session_id.as_deref(), Some("s1"));
+    assert_eq!(got.resumes, 0);
+    s.set_session_id(&r.id, "s2").await.unwrap();
+    let got = s.get_run(&r.id).await.unwrap().unwrap();
+    assert_eq!(got.session_id.as_deref(), Some("s2"));
+}
+
+#[tokio::test]
+async fn resume_run_restarts_lost_run() {
+    let (_d, s) = open_tmp().await;
+    let id = lost_run(&s).await;
+    s.set_session_id(&id, "s1").await.unwrap();
+    let r = s.resume_run(&id, |_| Ok(())).await.unwrap();
+    assert_eq!(r.state, RunState::Starting);
+    assert_eq!(r.resumes, 1);
+    assert_eq!(r.ended_ms, None);
+    assert_eq!(r.session_id.as_deref(), Some("s1"));
+    assert_eq!(s.get_run(&id).await.unwrap().unwrap(), r);
+    assert_eq!(s.list_tasks().await.unwrap()[0].state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn resume_run_refuses_other_states() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("t", "p", &[]).await.unwrap();
+    let r = s.create_run(&t, &pid("a")).await.unwrap();
+    s.set_session_id(&r.id, "s1").await.unwrap();
+    match s.resume_run(&r.id, |_| Ok(())).await {
+        Err(StoreError::RunState { state, .. }) => assert_eq!(state, "starting"),
+        other => panic!("{other:?}"),
+    }
+    s.set_run_state(&r.id, &RunState::Running).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Verifying).await.unwrap();
+    s.set_run_state(
+        &r.id,
+        &RunState::Done {
+            verify_passed: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    match s.resume_run(&r.id, |_| Ok(())).await {
+        Err(StoreError::RunState { state, .. }) => assert_eq!(state, "done"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn resume_run_needs_session() {
+    let (_d, s) = open_tmp().await;
+    let id = lost_run(&s).await;
+    assert!(matches!(
+        s.resume_run(&id, |_| Ok(())).await,
+        Err(StoreError::InvalidTask(_))
+    ));
+    assert_eq!(
+        s.get_run(&id).await.unwrap().unwrap().state,
+        RunState::Failed(FailureKind::SupervisorLost)
+    );
+}
+
+#[tokio::test]
+async fn resume_run_refused_by_pick() {
+    let (_d, s) = open_tmp().await;
+    let id = lost_run(&s).await;
+    s.set_session_id(&id, "s1").await.unwrap();
+    match s
+        .resume_run(&id, |_| Err("max_parallel reached".into()))
+        .await
+    {
+        Err(StoreError::Refused(m)) => assert_eq!(m, "max_parallel reached"),
+        other => panic!("{other:?}"),
+    }
+    let got = s.get_run(&id).await.unwrap().unwrap();
+    assert_eq!(got.state, RunState::Failed(FailureKind::SupervisorLost));
+    assert_eq!(got.resumes, 0);
+}

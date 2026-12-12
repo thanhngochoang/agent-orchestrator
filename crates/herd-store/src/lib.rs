@@ -28,6 +28,10 @@ pub enum StoreError {
     /// A guarded task update did not apply: the task is in another state.
     #[error("task {task} is {state}")]
     TaskState { task: String, state: String },
+    /// A guarded run update did not apply: the run is in another state
+    /// (lowercase name as `herd status` prints it).
+    #[error("run {run} is {state}")]
+    RunState { run: String, state: String },
     /// A plan operation needs another state; carries the plan's current one.
     #[error("plan is {}", .0.as_str())]
     InvalidPlanState(PlanState),
@@ -72,6 +76,10 @@ pub struct RunRecord {
     /// (`mcp_token` is deliberately not loaded: code that prints runs must
     /// never be able to reach it.)
     pub prompt: Option<String>,
+    /// CLI session/thread id, `None` until the CLI reports one.
+    pub session_id: Option<String>,
+    /// Times `herd resume` restarted this run.
+    pub resumes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,6 +320,9 @@ fn run_from_row(row: &SqliteRow) -> Result<RunRecord> {
         started_ms: row.try_get("started_ms")?,
         ended_ms: row.try_get("ended_ms")?,
         prompt: row.try_get("prompt")?,
+        session_id: row.try_get("session_id")?,
+        resumes: u32::try_from(row.try_get::<i64, _>("resumes")?)
+            .map_err(|e| corrupt("resumes", e))?,
     })
 }
 
@@ -1603,6 +1614,83 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(run)
+    }
+
+    /// Records the CLI session/thread id of `run`; always overwrites (a
+    /// resumed claude session may report a new id).
+    pub async fn set_session_id(&self, run: &RunId, id: &str) -> Result<()> {
+        self.update_run(
+            run,
+            sqlx::query("UPDATE runs SET session_id = ? WHERE id = ?")
+                .bind(id)
+                .bind(run.as_str()),
+        )
+        .await
+    }
+
+    /// Restarts a `Failed(SupervisorLost)` run in the same CLI session
+    /// (`herd resume`), in one `BEGIN IMMEDIATE`. The run must have a
+    /// `session_id` and its task must be a `Work` task that is `Running` or
+    /// `Ready`. `pick` decides on the transaction's snapshot whether it may
+    /// start now; its `Err` becomes [`StoreError::Refused`] and nothing is
+    /// written. On success the run is `Starting` again with its end/failure
+    /// columns cleared, `resumes` incremented, and the task `Running`.
+    pub async fn resume_run(
+        &self,
+        run: &RunId,
+        pick: impl FnOnce(&Snapshot) -> std::result::Result<(), String>,
+    ) -> Result<RunRecord> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query("SELECT * FROM runs WHERE id = ?")
+            .bind(run.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run}")))?;
+        let r = run_from_row(&row)?;
+        if r.state != RunState::Failed(FailureKind::SupervisorLost) {
+            return Err(StoreError::RunState {
+                run: run.to_string(),
+                state: encode_state(&r.state).0.to_string(),
+            });
+        }
+        if r.session_id.is_none() {
+            return Err(StoreError::InvalidTask("no session id".into()));
+        }
+        let seq = task_seq(&r.task)?;
+        let trow = sqlx::query("SELECT * FROM tasks WHERE seq = ?")
+            .bind(seq)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("task {}", r.task)))?;
+        let t = task_from_row(&trow)?;
+        if t.kind != TaskKind::Work || !matches!(t.state, TaskState::Running | TaskState::Ready) {
+            return Err(StoreError::TaskState {
+                task: r.task.to_string(),
+                state: task_state_str(t.state).to_string(),
+            });
+        }
+        let snap = snapshot_on(&mut tx).await?;
+        pick(&snap).map_err(StoreError::Refused)?;
+        sqlx::query(
+            "UPDATE runs SET state = 'starting', failure_kind = NULL, retry_after_secs = NULL, \
+             ended_ms = NULL, heartbeat_ms = NULL, supervisor_pid = NULL, agent_pgid = NULL, \
+             exit_code = NULL, verify_passed = NULL, abort_requested = 0, \
+             resumes = resumes + 1 WHERE id = ?",
+        )
+        .bind(run.as_str())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE tasks SET state = 'running' WHERE seq = ?")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query("SELECT * FROM runs WHERE id = ?")
+            .bind(run.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+        let out = run_from_row(&row)?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     pub async fn add_note(&self, run: &RunId, text: &str, now_ms: i64) -> Result<i64> {
