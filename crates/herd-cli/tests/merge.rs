@@ -220,15 +220,167 @@ async fn merge_requires_picked() {
 }
 
 #[tokio::test]
-async fn other_strategies_refused() {
-    let head = format!("{VERIFY_TRUE}[merge]\nstrategy = \"squash\"\n");
+async fn pr_strategy_not_implemented_yet() {
+    let head = format!("{VERIFY_TRUE}[merge]\nstrategy = \"pr\"\n");
     let env = picked(&head, "echo hi > a.txt").await;
     let before = main_snapshot(&env);
     env.herd(["merge", "task-1", "--yes"])
         .assert()
         .failure()
-        .stderr(contains("merge strategy \"squash\" is not implemented yet"));
+        .stderr(contains("merge strategy \"pr\" is not implemented yet"));
     assert_eq!(main_snapshot(&env), before);
+    assert_eq!(task(&env).await.state, TaskState::Picked);
+}
+
+fn with_strategy(verify: &str, strategy: &str) -> String {
+    format!("{verify}[merge]\nstrategy = \"{strategy}\"\n")
+}
+
+fn parents(env: &TestEnv, rev: &str) -> Vec<String> {
+    env.git_stdout(&["log", "-1", "--format=%P", rev])
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn temp_worktree(env: &TestEnv) -> std::path::PathBuf {
+    env.repo.join(".herd/worktrees/.merge-task-1")
+}
+
+#[tokio::test]
+async fn merge_strategy_merge_creates_merge_commit() {
+    let env = picked(&with_strategy(VERIFY_TRUE, "merge"), "echo hi > a.txt").await;
+    commit_on_main(&env, "other.txt", "other\n");
+    let old_main = env.git_stdout(&["rev-parse", "main"]);
+    let branch_head = env.git_stdout(&["rev-parse", "herd/task-1/p"]);
+    env.herd(["merge", "task-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains("merged task-1: main is now at ").and(contains("(merge)")));
+    assert_eq!(parents(&env, "main"), vec![old_main, branch_head]);
+    assert_eq!(
+        env.git_stdout(&["log", "-1", "--format=%s", "main"]),
+        "herd: merge Add file (task-1, p)"
+    );
+    assert_eq!(env.git_stdout(&["show", "main:a.txt"]), "hi");
+    assert_eq!(env.git_stdout(&["show", "main:other.txt"]), "other");
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(!temp_worktree(&env).exists());
+    assert_eq!(env.git_stdout(&["status", "--porcelain", "-uno"]), "");
+}
+
+#[tokio::test]
+async fn merge_strategy_squash_creates_single_commit() {
+    let env = picked(&with_strategy(VERIFY_TRUE, "squash"), "echo hi > a.txt").await;
+    let old_main = env.git_stdout(&["rev-parse", "main"]);
+    let branch_tree = env.git_stdout(&["rev-parse", "herd/task-1/p^{tree}"]);
+    env.herd(["merge", "task-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains("(squash)"));
+    assert_eq!(parents(&env, "main"), vec![old_main]);
+    assert_eq!(env.git_stdout(&["rev-parse", "main^{tree}"]), branch_tree);
+    let body = env.git_stdout(&["log", "-1", "--format=%B", "main"]);
+    assert!(
+        body.starts_with("herd: Add file (task-1, p)\n\nSquashed ")
+            && body.contains(" commit(s) from herd/task-1/p."),
+        "{body}"
+    );
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+}
+
+#[tokio::test]
+async fn merge_strategy_merge_conflict_sets_flag() {
+    let env = picked(
+        &with_strategy(VERIFY_TRUE, "merge"),
+        "echo agent > README.md",
+    )
+    .await;
+    commit_on_main(&env, "README.md", "main\n");
+    let before = main_snapshot(&env);
+    env.herd(["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "merge of herd/task-1/p into main conflicts in: README.md; task stays Picked",
+        ));
+    assert_eq!(main_snapshot(&env), before);
+    let t = task(&env).await;
+    assert_eq!(t.state, TaskState::Picked);
+    assert!(t.conflict);
+}
+
+#[tokio::test]
+async fn merge_strategy_squash_verify_fail_keeps_main() {
+    // Passes at the end of the run, fails only on the merge candidate.
+    let head = with_strategy(
+        "[verify]\ncommands = [\"test ! -f a.txt || case $PWD in *.merge-*) false;; esac\"]\n",
+        "squash",
+    );
+    let env = picked(&head, "echo hi > a.txt").await;
+    let before = main_snapshot(&env);
+    env.herd(["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains("verify failed after merge; task stays Picked"));
+    assert_eq!(main_snapshot(&env), before);
+    assert_eq!(task(&env).await.state, TaskState::Picked);
+    let report = herd_verify::read_report(
+        &env.run_dir(&herd_core::ids::RunId::parse("task-1-p").unwrap())
+            .join("verify-merge.json"),
+    )
+    .expect("verify-merge.json");
+    assert_eq!(report.passed, Some(false));
+    assert!(!temp_worktree(&env).exists());
+}
+
+#[tokio::test]
+async fn merge_refuses_when_main_moved_before_fast_forward() {
+    // Only in the temporary verify worktree: add a commit to the main repo's main.
+    let verify = "[verify]\ncommands = [\"case $PWD in *.merge-*) git -C ../../.. -c core.hooksPath=/dev/null commit --no-verify --allow-empty -q -m moved;; esac\"]\n";
+    let env = picked(&with_strategy(verify, "squash"), "echo hi > a.txt").await;
+    env.herd(["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains("cannot fast-forward main; task stays Picked"));
+    assert_eq!(
+        env.git_stdout(&["log", "-1", "--format=%s", "main"]),
+        "moved"
+    );
+    assert_eq!(task(&env).await.state, TaskState::Picked);
+    assert!(!temp_worktree(&env).exists());
+}
+
+#[tokio::test]
+async fn merge_recovers_stale_verify_worktree() {
+    let env = picked(&with_strategy(VERIFY_TRUE, "merge"), "echo hi > a.txt").await;
+    let stale = temp_worktree(&env);
+    env.git_stdout(&[
+        "worktree",
+        "add",
+        "--detach",
+        stale.to_str().unwrap(),
+        "HEAD",
+    ]);
+    assert!(stale.exists());
+    env.herd(["merge", "task-1", "--yes"]).assert().success();
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(!stale.exists());
+}
+
+#[tokio::test]
+async fn merge_strategy_squash_refuses_without_confirmation() {
+    let env = picked(&with_strategy(VERIFY_TRUE, "squash"), "echo hi > a.txt").await;
+    let before = main_snapshot(&env);
+    env.herd(["merge", "task-1"])
+        .write_stdin("y\n")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "refusing to merge without confirmation; pass --yes",
+        ));
+    assert_eq!(main_snapshot(&env), before);
+    assert!(!temp_worktree(&env).exists());
     assert_eq!(task(&env).await.state, TaskState::Picked);
 }
 

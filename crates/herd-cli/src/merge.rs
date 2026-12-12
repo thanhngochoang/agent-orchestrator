@@ -85,7 +85,7 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
         );
     }
     let cfg = crate::dispatch::load_config(paths)?;
-    if cfg.merge.strategy != MergeStrategy::Rebase {
+    if cfg.merge.strategy == MergeStrategy::Pr {
         bail!(
             "merge strategy \"{}\" is not implemented yet",
             strategy_name(cfg.merge.strategy)
@@ -114,26 +114,15 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     let main = cfg.project.main_branch.as_str();
     let main_ref = format!("refs/heads/{main}");
 
-    // 2. Changes made in the worktree after the run ended (by the user, or
-    //    left behind by verify): listed, then committed.
-    let manual = herd_git::changed_paths(&tree).context("cannot list changes in the worktree")?;
-    if !manual.is_empty() {
-        let mut list = format!(
-            "{} manually changed file(s) in {} will be committed:\n",
-            manual.len(),
-            sanitise(&wt.display().to_string())
-        );
-        for p in &manual {
-            list.push_str(&format!("  {}\n", sanitise(p)));
-        }
-        print!("{list}");
-        std::io::stdout().flush()?;
+    // 2. Changes made in the worktree after the run ended.
+    let manual = commit_manual_changes(&tree, &wt, &rec.title, task, run.profile.as_str())?;
+
+    if cfg.merge.strategy != MergeStrategy::Rebase {
+        return merge_candidate(
+            paths, &store, &cfg, &rec, &run, &wt, &branch, manual, confirm,
+        )
+        .await;
     }
-    let msg = format!(
-        "herd: {} ({task}, {}) — manual changes",
-        rec.title, run.profile
-    );
-    herd_git::commit_all(&tree, &msg).context("cannot commit manual changes in the worktree")?;
 
     // 3. Rebase herd's branch (never main) onto main.
     match herd_git::rebase(&tree, &main_ref)
@@ -150,25 +139,7 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
     }
 
     // 4. Verify what would land on main.
-    let dir = paths.runs.join(run_id.as_str());
-    let log_dir = dir.join(VERIFY_MERGE_LOGS);
-    std::fs::create_dir_all(&log_dir)
-        .with_context(|| format!("cannot create {}", log_dir.display()))?;
-    let env = agent_env(&base_env(), &[("HERD_RUN_ID".into(), run_id.to_string())]);
-    let verify = task_verify(&rec, &cfg.verify);
-    let report = herd_verify::run_verify(
-        &wt,
-        &verify.commands,
-        verify.timeout,
-        &env,
-        &log_dir,
-        || false,
-    )
-    .await;
-    let report_path = dir.join(VERIFY_MERGE_JSON);
-    herd_verify::write_report(&report_path, &report)
-        .with_context(|| format!("cannot write {}", report_path.display()))?;
-    if report.passed == Some(false) {
+    if !verify_merge(paths, &cfg, &rec, &run_id, &wt).await? {
         bail!("verify failed after rebase; task stays Picked");
     }
 
@@ -197,21 +168,204 @@ pub async fn merge(paths: &HerdPaths, task: &str, confirm: Confirm) -> Result<St
         .with_context(|| format!("cannot fast-forward {main}; task stays Picked"))?;
     store.set_task_merged(&id).await?;
     store.set_task_conflict(&id, false).await?;
-    let mut out = format!("merged {task}: {main} is now at {sha7} ({n} commit(s))\n");
+    let out = format!("merged {task}: {main} is now at {sha7} ({n} commit(s))\n");
 
-    // 7. Clean up herd's branch; main has already moved, so only warn.
+    finish(paths, &store, &cfg, &wt, &branch, out).await
+}
+
+/// Lists, then commits, changes made in the worktree after the run ended (by
+/// the user, or left behind by verify). Returns the changed paths.
+fn commit_manual_changes(
+    tree: &herd_git::RunTree,
+    wt: &std::path::Path,
+    title: &str,
+    task: &str,
+    profile: &str,
+) -> Result<Vec<String>> {
+    let manual = herd_git::changed_paths(tree).context("cannot list changes in the worktree")?;
+    if !manual.is_empty() {
+        let mut list = format!(
+            "{} manually changed file(s) in {} will be committed:\n",
+            manual.len(),
+            sanitise(&wt.display().to_string())
+        );
+        for p in &manual {
+            list.push_str(&format!("  {}\n", sanitise(p)));
+        }
+        print!("{list}");
+        std::io::stdout().flush()?;
+    }
+    let msg = format!("herd: {title} ({task}, {profile}) — manual changes");
+    herd_git::commit_all(tree, &msg).context("cannot commit manual changes in the worktree")?;
+    Ok(manual)
+}
+
+/// Runs the verify commands in `dir` (a tree that is what would land on main)
+/// and writes `verify-merge.json`. Returns whether verify did not fail.
+async fn verify_merge(
+    paths: &HerdPaths,
+    cfg: &herd_core::config::HerdConfig,
+    rec: &herd_store::TaskRecord,
+    run_id: &herd_core::ids::RunId,
+    dir: &std::path::Path,
+) -> Result<bool> {
+    let run_dir = paths.runs.join(run_id.as_str());
+    let log_dir = run_dir.join(VERIFY_MERGE_LOGS);
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("cannot create {}", log_dir.display()))?;
+    let env = agent_env(&base_env(), &[("HERD_RUN_ID".into(), run_id.to_string())]);
+    let verify = task_verify(rec, &cfg.verify);
+    let report = herd_verify::run_verify(
+        dir,
+        &verify.commands,
+        verify.timeout,
+        &env,
+        &log_dir,
+        || false,
+    )
+    .await;
+    let report_path = run_dir.join(VERIFY_MERGE_JSON);
+    herd_verify::write_report(&report_path, &report)
+        .with_context(|| format!("cannot write {}", report_path.display()))?;
+    Ok(report.passed != Some(false))
+}
+
+/// The `[y/N]` question: `Ok(true)` to go on. `Yes` never asks; `Refuse` is
+/// turned away earlier, but still refuses here.
+fn confirm_question(confirm: Confirm, question: &str, manual: usize) -> Result<bool> {
+    match confirm {
+        Confirm::Yes => Ok(true),
+        Confirm::Refuse => bail!(NO_CONFIRMATION),
+        Confirm::Ask => {
+            let q = if manual > 0 {
+                let base = question.strip_suffix("? [y/N] ").unwrap_or(question);
+                format!("{base}, including {manual} manually changed file(s) listed above? [y/N] ")
+            } else {
+                question.to_string()
+            };
+            ask_on_terminal(&q)
+        }
+    }
+}
+
+/// `merge` and `squash`: build the candidate commit from `git merge-tree`
+/// without touching any worktree, verify it in a temporary detached worktree,
+/// ask, then fast-forward main to exactly that commit.
+#[allow(clippy::too_many_arguments)]
+async fn merge_candidate(
+    paths: &HerdPaths,
+    store: &herd_store::Store,
+    cfg: &herd_core::config::HerdConfig,
+    rec: &herd_store::TaskRecord,
+    run: &herd_store::RunRecord,
+    wt: &std::path::Path,
+    branch: &str,
+    manual: Vec<String>,
+    confirm: Confirm,
+) -> Result<String> {
+    let strategy = cfg.merge.strategy;
+    let main = cfg.project.main_branch.as_str();
+    let task = rec.id.as_str();
+    let main_sha = herd_git::branch_head(&paths.repo, main)?;
+    let branch_sha = herd_git::branch_head(&paths.repo, branch)?;
+    let n = herd_git::count_commits(&paths.repo, main, branch)?;
+
+    let tree_oid = match herd_git::merge_tree(&paths.repo, main, branch)
+        .with_context(|| format!("cannot merge {branch} into {main}"))?
+    {
+        herd_git::MergeTreeOutcome::Conflict(files) => {
+            store.set_task_conflict(&rec.id, true).await?;
+            bail!(
+                "merge of {branch} into {main} conflicts in: {}; task stays Picked",
+                sanitise(&files)
+            );
+        }
+        herd_git::MergeTreeOutcome::Clean(t) => {
+            store.set_task_conflict(&rec.id, false).await?;
+            t
+        }
+    };
+    let (parents, message): (Vec<&str>, String) = if strategy == MergeStrategy::Merge {
+        (
+            vec![main_sha.as_str(), branch_sha.as_str()],
+            format!("herd: merge {} ({task}, {})", rec.title, run.profile),
+        )
+    } else {
+        (
+            vec![main_sha.as_str()],
+            format!(
+                "herd: {} ({task}, {})\n\nSquashed {n} commit(s) from {branch}.",
+                rec.title, run.profile
+            ),
+        )
+    };
+    let candidate = herd_git::commit_tree(&paths.repo, &tree_oid, &parents, &message)
+        .context("cannot create the merge commit")?;
+    let sha7 = &candidate[..candidate.len().min(7)];
+
+    // Verify the candidate in a temporary worktree, removed in every case.
+    let tmp = paths
+        .repo
+        .join(&cfg.project.worktree_root)
+        .join(format!(".merge-{task}"));
+    herd_git::add_detached_worktree(&paths.repo, &tmp, &candidate)
+        .context("cannot create the temporary verify worktree")?;
+    let verified = verify_merge(paths, cfg, rec, &run.id, &tmp).await;
+    let removed = herd_git::remove_worktree(&paths.repo, &tmp, None);
+    let verified = verified?;
+    if let Err(e) = removed {
+        eprintln!("warning: cannot remove {}: {e}", tmp.display());
+    }
+    if !verified {
+        bail!("verify failed after merge; task stays Picked");
+    }
+
+    let question = if strategy == MergeStrategy::Merge {
+        format!("Merge {branch} into {main} as {sha7} (merge commit over {n} commit(s))? [y/N] ")
+    } else {
+        format!("Squash {n} commit(s) from {branch} onto {main} as {sha7}? [y/N] ")
+    };
+    if !confirm_question(confirm, &question, manual.len())? {
+        return Ok(format!("not merged; {task} stays Picked\n"));
+    }
+
+    if herd_git::branch_head(&paths.repo, branch)? != branch_sha {
+        bail!("branch {branch} moved since confirmation; task stays Picked");
+    }
+    herd_git::fast_forward_to(&paths.repo, main, &candidate)
+        .with_context(|| format!("cannot fast-forward {main}; task stays Picked"))?;
+    store.set_task_merged(&rec.id).await?;
+    store.set_task_conflict(&rec.id, false).await?;
+    let out = format!(
+        "merged {task}: {main} is now at {sha7} ({})\n",
+        strategy_name(strategy)
+    );
+    finish(paths, store, cfg, wt, branch, out).await
+}
+
+/// After main has moved: clean up herd's branch (only warns on failure), then
+/// start queued tasks that were waiting for this one.
+async fn finish(
+    paths: &HerdPaths,
+    store: &herd_store::Store,
+    cfg: &herd_core::config::HerdConfig,
+    wt: &std::path::Path,
+    branch: &str,
+    mut out: String,
+) -> Result<String> {
+    // Clean up herd's branch; main has already moved, so only warn.
     if cfg.merge.delete_branch_after_merge {
-        let cleanup = herd_git::remove_worktree(&paths.repo, &wt, None)
-            .and_then(|()| herd_git::delete_branch(&paths.repo, &branch));
+        let cleanup = herd_git::remove_worktree(&paths.repo, wt, None)
+            .and_then(|()| herd_git::delete_branch(&paths.repo, branch));
         match cleanup {
             Ok(()) => out.push_str(&format!("deleted worktree and branch {branch}\n")),
             Err(e) => eprintln!("warning: cannot remove worktree/branch {branch}: {e}"),
         }
     }
 
-    // 8. Tasks waiting for this one (or for capacity) may start now. main
+    // Tasks waiting for this one (or for capacity) may start now. main
     //    has moved; a failure here is only a warning.
-    match crate::dispatch::dispatch(paths, &store).await {
+    match crate::dispatch::dispatch(paths, store).await {
         Ok(runs) => {
             for r in &runs {
                 out.push_str(&crate::dispatch::started_line(r));
