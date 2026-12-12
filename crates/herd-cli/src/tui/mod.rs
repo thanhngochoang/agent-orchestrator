@@ -19,7 +19,7 @@ use self::snapshot::{Snapshot, expand_tabs, run_diff, transcript_tail};
 use crate::inbox::{self, Verdict, sanitise};
 use crate::lifecycle::{self, now_ms};
 use crate::paths::HerdPaths;
-use crate::task::{NO_STATE, open_existing_store};
+use crate::task::{NO_STATE, open_store};
 
 const KEY_WAIT: Duration = Duration::from_millis(250);
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
@@ -58,12 +58,18 @@ impl EventSource for CrosstermEvents {
 #[allow(async_fn_in_trait)]
 pub trait SnapshotLoader {
     async fn load(&mut self, paths: &HerdPaths, store: &Store) -> Result<Snapshot>;
+
+    /// A non-fatal problem from the last load, to show in the status line.
+    fn take_warning(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// `Snapshot::load`, optionally reaping lost supervisors every 10 s first.
 pub struct StoreLoader {
     reap: bool,
     last_reap: Option<Instant>,
+    warning: Option<String>,
 }
 
 impl StoreLoader {
@@ -71,6 +77,7 @@ impl StoreLoader {
         Self {
             reap,
             last_reap: None,
+            warning: None,
         }
     }
 }
@@ -79,9 +86,15 @@ impl SnapshotLoader for StoreLoader {
     async fn load(&mut self, paths: &HerdPaths, store: &Store) -> Result<Snapshot> {
         if self.reap && self.last_reap.is_none_or(|t| t.elapsed() >= REAP_EVERY) {
             self.last_reap = Some(Instant::now());
-            lifecycle::reap(paths, store, now_ms()).await?;
+            if let Err(e) = lifecycle::reap(paths, store, now_ms()).await {
+                self.warning = Some(format!("reap failed: {}", sanitise(&format!("{e:#}"))));
+            }
         }
         Snapshot::load(paths, store).await
+    }
+
+    fn take_warning(&mut self) -> Option<String> {
+        self.warning.take()
     }
 }
 
@@ -90,15 +103,16 @@ pub async fn run(paths: &HerdPaths) -> Result<()> {
     if std::env::var_os("HERD_RUN_ID").is_some() {
         anyhow::bail!("refusing to start the TUI inside an agent run (HERD_RUN_ID is set)");
     }
-    let Some(store) = open_existing_store(paths).await? else {
+    if !paths.has_state() {
         println!("{NO_STATE}");
         return Ok(());
-    };
+    }
     // SAFETY: isatty has no preconditions.
     let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
     if !tty {
         anyhow::bail!("herd tui needs a terminal");
     }
+    let store = open_store(paths).await?;
     let mut terminal = ratatui::init();
     let result = run_loop(
         &mut terminal,
@@ -131,13 +145,13 @@ where
     let mut last_load = Instant::now();
     loop {
         terminal.draw(|f| view::render(f, &app))?;
+        let mut decided = false;
         let mut reload = last_load.elapsed() >= REFRESH_EVERY;
         if let Some(key) = events.next(KEY_WAIT)? {
             let action = app.on_key(key);
-            reload |= matches!(
-                action,
-                Action::Refresh | Action::Decide { .. } | Action::AnswerAll { .. }
-            );
+            let decision = matches!(action, Action::Decide { .. } | Action::AnswerAll { .. });
+            reload |= decision || matches!(action, Action::Refresh);
+            decided = decision;
             if !apply(&mut app, action, paths, store).await? {
                 return Ok(());
             }
@@ -148,8 +162,18 @@ where
                 Ok(s) => {
                     app.set_snapshot(s);
                     refresh_detail(&mut app, paths);
+                    if let Some(w) = loader.take_warning() {
+                        app.status = w;
+                    }
                 }
-                Err(e) => app.status = format!("refresh failed: {}", sanitise(&format!("{e:#}"))),
+                Err(e) => {
+                    let msg = format!("refresh failed: {}", sanitise(&format!("{e:#}")));
+                    app.status = if decided {
+                        format!("{}; {msg}", app.status)
+                    } else {
+                        msg
+                    };
+                }
             }
         }
     }

@@ -137,17 +137,22 @@ async fn decision_on_decided_request_shows_error() {
     let (store, _run) = waiting_with_request(&env).await;
     let db = env.paths.db.clone();
     let mut ev = keys("Tab Tab y y q");
+    let first: std::sync::Arc<std::sync::Mutex<Option<herd_store::RequestRecord>>> =
+        Default::default();
+    let first_w = first.clone();
     // Another `herd approve` lands while the confirm bar is open (after `y`).
     ev.hook = Some((
         3,
         Box::new(move || {
             let db = db.clone();
+            let first_w = first_w.clone();
             std::thread::spawn(move || {
                 tokio::runtime::Runtime::new().unwrap().block_on(async {
                     let other = Store::open(&db).await.unwrap();
                     herd_cli::inbox::decide(&other, 1, herd_cli::inbox::Verdict::Approve, now_ms())
                         .await
                         .unwrap();
+                    *first_w.lock().unwrap() = other.get_request(1).await.unwrap();
                 })
             })
             .join()
@@ -166,10 +171,11 @@ async fn decision_on_decided_request_shows_error() {
     .unwrap();
     let s = screen(&t);
     assert!(s.contains("already approved"), "{s}");
-    assert_eq!(
-        store.get_request(1).await.unwrap().unwrap().state,
-        RequestState::Approved
-    );
+    let first = first.lock().unwrap().clone().unwrap();
+    let after = store.get_request(1).await.unwrap().unwrap();
+    assert_eq!(after.state, RequestState::Approved);
+    assert_eq!(after.decided_ms, first.decided_ms);
+    assert_eq!(after.answer, first.answer);
 }
 
 struct FailSecond(usize);
@@ -253,4 +259,21 @@ fn tui_without_state_prints_no_state() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("no herd state in this repo"));
     assert!(!env.paths.has_state());
+}
+
+#[tokio::test]
+async fn tui_without_terminal_leaves_db_untouched() {
+    let env = TestEnv::new();
+    drop(env.store().await); // checkpoints and closes: no other holder
+    let db = env.paths.db.clone();
+    let wal = db.with_extension("db-wal");
+    let shm = db.with_extension("db-shm");
+    let before = std::fs::metadata(&db).unwrap();
+    let (wal_before, shm_before) = (wal.exists(), shm.exists());
+    let out = env.herd(["tui"]).write_stdin("").output().unwrap();
+    assert!(!out.status.success());
+    let after = std::fs::metadata(&db).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!((wal.exists(), shm.exists()), (wal_before, shm_before));
 }
