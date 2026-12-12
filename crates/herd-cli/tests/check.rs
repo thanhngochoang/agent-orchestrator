@@ -51,6 +51,7 @@ fn claude_profile(binary: Option<PathBuf>, dir: &TempDir) -> ProfileConfig {
         command: vec![],
         max_concurrent: 1,
         auto_approve: vec![],
+        blocking_approval: true,
     }
 }
 
@@ -375,6 +376,7 @@ fn agy_profile(bin: PathBuf, home: &std::path::Path) -> ProfileConfig {
         command: vec![],
         max_concurrent: 1,
         auto_approve: vec![],
+        blocking_approval: true,
     }
 }
 

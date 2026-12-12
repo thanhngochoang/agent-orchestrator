@@ -115,6 +115,8 @@ pub(crate) struct AgentDriver {
     pub model: Option<String>,
     /// The CLI session to continue (a resumed run); `None` opens a new one.
     pub resume_session: Option<String>,
+    /// Park-and-resume (`blocking_approval = false`).
+    pub park: bool,
 }
 
 /// Runs [`session::drive`] with the kind's protocol in its own task with a
@@ -142,6 +144,7 @@ pub(crate) fn spawn_drive(
         mcp,
         model,
         resume_session,
+        park,
     } = driver;
     let worktree = policy.worktree.clone();
     let broker = Arc::new(StoreBroker::new(
@@ -162,6 +165,7 @@ pub(crate) fn spawn_drive(
             notes,
             transcript,
             resume_session,
+            park,
         ),
         (ProfileKind::Antigravity, Some(mcp)) => spawn_protocol(
             kind,
@@ -173,6 +177,7 @@ pub(crate) fn spawn_drive(
             notes,
             transcript,
             resume_session,
+            park,
         ),
         (ProfileKind::Codex | ProfileKind::Local, _) => spawn_protocol(
             kind,
@@ -184,6 +189,7 @@ pub(crate) fn spawn_drive(
             notes,
             transcript,
             resume_session,
+            park,
         ),
         (k, _) => unreachable!("no protocol for kind {k:?}: checked by start_agent"),
     }
@@ -200,6 +206,7 @@ fn spawn_protocol<P: Protocol>(
     notes: mpsc::Receiver<String>,
     transcript: &Transcript,
     resume_session: Option<String>,
+    park: bool,
 ) -> JoinHandle<Outcome> {
     // The supervisor's verdict uses the kind; it must agree with the protocol.
     debug_assert_eq!(kind.is_server(), proto.is_server(), "{kind:?}");
@@ -217,7 +224,7 @@ fn spawn_protocol<P: Protocol>(
             DriveOptions {
                 follow_up_questions: true,
                 resume_session,
-                park: false,
+                park,
             },
             Some(notes),
         )

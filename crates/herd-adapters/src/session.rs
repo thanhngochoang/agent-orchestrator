@@ -2,11 +2,12 @@
 //! [`Protocol`]; [`drive`] owns the I/O, the approval broker, end-of-turn
 //! questions and note delivery.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use herd_core::request::{Ask, Broker, Decision, RequestKind};
+use herd_core::request::{Ask, Broker, Decision, EXPIRED_MESSAGE, RequestKind};
 use herd_core::state::FailureKind;
+use herd_core::text::sanitise;
 use serde_json::json;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -70,9 +71,17 @@ pub struct DriveOptions {
     /// `Some(id)`: continue that CLI session ([`Protocol::resume`]) instead of
     /// starting one ([`Protocol::open`]).
     pub resume_session: Option<String>,
-    /// Park-and-resume mode (not acted on yet).
+    /// Park-and-resume: an ask that needs the user is answered at once with
+    /// [`PARK_MESSAGE`] and decided in the background; the next turn starts
+    /// with the decisions. See [`drive`].
     pub park: bool,
 }
+
+/// Park mode: the immediate answer to an ask that waits for the user.
+pub const PARK_MESSAGE: &str = "herd: this needs the user's decision and they are not answering right now. Do not retry it and do not work around it: end your turn now. herd will start your next turn with the decision.";
+
+/// Park mode: first line of the message that starts the turn after parked asks.
+pub const PARK_HEADER: &str = "herd: decisions on your earlier requests:";
 
 /// Longest question text (chars) sent to the user.
 const QUESTION_MAX_CHARS: usize = 2000;
@@ -151,6 +160,106 @@ impl<P: Protocol, W: AsyncWrite + Unpin> Out<P, W> {
     }
 }
 
+/// Park mode state ([`DriveOptions::park`]).
+#[derive(Default)]
+struct Parking {
+    /// One-shot grants `(kind, detail)` from parked asks the user approved.
+    grants: Vec<(RequestKind, serde_json::Value)>,
+    /// Asks parked since the last resume, in ask order, with their decision
+    /// once known.
+    parked: Vec<(Ask, Option<Decision>)>,
+    /// The broker's `decide` of each parked ask.
+    decisions: JoinSet<(usize, Decision)>,
+    /// Task id → index into `parked` (to place a failed task).
+    ids: HashMap<tokio::task::Id, usize>,
+}
+
+impl Parking {
+    /// The immediate answer to `ask`, in this order: the broker's own
+    /// auto-decision; a matching one-shot grant (used up); otherwise the ask
+    /// is parked (once: an ask equal in `kind` and `detail` to one already
+    /// parked is not put to the broker again) and the answer is [`PARK_MESSAGE`].
+    fn answer<B: Broker>(&mut self, ask: Ask, broker: &Arc<B>) -> Decision {
+        if let Some(d) = broker.auto(&ask) {
+            return d;
+        }
+        let same = |kind: &RequestKind, detail: &serde_json::Value| {
+            *kind == ask.kind && *detail == ask.detail
+        };
+        if let Some(i) = self.grants.iter().position(|(k, d)| same(k, d)) {
+            self.grants.remove(i);
+            return Decision::Allow;
+        }
+        if !self.parked.iter().any(|(a, _)| same(&a.kind, &a.detail)) {
+            let i = self.parked.len();
+            self.parked.push((ask.clone(), None));
+            let broker = broker.clone();
+            let h = self
+                .decisions
+                .spawn(async move { (i, broker.decide(ask).await) });
+            self.ids.insert(h.id(), i);
+        }
+        Decision::Deny {
+            message: PARK_MESSAGE.into(),
+        }
+    }
+
+    fn all_decided(&self) -> bool {
+        self.parked.iter().all(|(_, d)| d.is_some())
+    }
+
+    /// Records the next finished `decide`; `false` when none is in flight.
+    async fn next_decision(&mut self) -> bool {
+        let (i, d) = match self.decisions.join_next_with_id().await {
+            None => return false,
+            Some(Ok((_, r))) => r,
+            Some(Err(e)) => {
+                let Some(&i) = self.ids.get(&e.id()) else {
+                    return true;
+                };
+                (
+                    i,
+                    Decision::Deny {
+                        message: format!("herd internal error: {e}"),
+                    },
+                )
+            }
+        };
+        if let Some(slot) = self.parked.get_mut(i) {
+            slot.1 = Some(d);
+        }
+        true
+    }
+
+    /// The message that starts the next turn; clears the parked asks and
+    /// turns each approval into a one-shot grant.
+    fn resume_text(&mut self) -> String {
+        let mut text = PARK_HEADER.to_string();
+        for (ask, d) in self.parked.drain(..) {
+            let summary = sanitise(&ask.summary);
+            let line = match d {
+                Some(Decision::Allow) => {
+                    self.grants.push((ask.kind, ask.detail));
+                    format!(
+                        "- {summary}: approved. Do it now; the same request will be allowed once."
+                    )
+                }
+                Some(Decision::Deny { message }) if message == EXPIRED_MESSAGE => {
+                    format!("- {summary}: no decision (timed out); do not do it.")
+                }
+                Some(Decision::Deny { message }) => format!("- {summary}: denied: {message}"),
+                Some(Decision::Answer { text }) => format!("- {summary}: answered: {text}"),
+                // Never: resumed only once all are decided.
+                None => format!("- {summary}: no decision (timed out); do not do it."),
+            };
+            text.push('\n');
+            text.push_str(&line);
+        }
+        self.ids.clear();
+        text
+    }
+}
+
 /// An event that ends what the drive is waiting for.
 enum Stop {
     Turn(TurnEnd),
@@ -159,11 +268,13 @@ enum Stop {
 
 /// Serves one event: lines are written at once (a failed write is ignored:
 /// `lines` will close), asks are decided in `tasks`, so several run at once.
+/// With `parking`, an ask is answered at once ([`Parking::answer`]).
 async fn handle<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
     ev: Event,
     out: &Out<P, W>,
     broker: &Arc<B>,
     tasks: &mut JoinSet<()>,
+    parking: Option<&mut Parking>,
 ) -> Option<Stop> {
     match ev {
         Event::Send(line) => {
@@ -171,6 +282,11 @@ async fn handle<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
             None
         }
         Event::Ask { key, ask } => {
+            if let Some(pk) = parking {
+                let decision = pk.answer(ask, broker);
+                let _ = out.send(out.call(|p| p.answer(&key, &decision))).await;
+                return None;
+            }
             let (out, broker) = (out.clone(), broker.clone());
             tasks.spawn(async move {
                 let decision = broker.decide(ask).await;
@@ -259,6 +375,7 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
 
     let server = out.call(|p| p.is_server());
     let mut tasks = JoinSet::new();
+    let mut parking = opts.park.then(Parking::default);
     // Events decoded from a line but not handled yet.
     let mut queue: VecDeque<Event> = VecDeque::new();
     // Notes that arrived while the agent was mid-turn; sent when it goes idle.
@@ -266,7 +383,7 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
     let outcome = 'outer: loop {
         let mut turn = loop {
             if let Some(ev) = queue.pop_front() {
-                match handle(ev, &out, &broker, &mut tasks).await {
+                match handle(ev, &out, &broker, &mut tasks, parking.as_mut()).await {
                     Some(Stop::Turn(t)) => break t,
                     Some(Stop::Fatal(m)) => break 'outer Outcome::ProtocolError(m),
                     None => continue,
@@ -289,6 +406,54 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
             while let Ok(n) = rx.try_recv() {
                 pending_notes.push(n);
             }
+        }
+        // Park: a successful turn with parked asks is followed by one that
+        // starts with their decisions (and any notes), once all are decided.
+        if let Some(pk) = parking.as_mut().filter(|pk| !pk.parked.is_empty())
+            && turn.ok
+        {
+            loop {
+                if let Some(ev) = queue.pop_front() {
+                    match handle(ev, &out, &broker, &mut tasks, Some(&mut *pk)).await {
+                        // A stray turn end: the resume below starts the next turn anyway.
+                        Some(Stop::Turn(_)) => {}
+                        Some(Stop::Fatal(m)) => break 'outer Outcome::ProtocolError(m),
+                        None => {}
+                    }
+                    continue;
+                }
+                if pk.all_decided() {
+                    break;
+                }
+                tokio::select! {
+                    more = pk.next_decision() => if !more {
+                        // Cannot happen (every undecided ask has a task); never hang.
+                        break;
+                    },
+                    note = recv_note(&mut notes) => match note {
+                        Some(n) => pending_notes.push(n),
+                        None => notes = None,
+                    },
+                    line = lines.recv() => {
+                        let Some(line) = line else { break 'outer Outcome::EndOfOutput };
+                        queue.extend(out.call(|p| p.on_line(&line)));
+                    }
+                }
+            }
+            if let Some(rx) = notes.as_mut() {
+                while let Ok(n) = rx.try_recv() {
+                    pending_notes.push(n);
+                }
+            }
+            let mut text = pk.resume_text();
+            if !pending_notes.is_empty() {
+                text = format!("{text}\n\n{}", pending_notes.join("\n\n"));
+                pending_notes.clear();
+            }
+            if out.send(out.call(|p| p.user_message(&text))).await.is_err() {
+                break Outcome::EndOfOutput;
+            }
+            continue;
         }
         if turn.ok && !pending_notes.is_empty() {
             let text = pending_notes.join("\n\n");
@@ -313,7 +478,7 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
             tokio::pin!(decide);
             loop {
                 if let Some(ev) = queue.pop_front() {
-                    match handle(ev, &out, &broker, &mut tasks).await {
+                    match handle(ev, &out, &broker, &mut tasks, parking.as_mut()).await {
                         Some(Stop::Turn(t)) => turn = t,
                         Some(Stop::Fatal(m)) => break 'outer Outcome::ProtocolError(m),
                         None => {}
@@ -359,6 +524,10 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
     };
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    if let Some(pk) = parking.as_mut() {
+        pk.decisions.abort_all();
+        while pk.decisions.join_next().await.is_some() {}
+    }
     let _ = out.stdin.lock().await.shutdown().await;
     outcome
 }
@@ -389,13 +558,19 @@ mod tests {
             } else if let Some(l) = v.get("send") {
                 Event::Send(l.as_str().unwrap().into())
             } else if let Some(k) = v.get("ask") {
+                // `{"ask":k,"cmd":c}` asks to run `c` (default `ls`).
+                let cmd = v.get("cmd").and_then(Value::as_str).unwrap_or("ls");
                 Event::Ask {
                     key: k.as_str().unwrap().into(),
                     ask: Ask {
                         kind: RequestKind::Command,
-                        summary: "ls".into(),
-                        detail: json!({}),
-                        command: Some("ls".into()),
+                        summary: cmd.into(),
+                        detail: if cmd == "ls" {
+                            json!({})
+                        } else {
+                            json!({"cmd": cmd})
+                        },
+                        command: Some(cmd.into()),
                         paths: vec![],
                     },
                 }
@@ -413,13 +588,15 @@ mod tests {
         }
         fn answer(&mut self, key: &str, decision: &Decision) -> Vec<String> {
             let d = match decision {
-                Decision::Allow => "allow",
-                _ => "other",
+                Decision::Allow => "allow".to_string(),
+                Decision::Deny { message } => format!("deny {message}"),
+                Decision::Answer { text } => format!("answered {text}"),
             };
             vec![format!("answer {key} {d}")]
         }
         fn user_message(&mut self, text: &str) -> Vec<String> {
-            vec![format!("user {text}")]
+            // One line per message, so tests can read it with `next_line`.
+            vec![format!("user {}", text.replace('\n', "|"))]
         }
         fn redact(&self, line: &str) -> String {
             line.replace("SECRET", "<redacted>")
@@ -645,5 +822,301 @@ mod tests {
         assert_eq!(rd.next_line().await.unwrap().unwrap(), "prompt p");
         tx.send(turn(true, "done")).await.unwrap();
         h.await.unwrap();
+    }
+
+    // ---- park mode ----
+
+    const APPROVED: &str = ": approved. Do it now; the same request will be allowed once.";
+
+    /// Broker whose decisions arrive later, one per `decide` call, through `tx`.
+    struct ParkBroker {
+        auto: Option<Decision>,
+        calls: std::sync::atomic::AtomicUsize,
+        decisions: tokio::sync::Mutex<mpsc::Receiver<Decision>>,
+    }
+    impl Broker for ParkBroker {
+        async fn decide(&self, _ask: Ask) -> Decision {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.decisions.lock().await.recv().await {
+                Some(d) => d,
+                None => std::future::pending().await,
+            }
+        }
+        fn auto(&self, _ask: &Ask) -> Option<Decision> {
+            self.auto.clone()
+        }
+    }
+
+    struct Park {
+        tx: mpsc::Sender<String>,
+        rd: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        decide: mpsc::Sender<Decision>,
+        notes: mpsc::Sender<String>,
+        broker: Arc<ParkBroker>,
+        h: tokio::task::JoinHandle<Outcome>,
+    }
+
+    impl Park {
+        fn start(park: bool, auto: Option<Decision>) -> Park {
+            let (tx, rx) = mpsc::channel(16);
+            let (w, r) = tokio::io::duplex(1 << 16);
+            let (dtx, drx) = mpsc::channel(16);
+            let (ntx, nrx) = mpsc::channel(16);
+            let broker = Arc::new(ParkBroker {
+                auto,
+                calls: Default::default(),
+                decisions: tokio::sync::Mutex::new(drx),
+            });
+            let b2 = broker.clone();
+            let h = tokio::spawn(async move {
+                drive(
+                    FakeProtocol { server: false },
+                    "p",
+                    rx,
+                    w,
+                    b2,
+                    |_| {},
+                    DriveOptions {
+                        follow_up_questions: true,
+                        park,
+                        ..NO_FOLLOW
+                    },
+                    Some(nrx),
+                )
+                .await
+            });
+            Park {
+                tx,
+                rd: BufReader::new(r).lines(),
+                decide: dtx,
+                notes: ntx,
+                broker,
+                h,
+            }
+        }
+        async fn line(&mut self) -> String {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.rd.next_line())
+                .await
+                .expect("no line from drive within 5 s")
+                .unwrap()
+                .unwrap()
+        }
+        async fn opened(mut self) -> Self {
+            assert_eq!(self.line().await, "hello");
+            assert_eq!(self.line().await, "prompt p");
+            self
+        }
+        async fn emit(&self, v: Value) {
+            self.tx.send(v.to_string()).await.unwrap();
+        }
+        async fn ask(&self, key: &str) {
+            self.emit(json!({ "ask": key })).await;
+        }
+        fn calls(&self) -> usize {
+            self.broker.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        /// `decide` runs in its own task: waits (≤ 5 s) for `n` calls, then a
+        /// little longer to catch an extra one.
+        async fn expect_calls(&self, n: usize) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while self.calls() < n && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(self.calls(), n);
+        }
+        async fn finish(self) -> Outcome {
+            self.tx.send(turn(true, "done")).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.h)
+                .await
+                .expect("drive did not end")
+                .unwrap()
+        }
+    }
+
+    fn parked(key: &str) -> String {
+        format!("answer {key} deny {PARK_MESSAGE}")
+    }
+
+    fn resumed(lines: &[String]) -> String {
+        format!("user {PARK_HEADER}|{}", lines.join("|"))
+    }
+
+    #[tokio::test]
+    async fn park_answers_immediately_then_resumes_with_decision() {
+        let mut p = Park::start(true, None).opened().await;
+        p.ask("k1").await;
+        // Answered before the broker has any decision to give.
+        assert_eq!(p.line().await, parked("k1"));
+        p.expect_calls(1).await;
+        p.tx.send(turn(true, "ok?")).await.unwrap();
+        p.decide.send(Decision::Allow).await.unwrap();
+        assert_eq!(p.line().await, resumed(&[format!("- ls{APPROVED}")]));
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_grant_is_used_once() {
+        let mut p = Park::start(true, None).opened().await;
+        p.ask("k1").await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide.send(Decision::Allow).await.unwrap();
+        assert_eq!(p.line().await, resumed(&[format!("- ls{APPROVED}")]));
+        // The same ask is allowed once, without asking the broker.
+        p.ask("k2").await;
+        assert_eq!(p.line().await, "answer k2 allow");
+        p.expect_calls(1).await;
+        // A different ask is not covered by the grant.
+        p.emit(json!({"ask": "k3", "cmd": "rm"})).await;
+        assert_eq!(p.line().await, parked("k3"));
+        // The grant is used up: the same ask again is parked.
+        p.ask("k4").await;
+        assert_eq!(p.line().await, parked("k4"));
+        p.expect_calls(3).await;
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide
+            .send(Decision::Deny {
+                message: "no".into(),
+            })
+            .await
+            .unwrap();
+        p.decide
+            .send(Decision::Deny {
+                message: "not now".into(),
+            })
+            .await
+            .unwrap();
+        let got = p.line().await;
+        // Lines follow the order of the asks, whichever decision came first.
+        assert!(
+            got == resumed(&["- rm: denied: no".into(), "- ls: denied: not now".into()])
+                || got == resumed(&["- rm: denied: not now".into(), "- ls: denied: no".into()]),
+            "{got}"
+        );
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_duplicate_ask_is_not_recreated() {
+        let mut p = Park::start(true, None).opened().await;
+        p.ask("k1").await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.ask("k2").await;
+        assert_eq!(p.line().await, parked("k2"));
+        p.expect_calls(1).await;
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide.send(Decision::Allow).await.unwrap();
+        assert_eq!(p.line().await, resumed(&[format!("- ls{APPROVED}")]));
+        p.expect_calls(1).await;
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_expired_request_resumes_turn() {
+        let mut p = Park::start(true, None).opened().await;
+        p.ask("k1").await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide
+            .send(Decision::Deny {
+                message: herd_core::request::EXPIRED_MESSAGE.into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            p.line().await,
+            resumed(&["- ls: no decision (timed out); do not do it.".into()])
+        );
+        // No grant: the same ask is parked again.
+        p.ask("k2").await;
+        assert_eq!(p.line().await, parked("k2"));
+        p.expect_calls(2).await;
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide
+            .send(Decision::Answer {
+                text: "use ;".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(p.line().await, resumed(&["- ls: answered: use ;".into()]));
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_auto_approved_ask_not_parked() {
+        let mut p = Park::start(true, Some(Decision::Allow)).opened().await;
+        p.ask("k1").await;
+        assert_eq!(p.line().await, "answer k1 allow");
+        p.expect_calls(0).await;
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_notes_join_decisions() {
+        let mut p = Park::start(true, None).opened().await;
+        p.ask("k1").await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.notes.send("note one".into()).await.unwrap();
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.notes.send("note two".into()).await.unwrap();
+        p.decide.send(Decision::Allow).await.unwrap();
+        assert_eq!(
+            p.line().await,
+            resumed(&[
+                format!("- ls{APPROVED}"),
+                "".into(),
+                "note one".into(),
+                "".into(),
+                "note two".into()
+            ])
+        );
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_summary_is_sanitised() {
+        let mut p = Park::start(true, None).opened().await;
+        p.emit(json!({"ask": "k1", "cmd": "a\nb\u{202E}c"})).await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.tx.send(turn(true, "done")).await.unwrap();
+        p.decide.send(Decision::Allow).await.unwrap();
+        assert_eq!(
+            p.line().await,
+            resumed(&[format!("- a\u{23CE}b\u{FFFD}c{APPROVED}")])
+        );
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_failed_turn_ends_without_waiting() {
+        let mut p = Park::start(true, None).opened().await;
+        p.ask("k1").await;
+        assert_eq!(p.line().await, parked("k1"));
+        p.tx.send(turn(false, "boom")).await.unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), p.h)
+            .await
+            .expect("drive waited for a parked decision after a failed turn")
+            .unwrap();
+        assert!(matches!(out, Outcome::Turn(t) if !t.ok));
+    }
+
+    #[tokio::test]
+    async fn park_off_is_unchanged() {
+        // Blocking: the broker is asked (its `auto` is not consulted by drive)
+        // and the answer waits for its decision.
+        let mut p = Park::start(
+            false,
+            Some(Decision::Deny {
+                message: "x".into(),
+            }),
+        )
+        .opened()
+        .await;
+        p.ask("k1").await;
+        p.decide.send(Decision::Allow).await.unwrap();
+        assert_eq!(p.line().await, "answer k1 allow");
+        p.expect_calls(1).await;
+        assert!(matches!(p.finish().await, Outcome::Turn(t) if t.ok));
     }
 }

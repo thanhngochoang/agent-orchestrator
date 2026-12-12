@@ -168,10 +168,19 @@ pub struct ProfileConfig {
     pub max_concurrent: u32,
     #[serde(default)]
     pub auto_approve: Vec<String>,
+    /// `false`: park-and-resume. An ask that needs the user is answered at
+    /// once ("end your turn"), and the next turn starts with the decisions.
+    /// Agent CLIs only.
+    #[serde(default = "default_true")]
+    pub blocking_approval: bool,
 }
 
 fn default_max_concurrent() -> u32 {
     1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -233,6 +242,11 @@ impl HerdConfig {
                         d.display()
                     ));
                 }
+            }
+            if p.kind == ProfileKind::Exec && !p.blocking_approval {
+                return invalid(format!(
+                    "profiles.{id}.blocking_approval applies only to agent CLIs, not exec"
+                ));
             }
             match p.kind {
                 ProfileKind::Local => {
@@ -568,5 +582,40 @@ mod tests {
                 other => panic!("{bad}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn blocking_approval_defaults_true() {
+        let c = HerdConfig::from_toml_str(
+            "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x/a\"\n[profiles.e]\nkind = \"exec\"\ncommand = [\"true\"]\n",
+        )
+        .unwrap();
+        assert!(c.profiles["a"].blocking_approval);
+        assert!(c.profiles["e"].blocking_approval);
+        let c = HerdConfig::from_toml_str(
+            "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x/a\"\nblocking_approval = false\n",
+        )
+        .unwrap();
+        assert!(!c.profiles["a"].blocking_approval);
+    }
+
+    #[test]
+    fn blocking_approval_false_rejected_for_exec() {
+        match HerdConfig::from_toml_str(
+            "[profiles.e]\nkind = \"exec\"\ncommand = [\"true\"]\nblocking_approval = false\n",
+        ) {
+            Err(ConfigError::Invalid(m)) => assert_eq!(
+                m,
+                "profiles.e.blocking_approval applies only to agent CLIs, not exec"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // `true` on exec is just the default spelled out.
+        assert!(
+            HerdConfig::from_toml_str(
+                "[profiles.e]\nkind = \"exec\"\ncommand = [\"true\"]\nblocking_approval = true\n",
+            )
+            .is_ok()
+        );
     }
 }

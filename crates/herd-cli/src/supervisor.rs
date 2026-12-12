@@ -500,6 +500,7 @@ async fn start_agent(
             mcp,
             model: profile.model.clone(),
             resume_session: resume,
+            park: !profile.blocking_approval,
         }),
     };
     Ok(Some(Started {

@@ -146,13 +146,8 @@ impl StoreBroker {
     /// request is decided `Expired` (and the run's waiting state re-synced),
     /// and the decision is a deny with [`EXPIRED_MESSAGE`].
     pub async fn decide_or_cancel(&self, ask: Ask, cancel: impl Future<Output = ()>) -> Decision {
-        if self.policy.auto_allows(&ask) {
-            (self.note)(&format!(
-                "auto-approved {}: {}",
-                ask.kind.as_str(),
-                ask.summary
-            ));
-            return Decision::Allow;
+        if let Some(d) = self.auto(&ask) {
+            return d;
         }
         let decision = match self.wait_for_user(&ask, cancel).await {
             Ok(d) => d,
@@ -172,6 +167,20 @@ impl StoreBroker {
 impl Broker for StoreBroker {
     async fn decide(&self, ask: Ask) -> Decision {
         self.decide_or_cancel(ask, std::future::pending()).await
+    }
+
+    /// The one policy check, shared with [`Broker::decide`]: `Some(Allow)`
+    /// (and an `auto-approved` note) exactly when the policy approves `ask`.
+    fn auto(&self, ask: &Ask) -> Option<Decision> {
+        if !self.policy.auto_allows(ask) {
+            return None;
+        }
+        (self.note)(&format!(
+            "auto-approved {}: {}",
+            ask.kind.as_str(),
+            ask.summary
+        ));
+        Some(Decision::Allow)
     }
 
     /// Fail-open: a write error is noted, never fatal.

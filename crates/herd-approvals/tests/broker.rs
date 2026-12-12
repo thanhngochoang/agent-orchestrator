@@ -98,6 +98,31 @@ async fn auto_allowed_creates_no_request() {
 }
 
 #[tokio::test]
+async fn auto_matches_policy_and_creates_nothing() {
+    let f = fixture().await;
+    let b = f.broker(Duration::from_secs(5));
+    let yes = ask(RequestKind::Command, "cargo test", Some("cargo test"));
+    assert_eq!(b.auto(&yes), Some(Decision::Allow));
+    for no in [
+        ask(RequestKind::Command, "make deploy", Some("make deploy")),
+        ask(
+            RequestKind::Command,
+            "cargo test; rm -rf x",
+            Some("cargo test; rm -rf x"),
+        ),
+        ask(RequestKind::Question, "which?", None),
+        ask(RequestKind::Permission, "mcp", None),
+    ] {
+        assert_eq!(b.auto(&no), None, "{no:?}");
+    }
+    assert!(f.store.list_requests(None, 0).await.unwrap().is_empty());
+    assert_eq!(
+        *f.notes.lock().unwrap(),
+        vec!["auto-approved command: cargo test".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn approve_unblocks() {
     let f = fixture().await;
     let b = Arc::new(f.broker(Duration::from_secs(30)));

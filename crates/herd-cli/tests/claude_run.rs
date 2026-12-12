@@ -447,3 +447,61 @@ async fn abort_during_verify() {
     assert_eq!(r.state, RunState::Aborted, "{}", env.supervisor_log(&run));
     assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
 }
+
+#[tokio::test]
+async fn parked_command_is_approved_in_next_turn() {
+    let again = json!({
+        "type": "control_request",
+        "request_id": "req-2",
+        "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "make deploy"}}
+    });
+    // Turn 1: ask, get the park answer, end the turn. Turn 2 (started by herd
+    // with the decision): ask the same thing again, then finish.
+    let scenario = format!(
+        "read\nread\nemit {}\nread\nemit {RESULT_OK}\nread\nemit {again}\nread\nemit {RESULT_OK}\nwait-eof\n",
+        bash("make deploy")
+    );
+    let env = TestEnv::with_fake_claude("c", &scenario, "blocking_approval = false\n");
+    let run = env.start_run("c").await;
+    let reqs = env.wait_requests(&run, 1).await;
+    assert_eq!(reqs[0].kind, RequestKind::Command);
+    assert_eq!(reqs[0].summary, "make deploy");
+    env.wait_state(&run, RunState::Waiting).await;
+    // The CLI was answered at once, before any decision.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let got = loop {
+        let got = env.claude_received("c");
+        if got.len() >= 3 || Instant::now() > deadline {
+            break got;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(got.len(), 3, "{got:?}");
+    let resp = &got[2]["response"]["response"];
+    assert_eq!(resp["behavior"], "deny");
+    assert_eq!(resp["message"], herd_adapters::session::PARK_MESSAGE);
+
+    // `herd approve` needs a terminal; decide through the store like the other tests.
+    let store = env.store().await;
+    assert!(
+        store
+            .decide_request(reqs[0].id, RequestState::Approved, None, now_ms())
+            .await
+            .unwrap()
+    );
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, DONE_NO_VERIFY, "{}", env.supervisor_log(&run));
+    let got = env.claude_received("c");
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert_eq!(got[3]["type"], "user");
+    let text = got[3]["message"]["content"].as_str().unwrap();
+    assert_eq!(
+        text,
+        "herd: decisions on your earlier requests:\n- make deploy: approved. Do it now; the same request will be allowed once."
+    );
+    assert_eq!(got[4]["response"]["request_id"], "req-2");
+    assert_eq!(got[4]["response"]["response"]["behavior"], "allow");
+    // The re-ask used the one-shot grant: no second request.
+    let all = env.wait_requests(&run, 1).await;
+    assert_eq!(all[0].state, RequestState::Approved);
+}
