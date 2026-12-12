@@ -151,14 +151,15 @@ Nhãn loại request: `COMMAND`, `FILE`, `PERMISSION`, `QUESTION`, `NOTICE`. Vă
 | `↑` / `k`, `↓` / `j` | đổi dòng đang chọn |
 | `l` / `d` | mở log / diff của run đang chọn |
 | `Enter` (khung Requests) | xem đầy đủ request đang chọn |
+| `PgUp` / `PgDn` / `Home` / `End` | cuộn khung chi tiết (log mở ở cuối và tự theo dòng mới, trừ khi bạn đã cuộn lên) |
 | `Esc` | đóng khung chi tiết |
 | `y` | duyệt request (COMMAND, FILE, PERMISSION, NOTICE) — hỏi lại `approve #<id>? [y/N]`, chỉ `y` mới duyệt |
 | `n` | từ chối — hỏi `deny #<id>? reason (Enter = none):`, `Enter` để gửi, `Esc` để bỏ |
 | `a` / `A` | trả lời một QUESTION / trả lời kèm `--all` — gõ nội dung rồi `Enter` (trống thì không gửi); `Esc` để bỏ |
 | `r` | làm mới ngay |
-| `q` / `Ctrl-C` | thoát (terminal luôn được khôi phục) |
+| `q` / `Ctrl-C` | thoát (terminal được khôi phục) |
 
-Không phím đơn nào tự quyết định một request: thanh dưới cùng hiện request đang được xác nhận. Phím giữ lâu (auto-repeat) và nhả phím không bao giờ xác nhận. Nếu request đã được quyết định ở nơi khác (một `herd approve` khác, hết hạn) khi thanh xác nhận đang mở, TUI không ghi đè mà hiện lỗi `request #<id> is already approved` ở dòng trạng thái. Lỗi đọc DB tạm thời khi làm mới giữ nguyên ảnh cũ và hiện lỗi. Văn bản do agent viết (tiêu đề, tóm tắt, log, diff) được làm sạch trước khi vẽ. Thứ tự kiểm tra khi chạy, trước khi mở DB hay terminal: có `HERD_RUN_ID` → từ chối (`refusing to start the TUI inside an agent run (HERD_RUN_ID is set)`); chưa có `.herd/` → in thông báo như `herd status`, thoát 0, không tạo gì; stdin / stdout không phải TTY → `herd tui needs a terminal`.
+Không phím đơn nào tự quyết định một request: thanh dưới cùng hiện request đang được xác nhận. Giữ phím không xác nhận: một `y` thứ hai trong vòng 300 ms sau khi thanh mở bị bỏ qua (đa số terminal gửi phím giữ thành nhiều lần nhấn); nhả phím không bao giờ là hành động. Nếu request đã được quyết định ở nơi khác (một `herd approve` khác, hết hạn) khi thanh xác nhận đang mở, TUI không ghi đè mà hiện lỗi `request #<id> is already <state>` (approved / denied / expired) ở dòng trạng thái; thông báo ở dòng trạng thái mất đi ở lần nhấn phím sau. Dán (bracketed paste) vào dòng trả lời / lý do từ chối: mỗi lần xuống dòng thành một dấu cách. Log và request dài được ngắt dòng trong khung chi tiết. Terminal được khôi phục khi thoát bằng `q` / `Ctrl-C`, khi lỗi hoặc panic; nếu herd bị SIGTERM / SIGHUP, terminal có thể vẫn ở chế độ raw — chạy `reset`. Lỗi đọc DB tạm thời khi làm mới giữ nguyên ảnh cũ và hiện lỗi. Văn bản do agent viết (tiêu đề, tóm tắt, log, diff) được làm sạch trước khi vẽ. Thứ tự kiểm tra khi chạy, trước khi mở DB hay terminal: có `HERD_RUN_ID` → từ chối (`refusing to start the TUI inside an agent run (HERD_RUN_ID is set)`); chưa có `.herd/` → in thông báo như `herd status`, thoát 0, không tạo gì; stdin / stdout không phải TTY → `herd tui needs a terminal`.
 
 ## Cài đặt
 
@@ -248,6 +249,8 @@ max_concurrent = 1
 [routing]
 planner = "claude-max"     # agent lập plan
 ```
+
+Đường dẫn `config_dir` / `home` của các profile không được trùng nhau hay lồng nhau.
 
 ## Sử dụng
 
@@ -373,8 +376,8 @@ Run mới **chạy ngay** theo luật hàng đợi trong một transaction, ho�
 - Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID` (chặn này có giới hạn đã nêu ở trên: agent có pty vượt được bằng `env -u HERD_RUN_ID`, nên chỉ ngăn lỗi vô tình). herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
 - Với hàng đợi (M2), run có thể khởi chạy khi bạn không ngồi trước máy: chạy `herd profile check` **trước** `herd plan approve`.
 - **Giới hạn M3 còn mở:** adapter Codex / `local` chưa được thử với CLI thật; prompt của lượt probe viết "Use the Bash tool" (cách nói của claude) nên chưa rõ agy / codex thật có phát sinh yêu cầu `COMMAND` không; prompt của `exec` đi qua biến môi trường (prompt `reassign` rất lớn có thể chạm giới hạn đối số trên Linux). Agy: MCP toàn cục luôn hỏi; cô lập `home` của agy chưa kiểm chứng với CLI thật.
-- **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver); (M5) mỗi lệnh git / gh của herd có timeout `[git].timeout`.
-- Timeout git / gh (M5): `[git].timeout` (mặc định `5m`) áp cho mọi lệnh git và gh herd chạy; quá hạn thì cả process group bị SIGKILL và lệnh báo `git … timed out after N s` (không retry). Sau khi tiến trình con thoát, herd chờ tối đa 500 ms cho pipe đóng nên tiến trình con cháu tách rời không làm herd treo. Đường dẫn `config_dir` / `home` của các profile không được lồng nhau.
+- **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver).
+- Timeout git / gh (M5): `[git].timeout` (mặc định `5m`) áp cho mọi lệnh git và gh herd chạy; quá hạn thì cả process group bị SIGKILL và lệnh báo `git … timed out after N s` (không retry). Lệnh chậm hợp lệ (lần `git push` đầu của một nhánh lớn, `git worktree add` với LFS) có thể vượt mặc định: tăng `[git].timeout`. Nếu git bị kill để lại `index.lock`, lỗi ghi thêm đường dẫn của nó: xoá file đó khi không còn tiến trình git nào chạy, rồi xem `git status` (herd không tự xoá). `git rebase` của herd quá hạn mà còn dở thì herd chạy `rebase --abort`; nếu không được, lỗi ghi lệnh cần chạy (`git -C <worktree> rebase --abort`). Lệnh git / gh cần nhập từ terminal (ssh hỏi passphrase hoặc host key) bị dừng ngay và báo `… needs terminal input …`: thêm key vào ssh-agent hoặc tự chạy lệnh. `Ctrl-C` trong lúc `herd merge` chỉ dừng herd, không dừng lệnh git / gh đang chạy (nó chạy tiếp tới khi xong hoặc hết timeout của nó). Sau khi tiến trình con thoát, herd chờ tối đa 500 ms cho mỗi pipe đóng nên tiến trình con cháu tách rời không làm herd treo.
 - Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
 
 ## Chính sách nhà cung cấp
