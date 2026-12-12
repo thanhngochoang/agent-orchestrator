@@ -1035,9 +1035,12 @@ impl Store {
             TaskState::Ready
         };
         let q = sqlx::query(
-            "UPDATE tasks SET picked_run = ?, state = ? \
+            "UPDATE tasks SET \
+             pr_url = CASE WHEN picked_run IS ? THEN pr_url ELSE NULL END, \
+             picked_run = ?, state = ? \
              WHERE seq = ? AND state IN ('ready', 'picked')",
         )
+        .bind(run.map(|r| r.as_str().to_owned()))
         .bind(run.map(|r| r.as_str().to_owned()))
         .bind(task_state_str(state))
         .bind(task_seq(task)?);
@@ -1324,6 +1327,7 @@ impl Store {
         sqlx::query(
             "UPDATE tasks SET state = 'running', \
              picked_run = CASE WHEN state = 'picked' THEN NULL ELSE picked_run END, \
+             pr_url = CASE WHEN state = 'picked' THEN NULL ELSE pr_url END, \
              conflict = 0 WHERE seq = ?",
         )
         .bind(seq)

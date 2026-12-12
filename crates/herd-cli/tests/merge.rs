@@ -448,6 +448,11 @@ impl Gh {
 /// A picked task whose repo has a bare temp remote `origin` and a fake `gh`.
 async fn pr_env(cmd: &str) -> (TestEnv, Gh) {
     let env = picked(&with_strategy(VERIFY_TRUE, "pr"), cmd).await;
+    pr_setup(env)
+}
+
+/// Adds the bare remote `origin` and the fake `gh` to `env`.
+fn pr_setup(env: TestEnv) -> (TestEnv, Gh) {
     let root = env.repo.parent().unwrap().to_path_buf();
     let remote = root.join("remote.git");
     std::process::Command::new("git")
@@ -641,4 +646,40 @@ async fn pr_without_confirmation_is_refused_before_pushing() {
         .failure()
         .stderr(contains("refusing to merge without confirmation"));
     assert!(!gh.remote_has("herd/task-1/p"));
+}
+
+#[tokio::test]
+async fn pr_url_cleared_when_another_agent_is_picked() {
+    let head = with_strategy(VERIFY_TRUE, "pr");
+    let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
+        &head,
+        &[("p", "echo a > a.txt"), ("q", "echo b > b.txt")],
+    ));
+    env.herd(["task", "add", "Add file", "--agents", "p,q"])
+        .assert()
+        .success();
+    env.wait_task_ready("task-1").await;
+    env.herd(["pick", "task-1", "p"]).assert().success();
+    let (env, gh) = pr_setup(env);
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    assert_eq!(task(&env).await.pr_url.as_deref(), Some(PR_URL));
+
+    env.herd(["pick", "task-1", "q"]).assert().success();
+    assert_eq!(task(&env).await.pr_url, None);
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains("pr https://").not());
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains(format!("opened {PR_URL}")));
+    let calls = gh.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[1][..6],
+        ["pr", "create", "--base", "main", "--head", "herd/task-1/q"]
+    );
 }

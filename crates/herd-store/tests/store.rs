@@ -1068,3 +1068,52 @@ async fn task_pr_url_roundtrip() {
     s.set_task_pr_url(&t, None).await.unwrap();
     assert_eq!(s.get_task(&t).await.unwrap().unwrap().pr_url, None);
 }
+
+#[tokio::test]
+async fn pr_url_cleared_when_picked_run_changes() {
+    let (_d, s) = open_tmp().await;
+    let t = s
+        .create_task_queued(&new_task("t", &["a", "b"]), None)
+        .await
+        .unwrap();
+    let runs: Vec<RunId> = s
+        .claim(|_| vec![t.clone()])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    for r in &runs {
+        s.set_run_state(r, &RunState::Running).await.unwrap();
+        s.set_run_state(
+            r,
+            &RunState::Done {
+                verify_passed: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let url = || Some("https://example.invalid/pr/1");
+    let get = || async { s.get_task(&t).await.unwrap().unwrap().pr_url };
+    s.set_task_picked(&t, Some(&runs[0])).await.unwrap();
+    s.set_task_pr_url(&t, url()).await.unwrap();
+    // Re-picking the same run keeps the pull request.
+    s.set_task_picked(&t, Some(&runs[0])).await.unwrap();
+    assert_eq!(get().await.as_deref(), url());
+    // Another run: the pull request belonged to the first one.
+    s.set_task_picked(&t, Some(&runs[1])).await.unwrap();
+    assert_eq!(get().await, None);
+    // Unpicking clears it too.
+    s.set_task_pr_url(&t, url()).await.unwrap();
+    s.set_task_picked(&t, None).await.unwrap();
+    assert_eq!(get().await, None);
+    // The reassign reset clears it.
+    s.set_task_picked(&t, Some(&runs[0])).await.unwrap();
+    s.set_task_pr_url(&t, url()).await.unwrap();
+    s.set_task_conflict(&t, true).await.unwrap();
+    s.reassign_run(&t, &pid("c"), "p", |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(get().await, None);
+}
