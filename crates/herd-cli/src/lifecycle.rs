@@ -47,7 +47,7 @@ fn signal_group(pgid: i32, sig: libc::c_int) {
 }
 
 /// Whether a process group still exists (EPERM: exists, not ours).
-fn group_exists(pgid: i32) -> bool {
+pub(crate) fn group_exists(pgid: i32) -> bool {
     if pgid <= 1 {
         return false;
     }
@@ -59,7 +59,7 @@ fn group_exists(pgid: i32) -> bool {
 /// The run's recorded pid/pgid belong to an earlier boot: its supervisor and
 /// agent are certainly gone, and the numbers may now name unrelated
 /// processes, so they must never be signalled or probed.
-fn from_previous_boot(r: &RunRecord) -> bool {
+pub(crate) fn from_previous_boot(r: &RunRecord) -> bool {
     crate::boot::is_previous_boot(r.boot_id.as_deref())
 }
 

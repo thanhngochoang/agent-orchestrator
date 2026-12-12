@@ -98,6 +98,16 @@ enum Cmd {
         #[arg(long)]
         from: Option<String>,
     },
+    /// Restart a run whose supervisor was lost, continuing its CLI session
+    ///
+    /// Same worktree and session; the run goes back to starting under the
+    /// queue's rules or is refused. herd never resumes on its own.
+    Resume {
+        task: String,
+        /// Profile of the run to resume (default: the task's only lost run)
+        #[arg(long)]
+        agent: Option<String>,
+    },
     /// List pending approval requests
     Approvals,
     /// Show one request in full (kind, run, state, summary, detail)
@@ -473,6 +483,13 @@ fn run(cli: Cli) -> Result<i32> {
                     &to,
                     from.as_deref()
                 ))?
+            );
+            Ok(0)
+        }
+        Cmd::Resume { task, agent } => {
+            print!(
+                "{}",
+                block_on(herd_cli::resume::resume(&paths()?, &task, agent.as_deref()))?
             );
             Ok(0)
         }

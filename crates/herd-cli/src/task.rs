@@ -504,7 +504,8 @@ pub async fn status_view(paths: &HerdPaths, store: &Store) -> Result<StatusView>
         .await
         .unwrap_or_default();
     let now = now_ms();
-    let hints = quota_hints(paths, store, &runs, now).await;
+    let mut hints = quota_hints(paths, store, &runs, now).await;
+    hints.extend(resume_hints(paths, &runs));
     let mut plans = Vec::new();
     for p in store.list_plans().await? {
         if p.state != herd_core::state::PlanState::Rejected {
@@ -644,6 +645,32 @@ async fn quota_hints(
             .find(|p| !runs.iter().any(|o| o.task == r.task && &o.profile == *p))
             .map_or_else(|| "<profile>".to_string(), ToString::to_string);
         hints.insert(r.id.clone(), format!("herd reassign {} --to {to}", r.task));
+    }
+    hints
+}
+
+/// For each lost-supervisor run that has a session and is not an `exec`
+/// profile's, the `herd resume` command that restarts it. Display only: a
+/// broken herd.toml just loses the suggestion.
+fn resume_hints(
+    paths: &HerdPaths,
+    runs: &[RunRecord],
+) -> std::collections::HashMap<herd_core::ids::RunId, String> {
+    let lost = |r: &&RunRecord| {
+        r.state == RunState::Failed(FailureKind::SupervisorLost) && r.session_id.is_some()
+    };
+    let mut hints = std::collections::HashMap::new();
+    let Some(cfg) = load_config(paths).ok() else {
+        return hints;
+    };
+    for r in runs.iter().filter(lost) {
+        let kind = cfg.profiles.get(r.profile.as_str()).map(|p| p.kind);
+        if kind.is_some_and(|k| k != herd_core::config::ProfileKind::Exec) {
+            hints.insert(
+                r.id.clone(),
+                format!("herd resume {} --agent {}", r.task, r.profile),
+            );
+        }
     }
     hints
 }

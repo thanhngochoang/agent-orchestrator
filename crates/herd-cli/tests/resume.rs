@@ -334,3 +334,283 @@ async fn resume_agy_uses_session_load() {
     let t = std::fs::read_to_string(env.run_dir(&run).join("transcript.jsonl")).unwrap();
     assert!(!t.contains(&old_token) && !t.contains(&new_token));
 }
+
+// ---- `herd resume` (the command) ----
+
+use common::pid;
+use predicates::prelude::*;
+use predicates::str::contains;
+
+/// A task with one run per profile, each already `Failed(SupervisorLost)`;
+/// `sessions[i]` is the session id of run i. No processes, no worktrees.
+async fn lost_runs(env: &TestEnv, profiles: &[(&str, Option<&str>)]) -> Vec<RunId> {
+    let store = env.store().await;
+    let task = store.create_task("lost task", "prompt", &[]).await.unwrap();
+    let mut out = Vec::new();
+    for (p, session) in profiles {
+        let r = store.create_run(&task, &pid(p)).await.unwrap();
+        if let Some(s) = session {
+            store.set_session_id(&r.id, s).await.unwrap();
+        }
+        store
+            .set_run_state(&r.id, &RunState::Failed(FailureKind::SupervisorLost))
+            .await
+            .unwrap();
+        out.push(r.id);
+    }
+    out
+}
+
+/// First claude run of `c`, killed and marked lost, scenario swapped.
+async fn really_lost(env: &TestEnv, scenario: &str) -> RunId {
+    let run = first_claude_run(env).await;
+    kill_run(env, &run).await;
+    env.store()
+        .await
+        .set_run_state(&run, &RunState::Failed(FailureKind::SupervisorLost))
+        .await
+        .unwrap();
+    std::fs::write(env.cli_dir("c").join("scenario"), scenario).unwrap();
+    run
+}
+
+#[tokio::test]
+async fn resume_refused_inside_agent_run() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    env.herd(["resume", "task-1"])
+        .env("HERD_RUN_ID", "x")
+        .assert()
+        .failure()
+        .stderr(contains("refusing to resume from inside an agent run"));
+}
+
+#[tokio::test]
+async fn resume_unknown_task() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    lost_runs(&env, &[("c", Some("s"))]).await;
+    env.herd(["resume", "task-9"])
+        .assert()
+        .failure()
+        .stderr(contains("unknown task 'task-9'"));
+}
+
+#[tokio::test]
+async fn resume_needs_agent_when_several_lost() {
+    let env = TestEnv::with_fake_claudes(&[("a", ""), ("b", "")], "");
+    lost_runs(&env, &[("a", Some("s1")), ("b", Some("s2"))]).await;
+    env.herd(["resume", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "task-1 has several runs whose supervisor was lost (a, b); pass --agent",
+        ));
+    env.herd(["resume", "task-1", "--agent", "zz"])
+        .assert()
+        .failure()
+        .stderr(contains("task-1 has no run on zz"));
+}
+
+#[tokio::test]
+async fn resume_with_no_lost_run() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = env.start_run("c").await;
+    env.wait_state(&run, RunState::Running).await;
+    env.herd(["resume", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains("task-1 has no run whose supervisor was lost"));
+}
+
+#[tokio::test]
+async fn resume_refuses_exec_profile() {
+    let env = TestEnv::with_exec_profile("e", &["true"]);
+    lost_runs(&env, &[("e", Some("s"))]).await;
+    env.herd(["resume", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "profile e is an exec profile; its runs cannot be resumed (use herd reassign)",
+        ));
+}
+
+#[tokio::test]
+async fn resume_refuses_without_session() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    lost_runs(&env, &[("c", None)]).await;
+    env.herd(["resume", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "no session id was recorded for task-1-c; it cannot be resumed (use herd reassign)",
+        ));
+}
+
+#[tokio::test]
+async fn resume_refuses_missing_worktree() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = first_claude_run(&env).await;
+    let wt = env
+        .store()
+        .await
+        .get_run(&run)
+        .await
+        .unwrap()
+        .unwrap()
+        .worktree
+        .unwrap();
+    kill_run(&env, &run).await;
+    env.store()
+        .await
+        .set_run_state(&run, &RunState::Failed(FailureKind::SupervisorLost))
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&wt).unwrap();
+    env.herd(["resume", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "the worktree of task-1-c is gone; it cannot be resumed (use herd reassign)",
+        ));
+    // Nothing changed.
+    let r = env.store().await.get_run(&run).await.unwrap().unwrap();
+    assert_eq!(r.state, RunState::Failed(FailureKind::SupervisorLost));
+    assert_eq!(r.resumes, 0);
+}
+
+#[tokio::test]
+async fn resume_refuses_running_run() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = first_claude_run(&env).await;
+    env.wait_state(&run, RunState::Running).await;
+    env.herd(["resume", "task-1", "--agent", "c"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "the run of task-1 on c is running, not supervisor-lost",
+        ));
+}
+
+#[tokio::test]
+async fn resume_refused_by_queue() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "\n[project]\nmax_parallel = 1\n");
+    let lost = really_lost(&env, &second_claude()).await;
+    // Another task holds the only slot.
+    let store = env.store().await;
+    let t2 = store.create_task("busy", "p", &[]).await.unwrap();
+    let busy = store.create_run(&t2, &pid("c")).await.unwrap();
+    env.herd(["resume", "task-1"])
+        .assert()
+        .failure()
+        .stderr(contains("cannot start now: ").and(contains("; try again later")));
+    // Nothing written.
+    let r = store.get_run(&lost).await.unwrap().unwrap();
+    assert_eq!(r.state, RunState::Failed(FailureKind::SupervisorLost));
+    assert_eq!(r.resumes, 0);
+    assert_eq!(
+        store.get_run(&busy.id).await.unwrap().unwrap().state,
+        RunState::Starting
+    );
+}
+
+#[tokio::test]
+async fn resume_refuses_while_old_agent_alive() {
+    use std::os::unix::process::CommandExt;
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = really_lost(&env, &second_claude()).await;
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pg = sleeper.id() as i32;
+    let store = env.store().await;
+    let r = store.get_run(&run).await.unwrap().unwrap();
+    store
+        .set_processes(
+            &run,
+            r.supervisor_pid.unwrap(),
+            Some(pg),
+            r.boot_id.as_deref(),
+        )
+        .await
+        .unwrap();
+    let out = env.herd(["resume", "task-1"]).output().unwrap();
+    // The reaper never signals it, so it must still be alive here.
+    let alive = !group_gone(pg);
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    assert!(!out.status.success());
+    assert!(alive);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "the agent of task-1-c is still running (process group {pg}); try again later"
+        )),
+        "{err}"
+    );
+    let r = store.get_run(&run).await.unwrap().unwrap();
+    assert_eq!(r.resumes, 0);
+}
+
+#[tokio::test]
+async fn resume_happy_path_prints_resumed() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = really_lost(&env, &second_claude()).await;
+    env.herd(["resume", "task-1"])
+        .assert()
+        .success()
+        .stdout("resumed task-1-c (task-1, c)\n");
+    let r = env.wait_terminal(&run).await;
+    assert_eq!(r.state, DONE_NO_VERIFY, "{}", env.supervisor_log(&run));
+    assert_eq!(r.resumes, 1);
+}
+
+#[tokio::test]
+async fn resume_twice_only_one_starts() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    // The resumed agent stays alive, so the run is starting/running for good.
+    let hang = format!("read\nread\nemit {INIT}\nsleep 60\n");
+    let run = really_lost(&env, &hang).await;
+    let spawn = |env: &TestEnv| {
+        let mut c = env.herd(["resume", "task-1", "--agent", "c"]);
+        std::thread::spawn(move || c.output().unwrap())
+    };
+    let (a, b) = (spawn(&env), spawn(&env));
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    let (ok, bad) = match (a.status.success(), b.status.success()) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        other => panic!("{other:?}: {a:?} {b:?}"),
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout),
+        "resumed task-1-c (task-1, c)\n"
+    );
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        err.contains("is starting, not supervisor-lost")
+            || err.contains("is running, not supervisor-lost"),
+        "{err}"
+    );
+    let r = env
+        .wait_until(&run, |r| r.state == RunState::Running && r.resumes == 1)
+        .await;
+    assert_eq!(r.resumes, 1);
+    // The original supervisor and exactly one new one started an agent.
+    let log = env.supervisor_log(&run);
+    assert_eq!(log.matches("agent started").count(), 2, "{log}");
+}
+
+#[tokio::test]
+async fn status_suggests_resume() {
+    let env = TestEnv::with_fake_claudes(
+        &[("a", ""), ("b", "")],
+        "\n[profiles.e]\nkind = \"exec\"\ncommand = [\"true\"]\n",
+    );
+    lost_runs(&env, &[("a", Some("s1")), ("b", None), ("e", Some("s3"))]).await;
+    env.herd(["status"]).assert().success().stdout(
+        contains("herd resume task-1 --agent a")
+            .and(contains("--agent b").not())
+            .and(contains("--agent e").not()),
+    );
+}

@@ -8,7 +8,7 @@ use herd_core::ids::{ProfileId, TaskId};
 use herd_core::state::{RunState, TaskKind, TaskState};
 use herd_store::{RunRecord, StoreError, TaskRecord};
 
-use crate::dispatch::{load_config, reassign_check, spawn_runs, started_line};
+use crate::dispatch::{load_config, spawn_runs, start_check, started_line};
 use crate::lifecycle::now_ms;
 use crate::paths::HerdPaths;
 
@@ -225,7 +225,7 @@ pub async fn reassign(
     let now = now_ms();
     let run = store
         .reassign_run(&task_id, &to, &prompt, |snap| {
-            reassign_check(snap, &cfg, now, &rec, &to)
+            start_check(snap, &cfg, now, &rec, &to)
         })
         .await;
     let run = match run {

@@ -59,7 +59,7 @@ fn decide(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> (Vec<TaskId>, Vec<(Tas
 /// given snapshot; `Err` carries the reason. The task's own other runs count
 /// toward the limits but never overlap its scope. Dependencies are not
 /// checked: the task has run already.
-pub(crate) fn reassign_check(
+pub(crate) fn start_check(
     snap: &Snapshot,
     cfg: &HerdConfig,
     now: i64,
