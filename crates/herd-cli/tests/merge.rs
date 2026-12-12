@@ -553,6 +553,8 @@ async fn pr_merged_marks_task_merged() {
     herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
         .assert()
         .success();
+    // The PR was merged on the host and pulled: main contains the branch.
+    env.git_stdout(&["merge", "--ff-only", "herd/task-1/p"]);
     let oid = env.git_stdout(&["rev-parse", "refs/heads/main"]);
     gh.set_view(&format!(
         "{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"{oid}\"}}}}"
@@ -567,6 +569,60 @@ async fn pr_merged_marks_task_merged() {
         )));
     assert_eq!(task(&env).await.state, TaskState::Merged);
     assert!(!branch_exists(&env, "herd/task-1/p"));
+}
+
+/// Opens the PR, pulls its merge into main, and lets `edit` touch the worktree after.
+async fn pr_merged_with(edit: impl Fn(&TestEnv, &std::path::Path)) -> (TestEnv, Gh, String) {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    env.git_stdout(&["merge", "--ff-only", "herd/task-1/p"]);
+    let oid = env.git_stdout(&["rev-parse", "refs/heads/main"]);
+    let wt = worktree(&env);
+    edit(&env, &wt);
+    gh.set_view(&format!(
+        "{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"{oid}\"}}}}"
+    ));
+    let out = herd_gh(&env, &gh, ["merge", "task-1"]).assert().success();
+    let out = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    (env, gh, out)
+}
+
+#[tokio::test]
+async fn pr_merged_keeps_worktree_with_local_changes() {
+    let (env, _gh, out) = pr_merged_with(|_, wt| {
+        std::fs::write(wt.join("mine.txt"), "precious").unwrap();
+    })
+    .await;
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(worktree(&env).join("mine.txt").exists());
+    assert!(branch_exists(&env, "herd/task-1/p"));
+    assert!(out.contains("warning: kept "), "{out}");
+    assert!(out.contains("hold changes that are not on main"), "{out}");
+}
+
+#[tokio::test]
+async fn pr_merged_keeps_branch_with_unpushed_commit() {
+    let (env, _gh, out) = pr_merged_with(|_, wt| {
+        std::fs::write(wt.join("more.txt"), "x").unwrap();
+        for args in [&["add", "-A"][..], &["commit", "-q", "-m", "more"][..]] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(wt)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+    })
+    .await;
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(worktree(&env).join("more.txt").exists());
+    assert!(branch_exists(&env, "herd/task-1/p"));
+    assert!(out.contains("warning: kept "), "{out}");
 }
 
 #[tokio::test]

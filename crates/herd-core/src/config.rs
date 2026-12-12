@@ -179,6 +179,12 @@ impl HerdConfig {
         if self.project.max_parallel == 0 {
             return invalid("project.max_parallel must be at least 1".into());
         }
+        let remote = &self.merge.remote;
+        if remote.is_empty() || remote.starts_with('-') {
+            return invalid(format!(
+                "merge.remote must be a remote name, got \"{remote}\""
+            ));
+        }
         let wt = &self.project.worktree_root;
         if wt.as_os_str().is_empty()
             || !wt.is_relative()
@@ -309,6 +315,20 @@ mod tests {
         assert_eq!(c.verify.timeout, Duration::from_secs(15 * 60));
         assert_eq!(c.merge.strategy, MergeStrategy::Rebase);
         assert!(c.profiles.is_empty());
+    }
+
+    #[test]
+    fn merge_remote_must_be_a_name() {
+        for bad in ["", "-oops", "--upload-pack=x"] {
+            let e =
+                HerdConfig::from_toml_str(&format!("[merge]\nremote = \"{bad}\"\n")).unwrap_err();
+            assert!(
+                e.to_string().contains(&format!(
+                    "merge.remote must be a remote name, got \"{bad}\""
+                )),
+                "{e}"
+            );
+        }
     }
 
     #[test]

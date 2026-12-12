@@ -320,13 +320,15 @@ pub(crate) async fn mark_unavailable(
     id: &ProfileId,
     reason: &str,
 ) -> Result<()> {
-    let now = crate::lifecycle::now_ms();
-    let (cur, _) = store.get_profile_status(id).await?;
-    if cur.usable(now) || cur == ProfileStatus::Unavailable {
-        store
-            .set_profile_status(id, &ProfileStatus::Unavailable, reason, now)
-            .await?;
-    }
+    store
+        .set_profile_status_if(
+            id,
+            false,
+            &ProfileStatus::Unavailable,
+            reason,
+            crate::lifecycle::now_ms(),
+        )
+        .await?;
     Ok(())
 }
 
@@ -336,8 +338,9 @@ pub(crate) async fn mark_unavailable(
 /// With `probe`, profiles of every kind but `exec` that pass the static checks also run the
 /// approval probe and the outcome is recorded as the profile's status, which
 /// needs the DB (created if missing). The static result alone also updates
-/// the status when the DB already exists: a failing check records `unavailable`,
-/// a passing one clears an earlier `unavailable`.
+/// the status when the DB already exists: a failing check records `unavailable` only from a
+/// usable status (`ok`, an expired `cooldown`) or `unavailable`, a passing one clears an
+/// earlier `unavailable`; both are single conditional writes.
 pub async fn check_command(
     paths: &HerdPaths,
     only: Option<&ProfileId>,
@@ -369,9 +372,15 @@ pub async fn check_command(
         if let Some(store) = &store {
             if let Some(reason) = unavailable_reason(&s) {
                 mark_unavailable(store, &pid, &reason).await?;
-            } else if store.get_profile_status(&pid).await?.0 == ProfileStatus::Unavailable {
+            } else {
                 store
-                    .set_profile_status(&pid, &ProfileStatus::Ok, "", crate::lifecycle::now_ms())
+                    .set_profile_status_if(
+                        &pid,
+                        true,
+                        &ProfileStatus::Ok,
+                        "",
+                        crate::lifecycle::now_ms(),
+                    )
                     .await?;
             }
         }

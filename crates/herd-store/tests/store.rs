@@ -1361,3 +1361,54 @@ async fn amend_plan_requires_approved() {
         Err(StoreError::InvalidPlanState(PlanState::Drafting))
     ));
 }
+
+#[tokio::test]
+async fn set_profile_status_if_guards_transitions() {
+    let (_d, s) = open_tmp().await;
+    let a = pid("a");
+    let un = ProfileStatus::Unavailable;
+    let ok = ProfileStatus::Ok;
+    // No row counts as ok: marking inserts, recovery does not.
+    assert!(!s.set_profile_status_if(&a, true, &ok, "", 1).await.unwrap());
+    assert!(
+        s.set_profile_status_if(&a, false, &un, "gone", 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.get_profile_status(&a).await.unwrap(), (un, "gone".into()));
+    // Marking again is allowed; recovery only from unavailable.
+    assert!(
+        s.set_profile_status_if(&a, false, &un, "still", 3)
+            .await
+            .unwrap()
+    );
+    assert!(s.set_profile_status_if(&a, true, &ok, "", 4).await.unwrap());
+    assert_eq!(s.get_profile_status(&a).await.unwrap().0, ok);
+    assert!(!s.set_profile_status_if(&a, true, &ok, "", 5).await.unwrap());
+    // Protected statuses are kept.
+    for keep in [
+        ProfileStatus::NeedsLogin,
+        ProfileStatus::UnsafeAutoApprove,
+        ProfileStatus::Cooldown { until_ms: 100 },
+    ] {
+        s.set_profile_status(&a, &keep, "x", 10).await.unwrap();
+        assert!(
+            !s.set_profile_status_if(&a, false, &un, "no", 50)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !s.set_profile_status_if(&a, true, &ok, "", 50)
+                .await
+                .unwrap()
+        );
+        assert_eq!(s.get_profile_status(&a).await.unwrap().0, keep);
+    }
+    // An expired cooldown may be marked.
+    assert!(
+        s.set_profile_status_if(&a, false, &un, "late", 100)
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.get_profile_status(&a).await.unwrap().0, un);
+}

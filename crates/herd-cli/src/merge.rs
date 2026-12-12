@@ -274,7 +274,9 @@ async fn merge_pr(
                     None => None,
                 };
                 return match run.and_then(|r| r.worktree.zip(r.branch)) {
-                    Some((wt, branch)) => finish(paths, store, cfg, &wt, &branch, out).await,
+                    Some((wt, branch)) => {
+                        finish_recorded(paths, store, cfg, &wt, &branch, out).await
+                    }
                     None => Ok(out),
                 };
             }
@@ -311,8 +313,12 @@ async fn merge_pr(
     if !confirm_question(confirm, &question, manual.len())? {
         return Ok(format!("not merged; {task} stays Picked\n"));
     }
-    herd_git::push_branch(&paths.repo, remote, &branch)
-        .map_err(|e| anyhow!("cannot push {branch} to {remote}: {e}; task stays Picked"))?;
+    herd_git::push_branch(&paths.repo, remote, &branch).map_err(|e| {
+        anyhow!(
+            "cannot push {branch} to {remote}: {}; task stays Picked",
+            sanitise(&e.to_string())
+        )
+    })?;
 
     // 4. Open the pull request, or report the update.
     if let Some(url) = rec.pr_url.as_deref() {
@@ -489,7 +495,11 @@ async fn merge_candidate(
     let removed = herd_git::remove_worktree(&paths.repo, &tmp, None);
     let verified = verified?;
     if let Err(e) = removed {
-        eprintln!("warning: cannot remove {}: {e}", tmp.display());
+        eprintln!(
+            "warning: cannot remove {}: {}",
+            sanitise(&tmp.display().to_string()),
+            sanitise(&e.to_string())
+        );
     }
     if !verified {
         bail!("verify failed after merge; task stays Picked");
@@ -518,6 +528,45 @@ async fn merge_candidate(
     finish(paths, store, cfg, wt, branch, out).await
 }
 
+/// After a pull request was found merged: like `finish`, but the worktree and branch are
+/// kept when they hold work that is not on main (uncommitted changes or commits made
+/// after the PR was opened), since nothing has merged or committed them.
+async fn finish_recorded(
+    paths: &HerdPaths,
+    store: &herd_store::Store,
+    cfg: &herd_core::config::HerdConfig,
+    wt: &std::path::Path,
+    branch: &str,
+    out: String,
+) -> Result<String> {
+    let main = cfg.project.main_branch.as_str();
+    if wt.exists() {
+        let holds_work = herd_git::run_tree(&paths.repo, wt, branch)
+            .ok()
+            .map(|tree| {
+                let dirty = herd_git::changed_paths(&tree)
+                    .map(|c| !c.is_empty())
+                    .unwrap_or(true);
+                let unmerged = herd_git::branch_head(&paths.repo, branch)
+                    .and_then(|h| herd_git::is_ancestor(&paths.repo, &h, main))
+                    .map(|a| !a)
+                    .unwrap_or(true);
+                dirty || unmerged
+            })
+            .unwrap_or(false);
+        if holds_work {
+            let mut out = out;
+            out.push_str(&format!(
+                "warning: kept {} and {}: they hold changes that are not on {main}\n",
+                sanitise(&wt.display().to_string()),
+                sanitise(branch)
+            ));
+            return start_waiting(paths, store, out).await;
+        }
+    }
+    finish(paths, store, cfg, wt, branch, out).await
+}
+
 /// After main has moved: clean up herd's branch (only warns on failure), then
 /// start queued tasks that were waiting for this one.
 async fn finish(
@@ -538,8 +587,16 @@ async fn finish(
         }
     }
 
-    // Tasks waiting for this one (or for capacity) may start now. main
-    //    has moved; a failure here is only a warning.
+    start_waiting(paths, store, out).await
+}
+
+/// Tasks waiting for this one (or for capacity) may start now. main has moved; a failure
+/// here is only a warning.
+async fn start_waiting(
+    paths: &HerdPaths,
+    store: &herd_store::Store,
+    mut out: String,
+) -> Result<String> {
     match crate::dispatch::dispatch(paths, store).await {
         Ok(runs) => {
             for r in &runs {

@@ -1091,6 +1091,47 @@ impl Store {
         Ok(())
     }
 
+    /// Sets `to` in ONE statement, only when the current status allows it:
+    /// `from_unavailable_only` = only from `unavailable` (recovery); otherwise only from
+    /// `ok`, `unavailable` or a `cooldown` that has expired at `now_ms` (marking). No row
+    /// counts as `ok`. Returns whether the status was written.
+    pub async fn set_profile_status_if(
+        &self,
+        profile: &ProfileId,
+        from_unavailable_only: bool,
+        to: &ProfileStatus,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let until = match to {
+            ProfileStatus::Cooldown { until_ms } => Some(*until_ms),
+            _ => None,
+        };
+        let q = if from_unavailable_only {
+            // A missing row is `ok`, which is not recoverable: a plain UPDATE.
+            "UPDATE profile_status SET status = ?2, until_ms = ?3, reason = ?4, \
+             updated_ms = ?5 WHERE profile = ?1 AND status = 'unavailable'"
+        } else {
+            "INSERT INTO profile_status (profile, status, until_ms, reason, updated_ms) \
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE true \
+             ON CONFLICT(profile) DO UPDATE SET status = excluded.status, \
+             until_ms = excluded.until_ms, reason = excluded.reason, \
+             updated_ms = excluded.updated_ms \
+             WHERE profile_status.status IN ('ok', 'unavailable') OR \
+             (profile_status.status = 'cooldown' AND profile_status.until_ms <= ?5)"
+        };
+        let n = sqlx::query(q)
+            .bind(profile.as_str())
+            .bind(to.as_str())
+            .bind(until)
+            .bind(reason)
+            .bind(now_ms)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n > 0)
+    }
+
     /// Status and reason of a profile; `(Ok, "")` when nothing was recorded.
     pub async fn get_profile_status(&self, profile: &ProfileId) -> Result<(ProfileStatus, String)> {
         let row =
