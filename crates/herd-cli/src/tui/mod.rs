@@ -40,11 +40,6 @@ pub enum TuiEvent {
 pub trait EventSource {
     /// Waits up to `timeout` for an event; `None` when there is none.
     fn next(&mut self, timeout: Duration) -> Result<Option<TuiEvent>>;
-
-    /// When the last event arrived (a test source may use a fake clock).
-    fn now(&mut self) -> Instant {
-        Instant::now()
-    }
 }
 
 /// Only a key press counts: a held key (Repeat) must not confirm an approval,
@@ -207,7 +202,7 @@ where
         let mut reload = last_load.elapsed() >= REFRESH_EVERY;
         if let Some(ev) = events.next(KEY_WAIT)? {
             let action = match ev {
-                TuiEvent::Key(key) => app.on_key_at(key, events.now()),
+                TuiEvent::Key(key) => app.on_key(key),
                 TuiEvent::Paste(text) => app.on_paste(&text),
             };
             let decision = matches!(action, Action::Decide { .. } | Action::AnswerAll { .. });

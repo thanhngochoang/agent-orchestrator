@@ -1,7 +1,6 @@
 //! Pure TUI state machine: keys in, `Action`s out. No I/O.
 
 use std::cell::Cell;
-use std::time::{Duration, Instant};
 
 use herd_core::ids::RunId;
 use herd_core::request::RequestKind;
@@ -46,10 +45,6 @@ pub enum Action {
     OpenRequest(i64),
 }
 
-/// A second `y` this soon after the approve bar opened is ignored: without
-/// the kitty keyboard protocol a held key arrives as repeated presses.
-pub const CONFIRM_GUARD: Duration = Duration::from_millis(300);
-
 pub struct App {
     pub snapshot: Snapshot,
     pub pane: Pane,
@@ -63,8 +58,6 @@ pub struct App {
     pub detail_view: Cell<(usize, usize)>,
     pub input: Input,
     pub status: String,
-    /// When the approve bar opened (see [`CONFIRM_GUARD`]).
-    confirm_opened: Option<Instant>,
     task_sel: usize,
     run_sel: usize,
     req_sel: usize,
@@ -89,7 +82,6 @@ impl App {
             detail_view: Cell::new((0, 0)),
             input: Input::None,
             status: String::new(),
-            confirm_opened: None,
             task_sel: 0,
             run_sel: 0,
             req_sel: 0,
@@ -193,11 +185,6 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
-        self.on_key_at(key, Instant::now())
-    }
-
-    /// `on_key` with the time the key arrived (injectable for tests).
-    pub fn on_key_at(&mut self, key: KeyEvent, now: Instant) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
@@ -208,17 +195,12 @@ impl App {
             return Action::Quit;
         }
         match self.input.clone() {
-            Input::None => self.normal_key(key, now),
+            Input::None => self.normal_key(key),
+            // Only Enter approves: any other key, including the repeats of a
+            // held `y`, cancels.
             Input::ConfirmApprove(id) => {
-                let held = self
-                    .confirm_opened
-                    .is_some_and(|t| now.saturating_duration_since(t) < CONFIRM_GUARD);
-                if key.code == KeyCode::Char('y') && held {
-                    return Action::None;
-                }
                 self.input = Input::None;
-                self.confirm_opened = None;
-                if key.code == KeyCode::Char('y') {
+                if key.code == KeyCode::Enter {
                     Action::Decide {
                         id,
                         verdict: Verdict::Approve,
@@ -232,7 +214,7 @@ impl App {
     }
 
     /// Bracketed paste: appended to an open deny/answer line with every line
-    /// break turned into one space; ignored otherwise.
+    /// break turned into one space; ignored otherwise (never confirms).
     pub fn on_paste(&mut self, text: &str) -> Action {
         let buf = match &mut self.input {
             Input::Deny { reason, .. } => reason,
@@ -289,7 +271,7 @@ impl App {
         Action::None
     }
 
-    fn normal_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+    fn normal_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Tab => self.cycle(false),
             KeyCode::BackTab => self.cycle(true),
@@ -322,24 +304,21 @@ impl App {
                     return Action::OpenRequest(r.id);
                 }
             }
-            KeyCode::Char(c @ ('y' | 'n' | 'a' | 'A')) => self.decision_key(c, now),
+            KeyCode::Char(c @ ('y' | 'n' | 'a' | 'A')) => self.decision_key(c),
             _ => {}
         }
         Action::None
     }
 
     /// Starts a two-step decision on the selected request.
-    fn decision_key(&mut self, c: char, now: Instant) {
+    fn decision_key(&mut self, c: char) {
         let Some((id, kind)) = self.selected_request().map(|r| (r.id, r.kind)) else {
             self.status = "no request selected".into();
             return;
         };
         let question = kind == RequestKind::Question;
         match (c, question) {
-            ('y', false) => {
-                self.input = Input::ConfirmApprove(id);
-                self.confirm_opened = Some(now);
-            }
+            ('y', false) => self.input = Input::ConfirmApprove(id),
             ('n', false) => {
                 self.input = Input::Deny {
                     id,
@@ -424,45 +403,53 @@ mod tests {
     }
 
     #[test]
-    fn approve_needs_confirmation() {
+    fn approve_needs_enter() {
         let mut a = app(vec![req(7, RequestKind::Command)]);
-        let t0 = Instant::now();
-        assert_eq!(a.on_key_at(ch('y'), t0), Action::None);
+        assert_eq!(a.on_key(ch('y')), Action::None);
         assert_eq!(a.input, Input::ConfirmApprove(7));
         assert_eq!(
-            a.on_key_at(ch('y'), t0 + Duration::from_secs(1)),
+            a.on_key(key(KeyCode::Enter)),
             Action::Decide {
                 id: 7,
                 verdict: Verdict::Approve
             }
         );
         assert_eq!(a.input, Input::None);
-        a.on_key_at(ch('y'), t0 + Duration::from_secs(2));
+        a.on_key(ch('y'));
         assert_eq!(a.on_key(ch('x')), Action::None);
         assert_eq!(a.input, Input::None);
     }
 
     #[test]
-    fn held_y_does_not_confirm() {
+    fn second_y_cancels() {
         let mut a = app(vec![req(7, RequestKind::Command)]);
-        let t0 = Instant::now();
-        assert_eq!(a.on_key_at(ch('y'), t0), Action::None);
-        assert_eq!(a.input, Input::ConfirmApprove(7));
-        let early = t0 + Duration::from_millis(100);
-        assert_eq!(a.on_key_at(ch('y'), early), Action::None);
-        assert_eq!(a.input, Input::ConfirmApprove(7), "bar stays open");
-        assert_eq!(
-            a.on_key_at(ch('y'), t0 + Duration::from_millis(400)),
-            Action::Decide {
-                id: 7,
-                verdict: Verdict::Approve
-            }
-        );
-        // Any other key still cancels at once.
-        a.on_key_at(ch('y'), t0 + Duration::from_secs(1));
-        let soon = t0 + Duration::from_millis(1050);
-        assert_eq!(a.on_key_at(ch('x'), soon), Action::None);
+        a.on_key(ch('y'));
+        assert_eq!(a.on_key(ch('y')), Action::None);
+        assert_eq!(a.input, Input::None, "a held y cancels the bar");
+    }
+
+    #[test]
+    fn held_y_then_enter_does_not_approve() {
+        let mut a = app(vec![req(7, RequestKind::Command)]);
+        a.on_key(ch('y'));
+        a.on_key(ch('y'));
+        let act = a.on_key(key(KeyCode::Enter));
+        assert!(!matches!(act, Action::Decide { .. }), "{act:?}");
         assert_eq!(a.input, Input::None);
+        // On the Requests pane Enter opens the request, as usual.
+        a.pane = Pane::Requests;
+        a.on_key(ch('y'));
+        a.on_key(ch('y'));
+        assert_eq!(a.on_key(key(KeyCode::Enter)), Action::OpenRequest(7));
+    }
+
+    #[test]
+    fn paste_does_not_confirm() {
+        let mut a = app(vec![req(7, RequestKind::Command)]);
+        a.on_key(ch('y'));
+        assert_eq!(a.on_paste("\n"), Action::None);
+        assert_ne!(a.input, Input::None);
+        assert_eq!(a.on_key(ch('n')), Action::None);
     }
 
     #[test]

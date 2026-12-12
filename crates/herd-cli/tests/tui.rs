@@ -1,7 +1,7 @@
 mod common;
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use common::{TestEnv, now_ms};
@@ -18,10 +18,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 struct Keys {
     q: VecDeque<KeyEvent>,
     calls: usize,
-    /// Fake clock: each event arrives one second after the previous one, so
-    /// two `y`s are deliberate presses, not a held key.
-    start: Instant,
-    step: Duration,
     /// (call index, hook) run just before that key is returned.
     hook: Option<(usize, Box<dyn FnMut() + Send>)>,
 }
@@ -31,23 +27,18 @@ fn keys(s: &str) -> Keys {
         .split_whitespace()
         .map(|t| match t {
             "Tab" => KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            "Enter" => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             c => KeyEvent::new(KeyCode::Char(c.chars().next().unwrap()), KeyModifiers::NONE),
         })
         .collect();
     Keys {
         q,
         calls: 0,
-        start: Instant::now(),
-        step: Duration::from_secs(1),
         hook: None,
     }
 }
 
 impl EventSource for Keys {
-    fn now(&mut self) -> Instant {
-        self.start + self.step * u32::try_from(self.calls).unwrap()
-    }
-
     fn next(&mut self, _t: Duration) -> Result<Option<TuiEvent>> {
         if let Some((at, h)) = &mut self.hook
             && *at == self.calls
@@ -125,7 +116,7 @@ async fn approve_flow_decides_request() {
         &mut t,
         &env.paths,
         &store,
-        &mut keys("Tab Tab y y q"),
+        &mut keys("Tab Tab y Enter q"),
         &mut StoreLoader::new(false),
     )
     .await
@@ -146,8 +137,8 @@ async fn held_y_does_not_approve() {
     let env = TestEnv::new();
     let (store, _run) = waiting_with_request(&env).await;
     let mut t = term();
-    let mut ev = keys("Tab Tab y y y x q");
-    ev.step = Duration::from_millis(50);
+    // A held `y` arrives as repeated presses; then the user presses Enter.
+    let mut ev = keys("Tab Tab y y y y Enter q");
     run_loop(
         &mut t,
         &env.paths,
@@ -168,7 +159,7 @@ async fn decision_on_decided_request_shows_error() {
     let env = TestEnv::new();
     let (store, _run) = waiting_with_request(&env).await;
     let db = env.paths.db.clone();
-    let mut ev = keys("Tab Tab y y q");
+    let mut ev = keys("Tab Tab y Enter q");
     let first: std::sync::Arc<std::sync::Mutex<Option<herd_store::RequestRecord>>> =
         Default::default();
     let first_w = first.clone();

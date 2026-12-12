@@ -205,7 +205,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 
     let (bar, acts_on) = match &app.input {
-        Input::ConfirmApprove(id) => (format!("approve #{id}? [y/N]"), Some(*id)),
+        Input::ConfirmApprove(id) => (
+            format!("approve #{id}? [Enter = approve, any other key = cancel]"),
+            Some(*id),
+        ),
         Input::Deny { id, reason } => (
             format!("deny #{id}? reason (Enter = none): {reason}"),
             Some(*id),
@@ -303,14 +306,18 @@ mod tests {
     fn render_confirm_bar() {
         let mut a = app_with_title("hello");
         a.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(draw(&a, 120, 40).contains("approve #7? [y/N]"));
+        assert!(
+            draw(&a, 120, 40).contains("approve #7? [Enter = approve, any other key = cancel]")
+        );
     }
 
     #[test]
     fn render_confirm_bar_shows_request() {
         let mut a = app_with_title("hello");
         a.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(draw(&a, 120, 40).contains("approve #7? [y/N]  #7 COMMAND cargo test"));
+        assert!(draw(&a, 120, 40).contains(
+            "approve #7? [Enter = approve, any other key = cancel]  #7 COMMAND cargo test"
+        ));
         a.set_snapshot(Snapshot {
             view: StatusView {
                 plans: vec![],
@@ -319,7 +326,9 @@ mod tests {
             },
             requests: vec![],
         });
-        assert!(draw(&a, 120, 40).contains("approve #7? [y/N]  (no longer pending)"));
+        assert!(draw(&a, 120, 40).contains(
+            "approve #7? [Enter = approve, any other key = cancel]  (no longer pending)"
+        ));
         // truncated, never panics on a narrow bar
         draw(&a, 24, 5);
     }
