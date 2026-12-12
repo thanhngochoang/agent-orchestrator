@@ -41,10 +41,9 @@ fn group_gone(pgid: i32) -> bool {
     rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Kills the run's supervisor and agent group (a lost supervisor), marks the
-/// run `Failed(SupervisorLost)`, restarts it with `Store::resume_run`, swaps
-/// the fake CLI's scenario and spawns a new supervisor.
-async fn lose_and_resume(env: &TestEnv, run: &RunId, profile: &str, scenario: &str) {
+/// SIGKILLs the run's supervisor and agent group; waits (≤ 10 s) until the
+/// group is gone.
+async fn kill_run(env: &TestEnv, run: &RunId) {
     let r = env.store().await.get_run(run).await.unwrap().unwrap();
     let (sup, pgid) = (r.supervisor_pid.unwrap(), r.agent_pgid.unwrap());
     // SAFETY: plain signals to processes this test started.
@@ -57,6 +56,13 @@ async fn lose_and_resume(env: &TestEnv, run: &RunId, profile: &str, scenario: &s
         assert!(Instant::now() < deadline, "agent group {pgid} survived");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Kills the run's supervisor and agent group (a lost supervisor), marks the
+/// run `Failed(SupervisorLost)`, restarts it with `Store::resume_run`, swaps
+/// the fake CLI's scenario and spawns a new supervisor.
+async fn lose_and_resume(env: &TestEnv, run: &RunId, profile: &str, scenario: &str) {
+    kill_run(env, run).await;
     let store = env.store().await;
     store
         .set_run_state(run, &RunState::Failed(FailureKind::SupervisorLost))
@@ -185,20 +191,44 @@ async fn resume_keeps_uncommitted_changes() {
 async fn resume_with_unknown_session_fails_cleanly() {
     let env = TestEnv::with_fake_claude("c", &first_claude(), "");
     let run = first_claude_run(&env).await;
-    // What claude does for `--resume <unknown id>`: an error result, exit 1.
+    // An error result for `--resume <unknown id>`, and a CLI that does not
+    // exit on its own: herd itself must end the run after that one turn.
     let missing = json!({"type":"result","subtype":"error_during_execution","is_error":true,
         "result":"No conversation found with session ID: sess-1"});
-    lose_and_resume(&env, &run, "c", &format!("emit {missing}\nexit 1\n")).await;
+    lose_and_resume(&env, &run, "c", &format!("emit {missing}\nwait-eof\n")).await;
     let started = Instant::now();
     let r = env.wait_terminal(&run).await;
-    assert!(
-        matches!(r.state, RunState::Failed(_)),
-        "{:?}\n{}",
-        r.state,
-        env.supervisor_log(&run)
-    );
+    let log = env.supervisor_log(&run);
+    // claude's classifier has no rule for this message: Unknown, not
+    // ProfileUnavailable / AuthExpired / QuotaExhausted.
+    assert_eq!(r.state, RunState::Failed(FailureKind::Unknown), "{log}");
+    // The fake exits only on stdin EOF: herd ended the turn and closed it.
+    assert!(log.contains("agent exited with code Some(0)"), "{log}");
     assert!(started.elapsed() < Duration::from_secs(15));
     assert!(r.agent_pgid.is_none() || group_gone(r.agent_pgid.unwrap()));
+    // It was the resumed agent that failed, not anything before it.
+    assert_eq!(log.matches("agent started").count(), 2, "{log}");
+    assert!(
+        !log.contains("run failed before the agent started"),
+        "{log}"
+    );
+    let argv = std::fs::read_to_string(env.claude_dir("c").join("argv.txt")).unwrap();
+    assert!(
+        argv.lines()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|w| w == ["--resume", "sess-1"]),
+        "{argv}"
+    );
+    let t = env.transcript(&run);
+    assert!(
+        t.iter().any(|l| l["stream"] == "stdout"
+            && l["line"]
+                .as_str()
+                .unwrap()
+                .contains("No conversation found")),
+        "{t:?}"
+    );
 }
 
 #[tokio::test]
@@ -215,15 +245,7 @@ async fn resume_with_missing_worktree_fails() {
         .worktree
         .unwrap();
     // Kill first so nothing writes into the directory while it is removed.
-    let r = env.store().await.get_run(&run).await.unwrap().unwrap();
-    // SAFETY: plain signals to processes this test started.
-    unsafe {
-        libc::kill(r.supervisor_pid.unwrap(), libc::SIGKILL);
-        libc::kill(-r.agent_pgid.unwrap(), libc::SIGKILL);
-    }
-    while !group_gone(r.agent_pgid.unwrap()) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    kill_run(&env, &run).await;
     std::fs::remove_dir_all(&wt).unwrap();
     let store = env.store().await;
     store
