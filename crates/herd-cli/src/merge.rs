@@ -198,17 +198,20 @@ async fn rebase_onto_main(
 }
 
 fn gh(repo: &std::path::Path, args: &[&str]) -> Result<std::process::Output> {
-    std::process::Command::new("gh")
-        .args(args)
-        .current_dir(repo)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            anyhow!(
-                "cannot run gh: {}; install GitHub CLI or use another merge.strategy",
-                sanitise(&e.to_string())
-            )
-        })
+    let timeout = herd_git::command_timeout();
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(args).current_dir(repo);
+    herd_git::proc::output_with_timeout(&mut cmd, timeout).map_err(|e| match e {
+        herd_git::proc::RunError::TimedOut => anyhow!(
+            "gh {} timed out after {} s",
+            sanitise(&args.join(" ")),
+            timeout.as_secs()
+        ),
+        herd_git::proc::RunError::Io(e) => anyhow!(
+            "cannot run gh: {}; install GitHub CLI or use another merge.strategy",
+            sanitise(&e.to_string())
+        ),
+    })
 }
 
 fn gh_text(o: &std::process::Output) -> String {

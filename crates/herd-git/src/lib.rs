@@ -23,8 +23,25 @@ pub enum GitError {
     /// herd refused to touch the repository (e.g. uncommitted changes).
     #[error("{0}")]
     Refused(String),
+    #[error("git {args} timed out after {secs} s")]
+    Timeout { args: String, secs: u64 },
     #[error("failed to run git: {0}")]
     Io(#[from] std::io::Error),
+}
+
+pub mod proc;
+
+static COMMAND_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(300_000);
+
+/// Deadline for each git (and gh) command herd runs; default 300 s.
+pub fn set_command_timeout(d: std::time::Duration) {
+    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    COMMAND_TIMEOUT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn command_timeout() -> std::time::Duration {
+    std::time::Duration::from_millis(COMMAND_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[derive(Debug, Clone)]
@@ -111,7 +128,14 @@ fn git_cmd(dir: &Path, tree: Option<&RunTree>, args: &[&str]) -> Result<Out, Git
     if let Some(t) = tree {
         cmd.env("GIT_DIR", &t.git_dir).env("GIT_WORK_TREE", &t.path);
     }
-    let out = cmd.output()?;
+    let timeout = command_timeout();
+    let out = proc::output_with_timeout(&mut cmd, timeout).map_err(|e| match e {
+        proc::RunError::Io(e) => GitError::Io(e),
+        proc::RunError::TimedOut => GitError::Timeout {
+            args: args.join(" "),
+            secs: timeout.as_secs(),
+        },
+    })?;
     Ok(Out {
         ok: out.status.success(),
         code: out.status.code(),

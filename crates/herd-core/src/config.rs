@@ -22,6 +22,7 @@ pub struct HerdConfig {
     pub project: ProjectConfig,
     pub verify: VerifyConfig,
     pub merge: MergeConfig,
+    pub git: GitConfig,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub routing: RoutingConfig,
 }
@@ -60,6 +61,22 @@ impl Default for VerifyConfig {
         Self {
             commands: Vec::new(),
             timeout: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GitConfig {
+    /// Deadline for each git and gh command herd runs.
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -179,6 +196,9 @@ impl HerdConfig {
         if self.project.max_parallel == 0 {
             return invalid("project.max_parallel must be at least 1".into());
         }
+        if self.git.timeout.is_zero() {
+            return invalid("git.timeout must be greater than 0".into());
+        }
         let remote = &self.merge.remote;
         if remote.is_empty() || remote.starts_with('-') {
             return invalid(format!(
@@ -295,6 +315,26 @@ mod tests {
         assert_eq!(server, [Codex, Antigravity, Local]);
         let notes: Vec<_> = all.into_iter().filter(|k| k.receives_notes()).collect();
         assert_eq!(notes, [Claude, Codex, Antigravity, Local]);
+    }
+
+    #[test]
+    fn git_timeout_defaults_to_five_minutes() {
+        let c = HerdConfig::from_toml_str("").unwrap();
+        assert_eq!(c.git.timeout, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn git_timeout_parses() {
+        let c = HerdConfig::from_toml_str("[git]\ntimeout = \"30s\"\n").unwrap();
+        assert_eq!(c.git.timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn git_timeout_zero_invalid() {
+        let e = HerdConfig::from_toml_str("[git]\ntimeout = \"0s\"\n").unwrap_err();
+        assert!(
+            matches!(&e, ConfigError::Invalid(m) if m.contains("git.timeout must be greater than 0"))
+        );
     }
 
     #[test]

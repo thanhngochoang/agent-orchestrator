@@ -526,8 +526,25 @@ fn run(cli: Cli) -> Result<i32> {
     }
 }
 
+/// Best effort: apply `[git] timeout` from herd.toml before any command runs.
+fn apply_git_timeout() {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let Ok(paths) = HerdPaths::discover(&cwd) else {
+        return;
+    };
+    if paths.config.exists()
+        && let Ok(cfg) = herd_core::config::HerdConfig::load(&paths.config)
+    {
+        herd_git::set_command_timeout(cfg.git.timeout);
+    }
+}
+
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    apply_git_timeout();
+    match run(cli) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("herd: {e:#}");
