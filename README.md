@@ -2,7 +2,7 @@
 
 > Orchestrator viết bằng Rust, cho nhiều AI coding agent cùng làm việc trên **một repo** — mỗi agent đăng nhập bằng **CLI chính chủ** của nó: **Claude Code**, **Codex**, **Antigravity CLI**, và **local model** (qua một CLI agent có sẵn trỏ vào Ollama, llama.cpp, vLLM, LM Studio).
 
-**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`) và M3 (adapter `antigravity` / `codex` / `local` trên một driver chung, `herd __mcp` cho `ask_user`, `herd reassign`); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
+**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`) M3 (adapter `antigravity` / `codex` / `local` trên một driver chung, `herd __mcp` cho `ask_user`, `herd reassign`) và lõi M4 (bốn `merge.strategy`, huỷ / sửa task đang chờ, `plan amend`, kiểm tra CLI khi bắt đầu run, tách `home` cho nhiều profile agy); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
 
 ### Ý tưởng
 
@@ -69,7 +69,7 @@ Tham khảo khi build: executor của Vibe Kanban (parse output Claude Code / Co
 |---|---|---|---|
 | `claude` | `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` (herd là "SDK host") | `can_use_tool` qua stdin/stdout → hộp duyệt; câu hỏi qua tool có sẵn `AskUserQuestion` — **đã chạy thử** | `CLAUDE_CONFIG_DIR` riêng mỗi profile |
 | `codex` | `codex app-server` (JSON-RPC qua stdio) | Request duyệt của app-server → hộp duyệt (`codex exec` từ chối mọi yêu cầu duyệt nên không dùng) — theo tài liệu, **chờ nghiệm thu** (chưa chạy với CLI thật) | `CODEX_HOME` riêng mỗi profile |
-| `antigravity` | `agy acp` (Agent Client Protocol qua stdio), cwd = worktree | `session/request_permission` → hộp duyệt; câu hỏi qua tool `ask_user` của `herd __mcp` — **đã chạy thật ở M-1**; adapter M3 chờ nghiệm thu lại | 1 profile / user OS tới khi xác nhận `--app-data-dir` / `--gemini-dir` |
+| `antigravity` | `agy acp` (Agent Client Protocol qua stdio), cwd = worktree | `session/request_permission` → hộp duyệt; câu hỏi qua tool `ask_user` của `herd __mcp` — **đã chạy thật ở M-1**; adapter M3 chờ nghiệm thu lại | nhiều profile được nếu mỗi profile có `home` (`--app-data-dir` / `--gemini-dir`; **chưa kiểm chứng với CLI thật**) |
 | `local` | Adapter `codex` với provider local: `ollama` / `lmstudio` có sẵn, hoặc provider tự khai báo (`base_url`) cho vLLM / llama.cpp | Như `codex` — theo tài liệu, chờ nghiệm thu | Như `codex` |
 
 > Flag CLI thay đổi theo phiên bản. `herd profile check` chạy `--version` và `--help` của binary và tìm các flag / lệnh con mà loại profile cần; thiếu → cột trạng thái ghi `unsupported` (và không chạy lượt thử deny). Lúc khởi động một run thì **chưa** kiểm tra điều này (dự kiến, chưa làm).
@@ -84,7 +84,7 @@ Adapter `codex` viết theo tài liệu (Codex chưa được cài khi làm M3):
 
 Khảo sát M-1 (agy 1.5.2, chi tiết trong [`docs/PLAN.md`](docs/PLAN.md)): dùng `agy acp` thay `agy -p`. Luồng `initialize` → `session/new {cwd, mcpServers}` → `session/prompt`. agy xin quyền cho **mọi** hành động — chạy lệnh, ghi file, kể cả gọi MCP tool — và chờ ít nhất 15 phút không timeout. `session/new` nạp MCP server do herd truyền (dùng cho `ask_user`), nhưng **cũng nạp MCP server toàn cục của người dùng** → cần tách config theo profile. Phiên resume được (`session/load` / `resume`). Chạy qua pipe bình thường, không gặp lỗi non-TTY như `agy -p`. Tín hiệu hết quota **chưa được tài liệu hoá**.
 
-Adapter M3: `session/new` truyền MCP server tên `herd-<8 hex ngẫu nhiên>` (`herd __mcp`). herd chỉ tự duyệt lời gọi `ask_user` của chính server đó; mọi MCP call khác (kể cả server tên `herd`) luôn hỏi bạn. `run_command` (xét trước `kind`) → `COMMAND` qua `auto_approve`, trừ khi `args` / `rawInput` có khoá `cwd` (mọi kiểu hoa thường) không phải chuỗi nằm trong worktree → `PERMISSION`, tóm tắt `<lệnh> (in <cwd>)`; `edit` → `FILE` qua quy tắc tự duyệt (chỉ trong worktree); loại tool khác → `PERMISSION`. agy dùng config của user OS nên **một profile cho mỗi user OS** (cô lập `--app-data-dir` / `--gemini-dir` để M4). CLI dạng server (agy, codex) không thoát sau mỗi lượt: herd đóng stdin và kill process group, mã thoát không được tính.
+Adapter M3: `session/new` truyền MCP server tên `herd-<8 hex ngẫu nhiên>` (`herd __mcp`). herd chỉ tự duyệt lời gọi `ask_user` của chính server đó; mọi MCP call khác (kể cả server tên `herd`) luôn hỏi bạn. `run_command` (xét trước `kind`) → `COMMAND` qua `auto_approve`, trừ khi `args` / `rawInput` có khoá `cwd` (mọi kiểu hoa thường) không phải chuỗi nằm trong worktree → `PERMISSION`, tóm tắt `<lệnh> (in <cwd>)`; `edit` → `FILE` qua quy tắc tự duyệt (chỉ trong worktree); loại tool khác → `PERMISSION`. Profile agy không có `home` dùng config của user OS (chạy `agy acp` trần), nên chỉ được **một** profile như vậy. Profile có `home` chạy `agy acp --app-data-dir {home}/app-data --gemini-dir {home}/gemini` (đăng nhập: `agy acp --login` cùng hai cờ), nên có thể có nhiều profile agy. **Chưa kiểm chứng:** keychain có thể vẫn dùng chung giữa các profile cho tới khi chạy [`docs/m4/probes/agy_isolation.md`](docs/m4/probes/agy_isolation.md). `herd profile add --kind antigravity` ghi `home = <herd_home>/profiles/<id>` kèm thư mục con `app-data`, `gemini` (0700). Muốn thêm profile agy thứ hai khi profile cũ chưa có `home`: thêm dòng `home = "/đường/dẫn/tuyệt/đối"` vào `[profiles.<id>]` của profile cũ trong `herd.toml` (tạo sẵn `app-data` và `gemini` bên trong, 0700), chạy `herd profile login <id>` để đăng nhập lại trong `home` đó, rồi mới `herd profile add`. Không hai profile nào được dùng chung một đường dẫn `config_dir` / `home`. CLI dạng server (agy, codex) không thoát sau mỗi lượt: herd đóng stdin và kill process group, mã thoát không được tính.
 
 ## Kiến trúc
 
@@ -167,7 +167,7 @@ herd profile add codex-plus --kind codex
 #   → CODEX_HOME=~/.herd/profiles/codex-plus codex login
 
 herd profile add agy-google --kind antigravity
-#   → agy   (đăng nhập tương tác một lần; agy acp dùng lại credential đã cache)
+#   → agy acp --login --app-data-dir <home>/app-data --gemini-dir <home>/gemini   (home do herd tạo)
 
 herd profile add local-qwen --kind local --endpoint http://localhost:11434/v1 --model qwen2.5-coder:32b
 #   → ghi <home>/config.toml nếu chưa có (xem "Ghi chú Codex và local"); sửa `wire_api` nếu server không hỗ trợ
@@ -193,7 +193,8 @@ commands = ["cargo build --all-targets", "cargo test", "cargo clippy -- -D warni
 timeout  = "15m"
 
 [merge]
-strategy = "rebase"        # rebase (rồi fast-forward) | merge | squash | pr — M1 chỉ có "rebase"
+strategy = "rebase"        # rebase (rồi fast-forward) | merge | squash | pr
+remote   = "origin"        # chỉ dùng với strategy = "pr" (mặc định origin)
 delete_branch_after_merge = true
 
 [profiles.claude-max]
@@ -210,6 +211,7 @@ auto_approve   = ["cargo test"]
 
 [profiles.agy-google]
 kind           = "antigravity"
+home           = "/Users/you/.herd/profiles/agy-google"   # tuỳ chọn; có home thì cô lập app-data / gemini
 model          = "default"
 auto_approve   = ["cargo test"]
 max_concurrent = 1
@@ -257,7 +259,7 @@ herd logs task-12 --agent codex-plus -f
 herd compare task-12          # agent | trạng thái | verify từng lệnh | diff stat | thời gian
 herd diff task-12 --agent codex-plus
 herd pick task-12 codex-plus
-herd merge task-12 [--yes]    # rebase lên main, verify lại, xác nhận, fast-forward
+herd merge task-12 [--yes]    # theo merge.strategy: verify lại, xác nhận, rồi fast-forward main (hoặc mở PR)
 
 # Dọn dẹp
 herd abort task-13 [--agent x]   # dừng run, giữ branch
@@ -283,7 +285,7 @@ herd clean                       # xoá worktree của run bị abort và run kh
 
 Plan phải có ≥ 1 task, không có chu trình, không task nào phụ thuộc chính nó. Plan hỏng (id trùng, phụ thuộc id không có, profile lạ, ...) → `plan show` / `plan approve` liệt kê **mọi** lỗi, `plan approve` thoát ≠ 0, không tạo task nào và plan vẫn `Draft`.
 
-`plan approve` tạo task (id `task-N`), rồi khởi chạy những task đủ điều kiện. Task có `depends_on` chỉ chạy khi **mọi** task cha đã `Merged` (`herd merge` cha xong thì tự mở khoá con; herd không tự merge), và worktree được tạo từ `main` lúc đó. Task cha bị `Discarded` hoặc không bao giờ merge → task con chờ mãi, `herd status` hiện lý do; M2 chưa có lệnh huỷ hay sửa task đang chờ.
+`plan approve` tạo task (id `task-N`), rồi khởi chạy những task đủ điều kiện. Task có `depends_on` chỉ chạy khi **mọi** task cha đã `Merged` (`herd merge` cha xong thì tự mở khoá con; herd không tự merge), và worktree được tạo từ `main` lúc đó. Task cha bị `Discarded` hoặc không bao giờ merge → task con chờ mãi, `herd status` hiện lý do; task đang chờ có thể huỷ hoặc sửa (xem bên dưới).
 
 **Scope:** `--scope` rỗng nghĩa là **cả repo** (chồng lấn mọi scope), nên hai `task add` không có `--scope` sẽ đợi nhau (khác M1); dùng `--scope` hoặc `--allow-overlap` (một trong hai task có `allow_overlap` là bỏ qua kiểm tra). Scope so theo thành phần đường dẫn: `src/export` chồng `src/export/csv.rs`, không chồng `src/exporter`.
 
@@ -304,7 +306,16 @@ local-qwen  failed:task-failed  —   —     —   +96 -4    3m48s
 
 Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dưới bảng): `ok`, `fail`, `timeout`, hoặc `—` khi lệnh không chạy (bị bỏ qua sau lệnh fail đầu tiên, hoặc run không tới bước verify). herd không đếm số test.
 
-`herd merge` (M1 chỉ có `merge.strategy = "rebase"`; strategy khác báo `not implemented yet`): commit thay đổi bạn tự sửa trong worktree (nếu có), rebase branch của run lên `main` (xung đột → task giữ `Picked`, đánh dấu conflict), chạy lại verify (`verify-merge.json`), hỏi `Fast-forward main to <sha> (...)? [y/N]`, rồi mới fast-forward `main`. Không có TTY thì phải truyền `--yes`. Lỗi ở bất kỳ bước nào trước fast-forward thì `main` và working tree chính không đổi.
+`herd merge <task> [--yes]` theo `[merge].strategy`. Mọi strategy đều commit thay đổi bạn tự sửa trong worktree (nếu có), verify lại, hỏi xác nhận (`--yes`, hoặc `[y/N]` trên TTY; cả hai không có thì từ chối ngay từ đầu) và chỉ di chuyển `main` (hay push) sau xác nhận. Lỗi ở bất kỳ bước nào trước đó thì `main`, working tree chính và remote không đổi; task giữ `Picked`.
+
+- `rebase` (mặc định): rebase branch của run lên `main` (xung đột → đánh dấu conflict, task giữ `Picked`), verify lại (`verify-merge.json`), hỏi `Fast-forward main to <sha> (...)? [y/N]`, rồi fast-forward `main`.
+- `merge` / `squash`: dựng commit ứng viên bằng `git merge-tree --write-tree` + `commit-tree` (**cần git >= 2.38**; không đụng worktree hay ref), verify trên commit đó trong worktree tạm `{worktree_root}/.merge-{task}` (luôn bị xoá sau đó), xác nhận, rồi fast-forward `main` đúng tới commit đã xác nhận. Xung đột → đánh dấu conflict, task giữ `Picked`. `merge` tạo merge commit `herd: merge {title} ({task}, {profile})`; `squash` gộp thành một commit `herd: {title} ({task}, {profile})`.
+- `pr`: rebase lên `main` local, verify, xác nhận, push `--force-with-lease` (tắt hook) lên `merge.remote` (mặc định `origin`) rồi `gh pr create`. URL PR lưu trên task và hiện trong `herd status` dạng `pr <url>`. **Task giữ `Picked` cho tới khi PR được merge _và_ `main` local chứa commit merge**: sau khi PR merge trên GitHub, chạy `git pull` rồi `herd merge <task>` — lần này herd gọi `gh pr view`; PR `MERGED` và `main` local đã có commit merge → task thành `Merged` (không cần `--yes`, không push, không đổi `main`); PR `MERGED` nhưng `main` local chưa cập nhật → lỗi nhắc `git pull`; PR `CLOSED` → xoá URL PR; PR còn `OPEN` → push lại sau khi xác nhận. URL PR bị xoá khi chọn run khác (`pick`) hoặc `reassign`. Cần `gh` đã đăng nhập (herd không đọc token của `gh`).
+
+### Huỷ / sửa task đang chờ, `plan amend`
+
+- `herd task cancel <task>` và `herd task edit <task> [--title] [--prompt] [--scope ... | --clear-scope] [--agents a,b] [--allow-overlap true|false]` chỉ áp dụng cho task **còn trong hàng đợi** (`Pending` / `Blocked` và chưa có run nào; kiểm tra lại trong transaction ghi), và không cho task thuộc plan (báo dùng `plan amend`). Từ chối bên trong run của agent. `task edit` xong thì đẩy hàng đợi lại.
+- `herd plan amend <plan> [--yes]` sửa plan **đã duyệt**: mở bản nháp `.herd/plans/<plan>.amend.toml` trong editor (giữ lại nếu có lỗi bất kỳ; đổi tên đè lên file plan khi thành công). Thêm task, sửa hoặc huỷ task còn chờ; từ chối đổi task đã bắt đầu hay dùng lại id của task đã huỷ. Tất cả trong một transaction; lệnh verify ngoài `herd.toml` của task thêm / sửa phải xác nhận (như `plan approve`).
 
 ### `herd reassign`
 
@@ -339,7 +350,7 @@ Run mới **chạy ngay** theo luật hàng đợi trong một transaction, ho�
 - Lệnh verify do planner viết vào plan mà không có trong `herd.toml` được liệt kê và phải xác nhận riêng khi `herd plan approve` (`[y/N]` trên TTY, hoặc `--yes`; không TTY mà thiếu `--yes` → từ chối).
 - Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID` (chặn này có giới hạn đã nêu ở trên: agent có pty vượt được bằng `env -u HERD_RUN_ID`, nên chỉ ngăn lỗi vô tình). herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
 - Với hàng đợi (M2), run có thể khởi chạy khi bạn không ngồi trước máy: chạy `herd profile check` **trước** `herd plan approve`.
-- **Giới hạn M3 còn mở:** adapter Codex / `local` chưa được thử với CLI thật; prompt của lượt probe viết "Use the Bash tool" (cách nói của claude) nên chưa rõ agy / codex thật có phát sinh yêu cầu `COMMAND` không; prompt của `exec` đi qua biến môi trường (prompt `reassign` rất lớn có thể chạm giới hạn đối số trên Linux). Agy: một profile mỗi user OS, MCP toàn cục luôn hỏi.
+- **Giới hạn M3 còn mở:** adapter Codex / `local` chưa được thử với CLI thật; prompt của lượt probe viết "Use the Bash tool" (cách nói của claude) nên chưa rõ agy / codex thật có phát sinh yêu cầu `COMMAND` không; prompt của `exec` đi qua biến môi trường (prompt `reassign` rất lớn có thể chạm giới hạn đối số trên Linux). Agy: MCP toàn cục luôn hỏi; cô lập `home` của agy chưa kiểm chứng với CLI thật.
 - **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver); không có timeout cho lệnh git của herd.
 - Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
 
@@ -386,7 +397,7 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [x] agy có MCP và duyệt headless; không gặp lỗi non-TTY với `agy acp`
 - [x] Chọn CLI cho local model: Codex với provider local
 - [ ] agy chờ duyệt 30 phút (đã xác nhận ≥ 15 phút)
-- [ ] Tách config agy theo profile; thử `CLAUDE_CONFIG_DIR` riêng
+- [ ] Tách config agy theo profile (code ở M4, chờ `docs/m4/probes/agy_isolation.md`); thử `CLAUDE_CONFIG_DIR` riêng
 - [ ] Chạy thử `codex app-server`: `docs/m3/probes/codex_app_server_probe.py` (adapter M3 viết theo tài liệu)
 - [ ] Mẫu lỗi hết quota thật làm fixture cho `classify_failure` (đã có mẫu `AuthExpired` của Claude)
 
@@ -401,7 +412,8 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 **M2 — Plan**
 - [x] `herd plan` / `show` / `edit` / `approve` / `reject`, phụ thuộc giữa task, kiểm tra scope, hàng đợi FIFO, `herd dispatch`
 - [x] `herd answer --all`; câu hỏi cuối lượt của `claude` (tiếp tục trong cùng process, không `--resume`)
-- [ ] Chưa có: huỷ / sửa task đang chờ, sửa plan đã duyệt; nghiệm thu thủ công với Claude thật (ghi chú giữa lượt) — xem `docs/PLAN.md`
+- [x] Huỷ / sửa task đang chờ, sửa plan đã duyệt: làm ở M4 (`task cancel` / `task edit` / `plan amend`)
+- [ ] Nghiệm thu thủ công với Claude thật (ghi chú giữa lượt) — xem `docs/PLAN.md`
 
 **M3 — Nhiều agent**
 - [x] Adapter `antigravity` (`agy acp`), `codex` (app-server), `local` trên driver chung `session::Protocol`; `herd __mcp` (`ask_user`, token mỗi run)
@@ -409,8 +421,10 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [ ] Nghiệm thu với CLI thật: agy (adapter mới), Codex, local — xem `docs/PLAN.md`
 
 **M4 — Trải nghiệm**
-- [ ] TUI (ratatui), mode `pr` qua `gh`, sandbox Linux, daemon nếu cần realtime
-- [ ] Nhiều profile Antigravity (khi CLI hỗ trợ tách config dir)
+- [x] Hoàn thiện lõi: `merge.strategy` = `rebase` | `merge` | `squash` | `pr` (qua `gh`, `merge.remote`); `task cancel` / `task edit` / `plan amend`; kiểm tra CLI của profile khi bắt đầu run (lỗi → run `Failed(profile-unavailable)`, profile `unavailable` tới khi `profile check` đạt lại)
+- [x] Nhiều profile Antigravity bằng `home` riêng (`--app-data-dir` / `--gemini-dir`) — code xong, **chờ kiểm chứng thủ công** (`docs/m4/probes/agy_isolation.md`)
+- [ ] Nghiệm thu `pr` với một PR thật — xem `docs/PLAN.md`
+- [ ] TUI (ratatui), sandbox Linux, daemon nếu cần realtime
 
 ## Non-goals
 

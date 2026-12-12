@@ -74,4 +74,6 @@ agy nói ACP. Có adapter ACP cộng đồng cho Claude Code và Codex. Nếu sa
 - [ ] Codex: chạy `docs/m3/probes/codex_app_server_probe.py`, thay fixture `_verified: false` trong `docs/m3/fixtures/codex/`, đối chiếu và sửa adapter nếu khác
 - [ ] Nghiệm thu M3 với CLI thật: agy (`profile check` + approve một lệnh + một `ask_user`, kiểm transcript không có token), Codex, local (Ollama), `herd reassign` sau abort
 - [ ] Xác nhận agy / codex thật tạo yêu cầu `COMMAND` với prompt probe ("Use the Bash tool" là cách nói của claude)
+- [ ] Nghiệm thu M4: chạy `docs/m4/probes/agy_isolation.md` (hai profile agy có `home` riêng không lẫn credential / MCP toàn cục; keychain có bị dùng chung không) rồi ghi kết quả ở đây
+- [ ] Nghiệm thu M4: mở một PR thật bằng `merge.strategy = "pr"` trên một repo thử có remote GitHub (`gh` đã đăng nhập): `herd merge` → PR xuất hiện, `herd status` hiện `pr <url>`; merge PR trên GitHub, `git pull`, `herd merge` lần nữa → task `Merged`
 - [ ] Mẫu lỗi hết quota thật của cả ba CLI (chỉ thu được khi thực sự chạm hạn mức)
