@@ -676,12 +676,16 @@ pub fn merge_tree(repo: &Path, main: &str, branch: &str) -> Result<MergeTreeOutc
         Some(0) => Ok(MergeTreeOutcome::Clean(
             lines.next().unwrap_or("").trim().to_string(),
         )),
-        Some(1) => {
+        // A missing ref also exits 1, with a message on stderr and nothing on stdout.
+        Some(1) if !text.trim().is_empty() => {
             lines.next();
             let files: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
             Ok(MergeTreeOutcome::Conflict(files.join(", ")))
         }
-        _ => Err(unsupported()),
+        _ => Err(GitError::Command {
+            args: o.args,
+            stderr: o.stderr,
+        }),
     }
 }
 

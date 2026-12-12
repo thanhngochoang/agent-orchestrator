@@ -210,6 +210,11 @@ pub async fn reassign(
     }
     crate::task::require_main_commit(paths, &cfg)?;
 
+    // The store clears pr_url of a Picked task; read it first.
+    let dropped_pr = rec
+        .pr_url
+        .clone()
+        .filter(|_| rec.state == TaskState::Picked);
     let prompt = build_prompt(
         &rec.prompt,
         &src.profile,
@@ -240,7 +245,11 @@ pub async fn reassign(
     if matches!(run.state, RunState::Failed(_)) {
         bail!("could not start {}", run.id);
     }
-    Ok(started_line(&run))
+    let mut out = started_line(&run);
+    if let Some(url) = dropped_pr {
+        out.push_str(&crate::merge::open_pr_note(&url));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

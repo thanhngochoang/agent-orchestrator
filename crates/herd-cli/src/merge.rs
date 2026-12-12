@@ -214,6 +214,14 @@ fn gh(repo: &std::path::Path, args: &[&str]) -> Result<std::process::Output> {
     })
 }
 
+/// The line printed when herd stops tracking an open pull request.
+pub(crate) fn open_pr_note(url: &str) -> String {
+    format!(
+        "note: pull request {} is still open; close it on GitHub if you no longer need it\n",
+        sanitise(url)
+    )
+}
+
 fn gh_text(o: &std::process::Output) -> String {
     let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
     t.push_str(&String::from_utf8_lossy(&o.stderr));
@@ -351,7 +359,33 @@ async fn merge_pr(
         .rfind(|l| !l.is_empty())
         .filter(|l| o.status.success() && l.starts_with("https://"));
     let Some(url) = url else {
-        bail!("gh pr create printed no URL: {}", gh_text(&o));
+        let failure = format!("gh pr create printed no URL: {}", gh_text(&o));
+        // An open PR for this branch (a re-run after a lost reply) is reused.
+        let existing = gh(
+            &paths.repo,
+            &[
+                "pr", "list", "--head", &branch, "--base", main, "--state", "open", "--json",
+                "url", "--jq", ".[0].url",
+            ],
+        )
+        .ok()
+        .filter(|l| l.status.success())
+        .and_then(|l| {
+            String::from_utf8_lossy(&l.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|x| !x.is_empty())
+                .filter(|x| x.starts_with("https://"))
+                .map(str::to_string)
+        });
+        let Some(url) = existing else {
+            bail!("{failure}");
+        };
+        store.set_task_pr_url(&rec.id, Some(&url)).await?;
+        return Ok(format!(
+            "found open pull request {}; recorded it\n",
+            sanitise(&url)
+        ));
     };
     store.set_task_pr_url(&rec.id, Some(url)).await?;
     Ok(format!("opened {}\n", sanitise(url)))
@@ -543,29 +577,53 @@ async fn finish_recorded(
     out: String,
 ) -> Result<String> {
     let main = cfg.project.main_branch.as_str();
-    if wt.exists() {
-        let holds_work = herd_git::run_tree(&paths.repo, wt, branch)
-            .ok()
-            .map(|tree| {
-                let dirty = herd_git::changed_paths(&tree)
+    let unmerged = herd_git::branch_head(&paths.repo, branch)
+        .and_then(|h| herd_git::is_ancestor(&paths.repo, &h, main))
+        .map(|a| !a);
+    let kept_reason = if wt.exists() {
+        match herd_git::run_tree(&paths.repo, wt, branch) {
+            Err(e) => Some(format!(
+                "cannot inspect the worktree: {}",
+                sanitise(&e.to_string())
+            )),
+            Ok(tree) => {
+                if herd_git::changed_paths(&tree)
                     .map(|c| !c.is_empty())
-                    .unwrap_or(true);
-                let unmerged = herd_git::branch_head(&paths.repo, branch)
-                    .and_then(|h| herd_git::is_ancestor(&paths.repo, &h, main))
-                    .map(|a| !a)
-                    .unwrap_or(true);
-                dirty || unmerged
-            })
-            .unwrap_or(false);
-        if holds_work {
-            let mut out = out;
-            out.push_str(&format!(
-                "warning: kept {} and {}: they hold changes that are not on {main}\n",
+                    .unwrap_or(true)
+                {
+                    Some("the worktree has uncommitted changes".to_string())
+                } else if unmerged.unwrap_or(true) {
+                    Some(format!(
+                        "{} has commits not reachable from {} (normal after a squash or rebase \
+                         merge on GitHub; delete them yourself once the PR has everything)",
+                        sanitise(branch),
+                        sanitise(main)
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+        .map(|why| {
+            format!(
+                "warning: kept {} and {}: {why}\n",
                 sanitise(&wt.display().to_string()),
                 sanitise(branch)
-            ));
-            return start_waiting(paths, store, out).await;
-        }
+            )
+        })
+    } else if unmerged.unwrap_or(true) {
+        Some(format!(
+            "warning: kept {}: it has commits not reachable from {}\n",
+            sanitise(branch),
+            sanitise(main)
+        ))
+    } else {
+        None
+    };
+    if let Some(line) = kept_reason {
+        let mut out = out;
+        out.push_str(&line);
+        return start_waiting(paths, store, out).await;
     }
     finish(paths, store, cfg, wt, branch, out).await
 }
@@ -586,7 +644,11 @@ async fn finish(
             .and_then(|()| herd_git::delete_branch(&paths.repo, branch));
         match cleanup {
             Ok(()) => out.push_str(&format!("deleted worktree and branch {branch}\n")),
-            Err(e) => eprintln!("warning: cannot remove worktree/branch {branch}: {e}"),
+            Err(e) => eprintln!(
+                "warning: cannot remove worktree/branch {}: {}",
+                sanitise(branch),
+                sanitise(&e.to_string())
+            ),
         }
     }
 

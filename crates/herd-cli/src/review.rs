@@ -264,8 +264,14 @@ pub async fn pick(paths: &HerdPaths, task: &str, agent: &str, force: bool) -> Re
             run.id
         );
     }
+    let dropped_pr = rec
+        .pr_url
+        .as_deref()
+        .filter(|_| rec.picked_run.as_ref() != Some(&run.id));
     store.set_task_picked(&id, Some(&run.id)).await?;
-    Ok(format!(
-        "picked {agent} for {task}; next: herd merge {task}\n"
-    ))
+    let mut out = format!("picked {agent} for {task}; next: herd merge {task}\n");
+    if let Some(url) = dropped_pr {
+        out.push_str(&crate::merge::open_pr_note(url));
+    }
+    Ok(out)
 }

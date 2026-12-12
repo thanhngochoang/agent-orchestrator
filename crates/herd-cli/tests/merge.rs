@@ -429,6 +429,10 @@ impl Gh {
     fn set_view(&self, json: &str) {
         std::fs::write(self.dir.join("view.json"), json).unwrap();
     }
+    fn fail_create_and_list(&self, url: &str) {
+        std::fs::write(self.dir.join("create_fails"), "").unwrap();
+        std::fs::write(self.dir.join("list.txt"), format!("{url}\n")).unwrap();
+    }
     fn remote_has(&self, branch: &str) -> bool {
         std::process::Command::new("git")
             .arg("-C")
@@ -467,7 +471,10 @@ fn pr_setup(env: TestEnv) -> (TestEnv, Gh) {
     std::fs::write(
         &gh,
         "#!/bin/sh\nprintf '%s\\037' \"$@\" >> \"$FAKE_GH_DIR/calls.log\"\nprintf '\\036' >> \"$FAKE_GH_DIR/calls.log\"\n\
-         case \"$2\" in view) cat \"$FAKE_GH_DIR/view.json\";; *) echo \"$FAKE_GH_URL\";; esac\n",
+         case \"$2\" in view) cat \"$FAKE_GH_DIR/view.json\";; \
+         list) cat \"$FAKE_GH_DIR/list.txt\" 2>/dev/null;; \
+         create) if [ -e \"$FAKE_GH_DIR/create_fails\" ]; then echo 'already exists' >&2; exit 1; fi; echo \"$FAKE_GH_URL\";; \
+         *) echo \"$FAKE_GH_URL\";; esac\n",
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt as _;
@@ -599,7 +606,10 @@ async fn pr_merged_keeps_worktree_with_local_changes() {
     assert!(worktree(&env).join("mine.txt").exists());
     assert!(branch_exists(&env, "herd/task-1/p"));
     assert!(out.contains("warning: kept "), "{out}");
-    assert!(out.contains("hold changes that are not on main"), "{out}");
+    assert!(
+        out.contains("the worktree has uncommitted changes"),
+        "{out}"
+    );
 }
 
 #[tokio::test]
@@ -738,4 +748,125 @@ async fn pr_url_cleared_when_another_agent_is_picked() {
         calls[1][..6],
         ["pr", "create", "--base", "main", "--head", "herd/task-1/q"]
     );
+}
+
+fn git_in(wt: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+}
+
+#[tokio::test]
+async fn pr_merged_keeps_worktree_when_inspection_fails() {
+    let (env, _gh, out) = pr_merged_with(|env, wt| {
+        // Unregister the worktree so herd cannot find its git dir.
+        let admin = env
+            .repo
+            .join(".git/worktrees")
+            .join(wt.file_name().unwrap());
+        std::fs::remove_file(admin.join("gitdir")).unwrap();
+    })
+    .await;
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(worktree(&env).exists());
+    assert!(branch_exists(&env, "herd/task-1/p"));
+    assert!(out.contains("cannot inspect the worktree"), "{out}");
+}
+
+#[tokio::test]
+async fn pr_merged_squash_warning_names_reason() {
+    let (_env, _gh, out) = pr_merged_with(|_, wt| {
+        std::fs::write(wt.join("more.txt"), "x").unwrap();
+        git_in(wt, &["add", "-A"]);
+        git_in(wt, &["commit", "-q", "-m", "more"]);
+    })
+    .await;
+    assert!(
+        out.contains("has commits not reachable from main (normal after a squash or rebase merge"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn pr_merged_dirty_warning_names_reason() {
+    let (_env, _gh, out) = pr_merged_with(|_, wt| {
+        std::fs::write(wt.join("mine.txt"), "x").unwrap();
+    })
+    .await;
+    assert!(
+        out.contains("the worktree has uncommitted changes"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn pr_merged_missing_worktree_keeps_unmerged_branch() {
+    let (env, _gh, out) = pr_merged_with(|env, wt| {
+        std::fs::write(wt.join("more.txt"), "x").unwrap();
+        git_in(wt, &["add", "-A"]);
+        git_in(wt, &["commit", "-q", "-m", "more"]);
+        env.git_stdout(&["worktree", "remove", "--force", wt.to_str().unwrap()]);
+    })
+    .await;
+    assert_eq!(task(&env).await.state, TaskState::Merged);
+    assert!(branch_exists(&env, "herd/task-1/p"));
+    assert!(out.contains("warning: kept herd/"), "{out}");
+}
+
+#[tokio::test]
+async fn pr_create_failure_records_existing_pr() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    let url = "https://github.com/o/r/pull/7";
+    gh.fail_create_and_list(url);
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "found open pull request {url}; recorded it"
+        )));
+    let t = task(&env).await;
+    assert_eq!(t.state, TaskState::Picked);
+    assert_eq!(t.pr_url.as_deref(), Some(url));
+}
+
+#[tokio::test]
+async fn pr_create_failure_without_open_pr_keeps_error() {
+    let (env, gh) = pr_env("echo hi > a.txt").await;
+    std::fs::write(gh.dir.join("create_fails"), "").unwrap();
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains("gh pr create printed no URL"));
+    assert_eq!(task(&env).await.pr_url, None);
+}
+
+#[tokio::test]
+async fn pick_other_run_notes_open_pr() {
+    let head = with_strategy(VERIFY_TRUE, "pr");
+    let env = TestEnv::with_config(&TestEnv::exec_profiles_toml(
+        &head,
+        &[("p", "echo a > a.txt"), ("q", "echo b > b.txt")],
+    ));
+    env.herd(["task", "add", "Add file", "--agents", "p,q"])
+        .assert()
+        .success();
+    env.wait_task_ready("task-1").await;
+    env.herd(["pick", "task-1", "p"]).assert().success();
+    let (env, gh) = pr_setup(env);
+    herd_gh(&env, &gh, ["merge", "task-1", "--yes"])
+        .assert()
+        .success();
+    env.herd(["pick", "task-1", "q"])
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "note: pull request {PR_URL} is still open;"
+        )));
+    assert_eq!(task(&env).await.pr_url, None);
 }

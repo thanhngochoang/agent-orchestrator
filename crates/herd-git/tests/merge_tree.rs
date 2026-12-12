@@ -188,3 +188,10 @@ fn is_ancestor_true_and_false() {
     let f = git(p, &["rev-parse", "feature"]);
     assert!(!is_ancestor(p, &f, "main").unwrap());
 }
+
+#[test]
+fn merge_tree_reports_git_error() {
+    let d = init_repo();
+    let err = merge_tree(d.path(), "main", "no-such-branch").unwrap_err();
+    assert!(matches!(err, herd_git::GitError::Command { .. }), "{err:?}");
+}
