@@ -162,6 +162,24 @@ async fn misc_setters_and_not_found() {
 }
 
 #[tokio::test]
+async fn failure_kind_profile_unavailable_roundtrip() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("x", "y", &[]).await.unwrap();
+    let r = s.create_run(&t, &pid("p")).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Running).await.unwrap();
+    let st = RunState::Failed(FailureKind::ProfileUnavailable);
+    s.set_run_state(&r.id, &st).await.unwrap();
+    assert_eq!(s.get_run(&r.id).await.unwrap().unwrap().state, st);
+    s.set_profile_status(&pid("p"), &ProfileStatus::Unavailable, "gone", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_profile_status(&pid("p")).await.unwrap(),
+        (ProfileStatus::Unavailable, "gone".to_string())
+    );
+}
+
+#[tokio::test]
 async fn all_run_states_roundtrip() {
     let (_d, s) = open_tmp().await;
     let t = s.create_task("x", "y", &[]).await.unwrap();

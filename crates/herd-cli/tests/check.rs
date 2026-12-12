@@ -606,3 +606,59 @@ mod server_probes {
         );
     }
 }
+
+#[tokio::test]
+async fn run_fails_when_binary_missing_and_profile_recovers() {
+    use herd_core::request::ProfileStatus;
+    use herd_core::state::{FailureKind, RunState};
+    let env = TestEnv::with_fake_claude("p", "", "");
+    let bin = env.root().join("fake-claude");
+    let moved = env.root().join("fake-claude.away");
+    std::fs::rename(&bin, &moved).unwrap();
+
+    env.herd(["task", "add", "t", "--agents", "p"])
+        .assert()
+        .success();
+    let store = env.store().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let run = loop {
+        let runs = store.list_runs(None).await.unwrap();
+        if let Some(r) = runs.into_iter().find(|r| r.state.is_terminal()) {
+            break r;
+        }
+        assert!(std::time::Instant::now() < deadline, "run never ended");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        run.state,
+        RunState::Failed(FailureKind::ProfileUnavailable),
+        "{}",
+        env.supervisor_log(&run.id)
+    );
+    assert!(run.worktree.is_none(), "{:?}", run.worktree);
+    assert!(!env.repo.join(".herd/worktrees/task-1-p").exists());
+    assert_eq!(status_of(&env, "p").await, ProfileStatus::Unavailable);
+    env.herd(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("unavailable"));
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("profile-unavailable"));
+
+    env.herd(["task", "add", "t2", "--agents", "p"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("is unavailable"));
+
+    std::fs::rename(&moved, &bin).unwrap();
+    env.herd(["profile", "check", "--no-probe", "p"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("ok"));
+    assert_eq!(status_of(&env, "p").await, ProfileStatus::Ok);
+    env.herd(["task", "add", "t2", "--agents", "p"])
+        .assert()
+        .success();
+}

@@ -236,6 +236,7 @@ fn encode_state(s: &RunState) -> StateCols {
                 FailureKind::ToolError => ("tool_error", None),
                 FailureKind::TaskFailed => ("task_failed", None),
                 FailureKind::SupervisorLost => ("supervisor_lost", None),
+                FailureKind::ProfileUnavailable => ("profile_unavailable", None),
                 FailureKind::Unknown => ("unknown", None),
             };
             ("failed", None, Some(name), retry)
@@ -267,6 +268,7 @@ fn decode_state(
             Some("tool_error") => FailureKind::ToolError,
             Some("task_failed") => FailureKind::TaskFailed,
             Some("supervisor_lost") => FailureKind::SupervisorLost,
+            Some("profile_unavailable") => FailureKind::ProfileUnavailable,
             Some("unknown") => FailureKind::Unknown,
             other => return Err(corrupt("failure kind", format!("{other:?}"))),
         }),
@@ -356,6 +358,7 @@ fn parse_profile_status(status: &str, until: Option<i64>) -> Result<ProfileStatu
         "ok" => ProfileStatus::Ok,
         "needs-login" => ProfileStatus::NeedsLogin,
         "unsafe-auto-approve" => ProfileStatus::UnsafeAutoApprove,
+        "unavailable" => ProfileStatus::Unavailable,
         "cooldown" => ProfileStatus::Cooldown {
             until_ms: until.ok_or_else(|| corrupt("cooldown", "missing until_ms"))?,
         },

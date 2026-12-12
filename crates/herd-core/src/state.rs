@@ -8,6 +8,7 @@ pub enum FailureKind {
     ToolError,
     TaskFailed,
     SupervisorLost,
+    ProfileUnavailable,
     Unknown,
 }
 

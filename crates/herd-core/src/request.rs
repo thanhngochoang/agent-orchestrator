@@ -113,6 +113,7 @@ pub enum ProfileStatus {
     NeedsLogin,
     Cooldown { until_ms: i64 },
     UnsafeAutoApprove,
+    Unavailable,
 }
 
 impl ProfileStatus {
@@ -122,6 +123,7 @@ impl ProfileStatus {
             ProfileStatus::NeedsLogin => "needs-login",
             ProfileStatus::Cooldown { .. } => "cooldown",
             ProfileStatus::UnsafeAutoApprove => "unsafe-auto-approve",
+            ProfileStatus::Unavailable => "unavailable",
         }
     }
 
@@ -129,7 +131,9 @@ impl ProfileStatus {
         match self {
             ProfileStatus::Ok => true,
             ProfileStatus::Cooldown { until_ms } => now_ms >= *until_ms,
-            ProfileStatus::NeedsLogin | ProfileStatus::UnsafeAutoApprove => false,
+            ProfileStatus::NeedsLogin
+            | ProfileStatus::UnsafeAutoApprove
+            | ProfileStatus::Unavailable => false,
         }
     }
 }
@@ -160,5 +164,11 @@ mod tests {
         assert!(!ProfileStatus::NeedsLogin.usable(i64::MAX));
         assert!(ProfileStatus::Ok.usable(0));
         assert_eq!(ProfileStatus::Cooldown { until_ms: 1 }.as_str(), "cooldown");
+    }
+
+    #[test]
+    fn unavailable_not_usable() {
+        assert!(!ProfileStatus::Unavailable.usable(i64::MAX));
+        assert_eq!(ProfileStatus::Unavailable.as_str(), "unavailable");
     }
 }

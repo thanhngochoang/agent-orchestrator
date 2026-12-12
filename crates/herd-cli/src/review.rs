@@ -90,6 +90,7 @@ fn failure_kebab(k: &FailureKind) -> &'static str {
         FailureKind::ToolError => "tool-error",
         FailureKind::TaskFailed => "task-failed",
         FailureKind::SupervisorLost => "supervisor-lost",
+        FailureKind::ProfileUnavailable => "profile-unavailable",
         FailureKind::Unknown => "unknown",
     }
 }

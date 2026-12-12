@@ -264,12 +264,37 @@ fn describe(s: &CheckStatus) -> (String, &'static str, String) {
     }
 }
 
+/// Why a profile's CLI cannot be started: `None` when the static check passes, else
+/// `"{status}: {note}"`.
+pub(crate) fn unavailable_reason(s: &CheckStatus) -> Option<String> {
+    if s.is_ok() {
+        return None;
+    }
+    let (_, status, note) = describe(s);
+    Some(format!("{status}: {note}"))
+}
+
+/// Error of a run whose profile failed the static check at start-up; the
+/// supervisor records `Failed(ProfileUnavailable)` and the profile status.
+#[derive(Debug)]
+pub(crate) struct ProfileUnavailable(pub String);
+
+impl std::fmt::Display for ProfileUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "profile unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for ProfileUnavailable {}
+
 /// Run the check for one profile (or all); returns the table and whether every
 /// profile passed (static checks ok, and approval `verified` or `skipped`).
 ///
 /// With `probe`, profiles of every kind but `exec` that pass the static checks also run the
 /// approval probe and the outcome is recorded as the profile's status, which
-/// needs the DB (created if missing).
+/// needs the DB (created if missing). The static result alone also updates
+/// the status when the DB already exists: a failing check records `unavailable`,
+/// a passing one clears an earlier `unavailable`.
 pub async fn check_command(
     paths: &HerdPaths,
     only: Option<&ProfileId>,
@@ -295,6 +320,25 @@ pub async fn check_command(
         }
         let pid = ProfileId::parse(id.as_str())?;
         let s = check_profile(&pid, p);
+        if store.is_none() {
+            store = crate::task::open_existing_store(paths).await?;
+        }
+        if let Some(store) = &store {
+            if let Some(reason) = unavailable_reason(&s) {
+                store
+                    .set_profile_status(
+                        &pid,
+                        &ProfileStatus::Unavailable,
+                        &reason,
+                        crate::lifecycle::now_ms(),
+                    )
+                    .await?;
+            } else if store.get_profile_status(&pid).await?.0 == ProfileStatus::Unavailable {
+                store
+                    .set_profile_status(&pid, &ProfileStatus::Ok, "", crate::lifecycle::now_ms())
+                    .await?;
+            }
+        }
         let mut approval = "skipped".to_string();
         let mut approval_ok = true;
         if probe && p.kind != ProfileKind::Exec && s.is_ok() {

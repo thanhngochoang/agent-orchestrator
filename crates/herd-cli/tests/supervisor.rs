@@ -173,9 +173,14 @@ async fn missing_agent_binary_fails_cleanly() {
     let run = env.new_run("c").await;
     spawn(&env, &run);
     let r = env.wait_terminal(&run).await;
-    assert_eq!(r.state, RunState::Failed(FailureKind::Unknown));
+    // Caught by the start-up check, before any worktree exists.
+    assert_eq!(r.state, RunState::Failed(FailureKind::ProfileUnavailable));
+    assert!(r.worktree.is_none());
     let log = env.supervisor_log(&run);
-    assert!(log.contains("cannot start codex binary"), "{log}");
+    assert!(
+        log.contains("missing: binary not found: /nonexistent/codex"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
@@ -198,7 +203,7 @@ async fn spawn_error_fails_cleanly() {
     let run = env.new_run("e").await;
     spawn(&env, &run);
     let r = env.wait_terminal(&run).await;
-    assert_eq!(r.state, RunState::Failed(FailureKind::Unknown));
+    assert_eq!(r.state, RunState::Failed(FailureKind::ProfileUnavailable));
     assert!(
         env.supervisor_log(&run)
             .contains("/nonexistent/agent-binary")

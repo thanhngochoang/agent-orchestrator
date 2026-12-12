@@ -81,6 +81,9 @@ pub(crate) async fn unusable_profile_error(store: &Store, p: &ProfileId) -> Resu
             format!(" (run `herd profile check {p}` once the config is fixed)")
         }
         ProfileStatus::NeedsLogin => format!(" (run `herd profile login {p}`)"),
+        ProfileStatus::Unavailable => {
+            format!(" (fix it, then run `herd profile check --no-probe {p}`)")
+        }
         _ => String::new(),
     };
     Ok(Some(format!(
@@ -381,6 +384,7 @@ fn failure_str(k: &FailureKind) -> String {
         FailureKind::QuotaExhausted {
             retry_after_secs: Some(s),
         } => format!("QuotaExhausted (retry after {s}s)"),
+        FailureKind::ProfileUnavailable => "profile-unavailable".to_string(),
         other => format!("{other:?}"),
     }
 }

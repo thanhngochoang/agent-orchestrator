@@ -41,6 +41,7 @@ use herd_approvals::Policy;
 use herd_core::config::{HerdConfig, ProfileKind, VerifyConfig};
 use herd_core::env::agent_env;
 use herd_core::ids::{PlanId, RunId};
+use herd_core::request::ProfileStatus;
 use herd_core::state::{FailureKind, RunState, TaskKind};
 use herd_git::Worktree;
 use herd_store::{RunRecord, Store, TaskRecord};
@@ -229,17 +230,38 @@ async fn run_to_end(
         }
         Err(e) => {
             log.line(format_args!("run failed before the agent started: {e:#}"));
+            let unavailable = e.downcast_ref::<crate::check::ProfileUnavailable>();
+            let kind = if unavailable.is_some() {
+                FailureKind::ProfileUnavailable
+            } else {
+                FailureKind::Unknown
+            };
+            if let Some(u) = unavailable
+                && let Err(e2) = store
+                    .set_profile_status(
+                        &rec.profile,
+                        &ProfileStatus::Unavailable,
+                        &u.0,
+                        crate::lifecycle::now_ms(),
+                    )
+                    .await
+            {
+                log.line(format_args!("cannot mark profile unavailable: {e2}"));
+            }
             if let Some(plan) = planner {
-                let contents = planner_skeleton(&RunState::Failed(FailureKind::Unknown));
+                let contents = match unavailable {
+                    Some(u) => herd_core::plan::skeleton(&format!(
+                        "planner run failed: profile unavailable ({})",
+                        u.0
+                    )),
+                    None => planner_skeleton(&RunState::Failed(kind.clone())),
+                };
                 crate::planner::finish_planner(paths, store, rec, plan, &contents, &|m: &str| {
                     log.line(m)
                 })
                 .await;
             }
-            if let Err(e2) = store
-                .set_run_state(run, &RunState::Failed(FailureKind::Unknown))
-                .await
-            {
+            if let Err(e2) = store.set_run_state(run, &RunState::Failed(kind)).await {
                 log.line(format_args!("cannot mark run failed: {e2}"));
             }
             return Err(e);
@@ -291,6 +313,15 @@ async fn start_agent(
         .profiles
         .get(id.as_str())
         .ok_or_else(|| anyhow!("profile \"{id}\" is not defined in herd.toml"))?;
+    // Before anything is created: a missing or incompatible CLI fails the run
+    // cleanly (no worktree) and marks the profile unavailable.
+    let static_check = {
+        let (id, profile) = (id.clone(), profile.clone());
+        tokio::task::spawn_blocking(move || crate::check::check_profile(&id, &profile)).await?
+    };
+    if let Some(reason) = crate::check::unavailable_reason(&static_check) {
+        return Err(crate::check::ProfileUnavailable(reason).into());
+    }
     let exec_argv = match profile.kind {
         ProfileKind::Exec => Some(
             profile
