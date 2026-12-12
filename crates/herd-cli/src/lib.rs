@@ -15,3 +15,4 @@ pub mod reassign;
 pub mod review;
 pub mod supervisor;
 pub mod task;
+pub mod tui;

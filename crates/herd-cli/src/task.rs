@@ -463,11 +463,32 @@ pub async fn clean_worktrees(paths: &HerdPaths) -> Result<usize> {
     crate::lifecycle::clean(paths, &store).await
 }
 
-pub async fn status(paths: &HerdPaths) -> Result<String> {
-    let Some(store) = open_existing_store(paths).await? else {
-        return Ok(format!("{NO_STATE}\n"));
-    };
-    crate::lifecycle::reap(paths, &store, now_ms()).await?;
+pub struct TaskRow {
+    pub id: TaskId,
+    pub state: String,
+    pub title: String,
+    pub note: String,
+}
+
+pub struct RunRow {
+    pub id: herd_core::ids::RunId,
+    pub task: TaskId,
+    pub profile: String,
+    pub state: String,
+    pub elapsed: String,
+    pub note: String,
+}
+
+/// What `herd status` shows, as rows; every string is already sanitised.
+pub struct StatusView {
+    /// `[id, state, goal]` of every plan that is not rejected.
+    pub plans: Vec<[String; 3]>,
+    pub tasks: Vec<TaskRow>,
+    pub runs: Vec<RunRow>,
+}
+
+/// Reads the status rows. Read-only: it does not reap lost supervisors.
+pub async fn status_view(paths: &HerdPaths, store: &Store) -> Result<StatusView> {
     let tasks = store.list_tasks().await?;
     let runs = store.list_runs(None).await?;
     let mut pending: std::collections::HashMap<herd_core::ids::RunId, usize> =
@@ -479,27 +500,22 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
         *pending.entry(req.run).or_default() += 1;
     }
     // Display only: a broken herd.toml must not hide the rest of the status.
-    let reasons = crate::dispatch::waiting_reasons(paths, &store)
+    let reasons = crate::dispatch::waiting_reasons(paths, store)
         .await
         .unwrap_or_default();
     let now = now_ms();
-    let hints = quota_hints(paths, &store, &runs, now).await;
-    let mut plans = String::new();
+    let hints = quota_hints(paths, store, &runs, now).await;
+    let mut plans = Vec::new();
     for p in store.list_plans().await? {
         if p.state != herd_core::state::PlanState::Rejected {
-            let _ = writeln!(
-                plans,
-                "{}  {}  {}",
-                p.id,
-                p.state.as_str(),
-                crate::inbox::sanitise(&p.goal)
-            );
+            plans.push([
+                p.id.to_string(),
+                p.state.as_str().to_string(),
+                crate::inbox::sanitise(&p.goal),
+            ]);
         }
     }
-    if !plans.is_empty() {
-        plans.push('\n');
-    }
-    let task_rows: Vec<Vec<String>> = tasks
+    let task_rows = tasks
         .iter()
         .map(|t| {
             let note = match (t.state, reasons.get(&t.id)) {
@@ -511,26 +527,70 @@ pub async fn status(paths: &HerdPaths) -> Result<String> {
                 },
                 _ => String::new(),
             };
+            TaskRow {
+                id: t.id.clone(),
+                state: task_state_str(t.state).into(),
+                title: crate::inbox::sanitise(&t.title),
+                note: crate::inbox::sanitise(&note),
+            }
+        })
+        .collect();
+    let run_rows = runs
+        .iter()
+        .map(|r| RunRow {
+            id: r.id.clone(),
+            task: r.task.clone(),
+            profile: r.profile.to_string(),
+            state: run_state_str(&r.state, pending.get(&r.id).copied().unwrap_or(0)),
+            elapsed: elapsed(r, now),
+            note: match hints.get(&r.id) {
+                Some(h) => format!("{}; try `{h}`", note(r)),
+                None => note(r),
+            },
+        })
+        .collect();
+    Ok(StatusView {
+        plans,
+        tasks: task_rows,
+        runs: run_rows,
+    })
+}
+
+pub async fn status(paths: &HerdPaths) -> Result<String> {
+    let Some(store) = open_existing_store(paths).await? else {
+        return Ok(format!("{NO_STATE}\n"));
+    };
+    crate::lifecycle::reap(paths, &store, now_ms()).await?;
+    let view = status_view(paths, &store).await?;
+    let mut plans = String::new();
+    for [id, state, goal] in &view.plans {
+        let _ = writeln!(plans, "{id}  {state}  {goal}");
+    }
+    if !plans.is_empty() {
+        plans.push('\n');
+    }
+    let task_rows: Vec<Vec<String>> = view
+        .tasks
+        .iter()
+        .map(|t| {
             vec![
                 t.id.to_string(),
-                task_state_str(t.state).into(),
-                crate::inbox::sanitise(&t.title),
-                crate::inbox::sanitise(&note),
+                t.state.clone(),
+                t.title.clone(),
+                t.note.clone(),
             ]
         })
         .collect();
-    let run_rows: Vec<Vec<String>> = runs
+    let run_rows: Vec<Vec<String>> = view
+        .runs
         .iter()
         .map(|r| {
             vec![
                 r.id.to_string(),
-                r.profile.to_string(),
-                run_state_str(&r.state, pending.get(&r.id).copied().unwrap_or(0)),
-                elapsed(r, now),
-                match hints.get(&r.id) {
-                    Some(h) => format!("{}; try `{h}`", note(r)),
-                    None => note(r),
-                },
+                r.profile.clone(),
+                r.state.clone(),
+                r.elapsed.clone(),
+                r.note.clone(),
             ]
         })
         .collect();

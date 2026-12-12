@@ -1,0 +1,89 @@
+//! Read-only data for the TUI: one consistent view of status rows and pending
+//! requests, plus transcript and diff readers. Nothing here writes state or reaps.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+
+use anyhow::{Context, Result};
+use herd_core::ids::RunId;
+use herd_core::request::{RequestKind, RequestState};
+use herd_store::Store;
+
+use crate::inbox::{format_request, sanitise};
+use crate::paths::HerdPaths;
+use crate::task::{StatusView, status_view};
+
+pub struct RequestLine {
+    pub id: i64,
+    pub run: RunId,
+    pub kind: RequestKind,
+    /// `inbox::format_request` (already sanitised).
+    pub line: String,
+}
+
+pub struct Snapshot {
+    pub view: StatusView,
+    pub requests: Vec<RequestLine>,
+}
+
+impl Snapshot {
+    /// Reads the current state. Read-only: it does not reap lost supervisors.
+    pub async fn load(paths: &HerdPaths, store: &Store) -> Result<Snapshot> {
+        let view = status_view(paths, store).await?;
+        let mut requests = Vec::new();
+        for r in store.list_requests(Some(RequestState::Pending), 0).await? {
+            let Some(run) = store.get_run(&r.run).await? else {
+                continue;
+            };
+            requests.push(RequestLine {
+                id: r.id,
+                line: format_request(&r, &run.task, &run.profile),
+                run: r.run,
+                kind: r.kind,
+            });
+        }
+        Ok(Snapshot { view, requests })
+    }
+}
+
+/// The last `max_lines` lines of the run's transcript as `"{stream}: {line}"`
+/// (sanitised); empty when there is no transcript yet.
+pub fn transcript_tail(paths: &HerdPaths, run: &RunId, max_lines: usize) -> Result<Vec<String>> {
+    let path = paths.runs.join(run.as_str()).join("transcript.jsonl");
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut tail: VecDeque<String> = VecDeque::new();
+    for raw in BufReader::new(file).split(b'\n') {
+        let raw = raw.with_context(|| format!("cannot read {}", path.display()))?;
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue; // partial or foreign line
+        };
+        let stream = v["stream"].as_str().unwrap_or("stdout");
+        let line = v["line"].as_str().unwrap_or("");
+        if max_lines == 0 {
+            continue;
+        }
+        if tail.len() == max_lines {
+            tail.pop_front();
+        }
+        tail.push_back(sanitise(&format!("{stream}: {line}")));
+    }
+    Ok(tail.into())
+}
+
+/// The run's `diff.patch` (lossy UTF-8, every line sanitised); `None` until the
+/// run has written one.
+pub fn run_diff(paths: &HerdPaths, run: &RunId) -> Result<Option<String>> {
+    let path = paths.runs.join(run.as_str()).join("diff.patch");
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text.lines().map(sanitise).collect();
+    Ok(Some(lines.join("\n")))
+}
