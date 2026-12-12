@@ -23,6 +23,11 @@
 //!   `HERD_PLAN.toml`, or a skeleton with the reason), the plan moves to
 //!   `Draft`, and the planner's worktree and branch are removed, all before
 //!   the final run state (success → `Done { verify_passed: None }`).
+//! - A resumed run (`resumes > 0`, restarted by `Store::resume_run`) reuses
+//!   its recorded worktree as is (gone → `Failed(Unknown)`), appends to its
+//!   transcript after a `herd` line `resumed (session …, resume n)`, and
+//!   continues its CLI session with [`crate::resume::RESUME_PROMPT`]; the rest
+//!   (heartbeat, end-of-run commit, diff, verify) is unchanged.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -204,6 +209,14 @@ async fn run_to_end(
         .and_then(|v| v.parse().ok())
         .map_or(DRAIN_GRACE, Duration::from_millis);
 
+    if rec.resumes > 0 {
+        log.line(format_args!(
+            "resuming session {} (resume {})",
+            rec.session_id.as_deref().unwrap_or("?"),
+            rec.resumes
+        ));
+    }
+    // Also rewrites the boot id a resumed run still carries from the lost one.
     let started = async {
         store
             .set_supervisor(run, my_pid, crate::boot::current_boot_id())
@@ -331,25 +344,43 @@ async fn start_agent(
         .get_task(&rec.task)
         .await?
         .ok_or_else(|| anyhow!("no such task: {}", rec.task))?;
+    // A resumed run continues its CLI session in the worktree it already has.
+    let resume = match (rec.resumes, &rec.session_id) {
+        (0, _) => None,
+        (_, Some(session)) => Some(session.clone()),
+        (_, None) => bail!("run {} has no session to resume", rec.id),
+    };
     // A reassigned run carries its own prompt (the task's plus the context).
-    let prompt = rec.prompt.clone().unwrap_or_else(|| task.prompt.clone());
+    let prompt = if resume.is_some() {
+        crate::resume::RESUME_PROMPT.to_string()
+    } else {
+        rec.prompt.clone().unwrap_or_else(|| task.prompt.clone())
+    };
 
-    let worktree = herd_git::create_worktree(
-        &paths.repo,
-        &cfg.project.worktree_root,
-        &rec.task,
-        id,
-        &cfg.project.main_branch,
-    )
-    .context("cannot create worktree")?;
-    store
-        .set_worktree(
-            &rec.id,
-            &worktree.path,
-            &worktree.branch,
-            &worktree.base_commit,
-        )
-        .await?;
+    let worktree = match &resume {
+        // Never recreated, reset or pre-committed: the lost run's uncommitted
+        // changes stay for the agent and herd's end-of-run commit.
+        Some(_) => existing_worktree(paths, rec)?,
+        None => {
+            let worktree = herd_git::create_worktree(
+                &paths.repo,
+                &cfg.project.worktree_root,
+                &rec.task,
+                id,
+                &cfg.project.main_branch,
+            )
+            .context("cannot create worktree")?;
+            store
+                .set_worktree(
+                    &rec.id,
+                    &worktree.path,
+                    &worktree.branch,
+                    &worktree.base_commit,
+                )
+                .await?;
+            worktree
+        }
+    };
 
     // agy: herd's own MCP server (`ask_user`) under a per-run name, with a
     // per-run token that only that server and the store ever see.
@@ -391,7 +422,7 @@ async fn start_agent(
             // The prompt goes over stdin, never through the environment.
             extra.insert(0, run_id);
             let env = agent_env(&base_env(), &extra);
-            agent_run::command(profile, &worktree.path, env)
+            agent_run::command(profile, &worktree.path, env, resume.as_deref())
         }
         (None, None) => unreachable!("kind checked above"),
     };
@@ -404,9 +435,29 @@ async fn start_agent(
         return Ok(None);
     }
     // Opened before spawning: once the agent runs, nothing may fail early.
+    // A resumed run appends to the lost run's transcript, never truncates it.
     let transcript_path = dir.join(TRANSCRIPT);
-    let transcript = File::create(&transcript_path)
-        .with_context(|| format!("cannot create {}", transcript_path.display()))?;
+    let transcript = match &resume {
+        Some(_) => OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&transcript_path),
+        None => File::create(&transcript_path),
+    }
+    .with_context(|| format!("cannot open {}", transcript_path.display()))?;
+    let transcript = Transcript::new(transcript, secrets).with_filter(match profile.kind {
+        // `account/*` lines (either direction) are never recorded in full.
+        ProfileKind::Codex | ProfileKind::Local => Some(herd_adapters::codex::redact_line),
+        _ => None,
+    });
+    if let Some(session) = &resume {
+        transcript
+            .record(
+                "herd",
+                &format!("resumed (session {session}, resume {})", rec.resumes),
+            )
+            .with_context(|| format!("cannot write {}", transcript_path.display()))?;
+    }
 
     let mut child = cmd.spawn().with_context(|| match profile.kind {
         ProfileKind::Exec => format!("cannot start agent command {:?}", profile.command),
@@ -448,21 +499,37 @@ async fn start_agent(
             approval_timeout: cfg.project.approval_timeout,
             mcp,
             model: profile.model.clone(),
+            resume_session: resume,
         }),
     };
     Ok(Some(Started {
         child,
         pgid,
         worktree,
-        transcript: Transcript::new(transcript, secrets).with_filter(match profile.kind {
-            // `account/*` lines (either direction) are never recorded in full.
-            ProfileKind::Codex | ProfileKind::Local => Some(herd_adapters::codex::redact_line),
-            _ => None,
-        }),
+        transcript,
         commit_message: format!("herd: {} ({}, {})", task.title, rec.task, id),
         verify: task_verify(&task, &cfg.verify),
         driver,
     }))
+}
+
+/// The worktree a lost run left behind, as recorded in the store; never
+/// recreated. Missing record, directory or git registration →
+/// `the worktree of {run} is gone`.
+fn existing_worktree(paths: &HerdPaths, rec: &RunRecord) -> Result<Worktree> {
+    let gone = format!("the worktree of {} is gone", rec.id);
+    let (Some(path), Some(branch), Some(base_commit)) =
+        (&rec.worktree, &rec.branch, &rec.base_commit)
+    else {
+        bail!(gone);
+    };
+    let tree = herd_git::run_tree(&paths.repo, path, branch).context(gone)?;
+    Ok(Worktree {
+        path: tree.path,
+        branch: tree.branch,
+        base_commit: base_commit.clone(),
+        git_dir: tree.git_dir,
+    })
 }
 
 /// `[verify].commands` in order, then the task's own commands not already

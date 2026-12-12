@@ -268,7 +268,7 @@ pub async fn probe_server(id: &ProfileId, p: &ProfileConfig, timeout: Duration) 
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     let env = agent_env(&base, &extra);
-    let mut cmd = crate::agent_run::command(p, &scratch.0, env);
+    let mut cmd = crate::agent_run::command(p, &scratch.0, env, None);
     // Nobody reads stderr here: it must not fill a pipe.
     cmd.stderr(std::process::Stdio::null()).kill_on_drop(true);
     let mut child = match crate::check::spawn_retrying(|| cmd.spawn()) {

@@ -33,16 +33,17 @@ const DEFAULT_COOLDOWN_SECS: u64 = 3600;
 /// three stdio streams piped. `env` must already hold `HERD_RUN_ID` and the
 /// [`profile_env`] entries (and never `HERD_PROMPT`).
 ///
-/// - claude: `claude <claude::argv>`;
+/// - claude: `claude <claude::argv>` (`--resume <resume>` when given);
 /// - antigravity: `agy acp` (plus `--app-data-dir`/`--gemini-dir` under the profile's `home`);
 /// - codex and local: `codex app-server`.
 pub(crate) fn command(
     profile: &ProfileConfig,
     worktree: &Path,
     env: Vec<(String, String)>,
+    resume: Option<&str>,
 ) -> Command {
     let (default_bin, args) = match profile.kind {
-        ProfileKind::Claude => ("claude", claude::argv(profile.model.as_deref(), None)),
+        ProfileKind::Claude => ("claude", claude::argv(profile.model.as_deref(), resume)),
         ProfileKind::Antigravity => ("agy", acp::argv(profile.home.as_deref())),
         ProfileKind::Codex | ProfileKind::Local => ("codex", codex::argv()),
         k => unreachable!("no command for kind {k:?}: checked by start_agent"),
@@ -112,6 +113,8 @@ pub(crate) struct AgentDriver {
     pub mcp: Option<McpSetup>,
     /// The profile's `model` (codex/local send it in `thread/start`).
     pub model: Option<String>,
+    /// The CLI session to continue (a resumed run); `None` opens a new one.
+    pub resume_session: Option<String>,
 }
 
 /// Runs [`session::drive`] with the kind's protocol in its own task with a
@@ -138,6 +141,7 @@ pub(crate) fn spawn_drive(
         approval_timeout,
         mcp,
         model,
+        resume_session,
     } = driver;
     let worktree = policy.worktree.clone();
     let broker = Arc::new(StoreBroker::new(
@@ -157,6 +161,7 @@ pub(crate) fn spawn_drive(
             lines,
             notes,
             transcript,
+            resume_session,
         ),
         (ProfileKind::Antigravity, Some(mcp)) => spawn_protocol(
             kind,
@@ -167,6 +172,7 @@ pub(crate) fn spawn_drive(
             lines,
             notes,
             transcript,
+            resume_session,
         ),
         (ProfileKind::Codex | ProfileKind::Local, _) => spawn_protocol(
             kind,
@@ -177,6 +183,7 @@ pub(crate) fn spawn_drive(
             lines,
             notes,
             transcript,
+            resume_session,
         ),
         (k, _) => unreachable!("no protocol for kind {k:?}: checked by start_agent"),
     }
@@ -192,6 +199,7 @@ fn spawn_protocol<P: Protocol>(
     lines: mpsc::Receiver<String>,
     notes: mpsc::Receiver<String>,
     transcript: &Transcript,
+    resume_session: Option<String>,
 ) -> JoinHandle<Outcome> {
     // The supervisor's verdict uses the kind; it must agree with the protocol.
     debug_assert_eq!(kind.is_server(), proto.is_server(), "{kind:?}");
@@ -208,7 +216,7 @@ fn spawn_protocol<P: Protocol>(
             },
             DriveOptions {
                 follow_up_questions: true,
-                resume_session: None,
+                resume_session,
                 park: false,
             },
             Some(notes),
