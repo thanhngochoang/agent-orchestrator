@@ -564,12 +564,19 @@ pub fn fast_forward(
     branch: &str,
     expected_sha: &str,
 ) -> Result<(), GitError> {
-    let main_ref = format!("refs/heads/{main}");
     if branch_head(repo, branch)? != expected_sha {
         return Err(GitError::Refused(format!(
             "branch {branch} moved since confirmation; task stays Picked"
         )));
     }
+    fast_forward_to(repo, main, expected_sha)
+}
+
+/// Moves `main` to `sha`, fast-forward only, without hooks (the part of
+/// `fast_forward` that moves the branch, for a commit that is not a branch tip,
+/// e.g. a merge or squash commit made with `commit_tree`).
+pub fn fast_forward_to(repo: &Path, main: &str, sha: &str) -> Result<(), GitError> {
+    let main_ref = format!("refs/heads/{main}");
     let head = run(repo, &["symbolic-ref", "-q", "HEAD"])?;
     if head.ok && stdout_line(&head.stdout) == main_ref {
         let status = run_ok(repo, &["status", "--porcelain", "--untracked-files=no"])?;
@@ -578,12 +585,9 @@ pub fn fast_forward(
                 "main working tree has uncommitted changes; commit or stash them first".into(),
             ));
         }
-        run_nohooks_ok(
-            repo,
-            &["merge", "--ff-only", "--no-edit", "--quiet", expected_sha],
-        )?;
+        run_nohooks_ok(repo, &["merge", "--ff-only", "--no-edit", "--quiet", sha])?;
     } else {
-        let refspec = format!("{expected_sha}:{main_ref}");
+        let refspec = format!("{sha}:{main_ref}");
         run_nohooks_ok(
             repo,
             &[
@@ -606,5 +610,115 @@ pub fn fast_forward(
 /// it once the branch has been merged.
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
     run_nohooks_ok(repo, &["branch", "-D", "--", branch])?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeTreeOutcome {
+    /// The merge is clean; the tree oid of the result.
+    Clean(String),
+    /// Conflicting files, joined with ", ".
+    Conflict(String),
+}
+
+/// Merges local branches `main` and `branch` in memory (`git merge-tree
+/// --write-tree`, git >= 2.38); touches no worktree and moves no ref.
+pub fn merge_tree(repo: &Path, main: &str, branch: &str) -> Result<MergeTreeOutcome, GitError> {
+    let unsupported = || {
+        GitError::Unsupported(
+            "merge strategies \"merge\" and \"squash\" need git >= 2.38".to_string(),
+        )
+    };
+    let a = format!("refs/heads/{main}");
+    let b = format!("refs/heads/{branch}");
+    let o = run(
+        repo,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            &a,
+            &b,
+        ],
+    )?;
+    if o.stderr.contains("--write-tree") {
+        return Err(unsupported());
+    }
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let mut lines = text.lines();
+    match o.code {
+        Some(0) => Ok(MergeTreeOutcome::Clean(
+            lines.next().unwrap_or("").trim().to_string(),
+        )),
+        Some(1) => {
+            lines.next();
+            let files: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+            Ok(MergeTreeOutcome::Conflict(files.join(", ")))
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+/// Creates a commit object for `tree` with the given parents, using the
+/// user's git identity. Moves no ref.
+pub fn commit_tree(
+    repo: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String, GitError> {
+    let mut args = vec!["commit-tree", tree];
+    for p in parents {
+        args.push("-p");
+        args.push(p);
+    }
+    args.push("-m");
+    args.push(message);
+    Ok(stdout_line(&run_nohooks_ok(repo, &args)?))
+}
+
+/// Adds a detached worktree at `path` on `commit`, replacing a stale one.
+pub fn add_detached_worktree(repo: &Path, path: &Path, commit: &str) -> Result<(), GitError> {
+    if path.exists() {
+        remove_worktree(repo, path, None)?;
+    }
+    let path_s = path.to_string_lossy();
+    run_nohooks_ok(
+        repo,
+        &["worktree", "add", "--detach", "--quiet", &path_s, commit],
+    )?;
+    Ok(())
+}
+
+/// Whether `commit` is an ancestor of (or equal to) local branch `of_branch`.
+pub fn is_ancestor(repo: &Path, commit: &str, of_branch: &str) -> Result<bool, GitError> {
+    let b = format!("refs/heads/{of_branch}");
+    let o = run(repo, &["merge-base", "--is-ancestor", commit, &b])?;
+    match o.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Command {
+            args: o.args,
+            stderr: o.stderr,
+        }),
+    }
+}
+
+/// Pushes local `branch` to `remote` under the same name, without hooks, with
+/// a lease (history may have been rebased). Never prompts.
+pub fn push_branch(repo: &Path, remote: &str, branch: &str) -> Result<(), GitError> {
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    run_nohooks_ok(
+        repo,
+        &[
+            "push",
+            "--no-verify",
+            "--force-with-lease",
+            "--quiet",
+            remote,
+            &refspec,
+        ],
+    )?;
     Ok(())
 }
