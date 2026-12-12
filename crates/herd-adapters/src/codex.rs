@@ -152,6 +152,8 @@ pub struct CodexProtocol {
     thread_id: Option<String>,
     /// The first prompt, sent once the thread exists.
     first_prompt: Option<String>,
+    /// The thread to continue (`thread/resume` instead of `thread/start`).
+    resume_thread: Option<String>,
     /// A turn was started and has not completed.
     in_turn: bool,
     /// `text` of the last `agentMessage` completed in the current turn.
@@ -173,6 +175,7 @@ impl CodexProtocol {
             turn_id: None,
             thread_id: None,
             first_prompt: None,
+            resume_thread: None,
             in_turn: false,
             last_text: None,
             file_changes: HashMap::new(),
@@ -325,34 +328,57 @@ impl CodexProtocol {
             }
             let tid = self.id();
             self.thread_req_id = Some(tid);
-            let mut params = json!({
-                "cwd": self.cwd.to_string_lossy(),
-                "approvalPolicy": APPROVAL_POLICY,
-                "sandbox": SANDBOX,
-            });
-            if let Some(m) = &self.model {
+            let (method, mut params) = match &self.resume_thread {
+                Some(t) => (
+                    "thread/resume",
+                    json!({
+                        "threadId": t,
+                        "approvalPolicy": APPROVAL_POLICY,
+                        "sandbox": SANDBOX,
+                    }),
+                ),
+                None => (
+                    "thread/start",
+                    json!({
+                        "cwd": self.cwd.to_string_lossy(),
+                        "approvalPolicy": APPROVAL_POLICY,
+                        "sandbox": SANDBOX,
+                    }),
+                ),
+            };
+            if self.resume_thread.is_none()
+                && let Some(m) = &self.model
+            {
                 params["model"] = json!(m);
             }
             return vec![
                 Event::Send(json!({"method":"initialized","params":{}}).to_string()),
-                Event::Send(request(tid, "thread/start", params)),
+                Event::Send(request(tid, method, params)),
             ];
         }
         if Some(id) == self.thread_req_id {
             self.thread_req_id = None;
+            let method = if self.resume_thread.is_some() {
+                "thread/resume"
+            } else {
+                "thread/start"
+            };
             if let Some(e) = error {
-                return vec![Event::Fatal(format!("thread/start: {}", error_message(e)))];
+                return vec![Event::Fatal(format!("{method}: {}", error_message(e)))];
             }
             let tid = v
                 .get("result")
                 .and_then(|r| r.get("thread"))
                 .and_then(|t| str_at(t, "id"));
             let Some(tid) = tid else {
-                return vec![Event::Fatal("thread/start: no thread id".into())];
+                return vec![Event::Fatal(format!("{method}: no thread id"))];
             };
             self.thread_id = Some(tid.to_string());
             let prompt = self.first_prompt.take().unwrap_or_default();
-            return vec![Event::Send(self.turn_line(&prompt))];
+            return vec![
+                Event::Session(tid.to_string()),
+                Event::Send(self.turn_line(&prompt)),
+            ];
         }
         if Some(id) == self.turn_req_id {
             self.turn_req_id = None;
@@ -447,6 +473,12 @@ impl Protocol for CodexProtocol {
         )]
     }
 
+    /// `initialize`, then `thread/resume` of `session` in place of `thread/start`.
+    fn resume(&mut self, session: &str, prompt: &str) -> Vec<String> {
+        self.resume_thread = Some(session.to_string());
+        self.open(prompt)
+    }
+
     fn on_line(&mut self, line: &str) -> Vec<Event> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return vec![];
@@ -534,6 +566,7 @@ mod tests {
 
     fn sent(evs: Vec<Event>) -> Vec<Value> {
         evs.into_iter()
+            .filter(|e| !matches!(e, Event::Session(_)))
             .map(|e| match e {
                 Event::Send(l) => parse(&l),
                 other => panic!("not a send: {other:?}"),
@@ -1157,5 +1190,51 @@ mod tests {
         let t = end(&mut p, &msgs[msgs.len() - 1].to_string());
         assert_eq!(t.text, None);
         assert!(t.ok);
+    }
+
+    #[test]
+    fn thread_start_reports_session() {
+        let mut p = proto(None);
+        p.open("x");
+        p.on_line(r#"{"id":1,"result":{}}"#);
+        let evs = p.on_line(r#"{"id":2,"result":{"thread":{"id":"thr_7"}}}"#);
+        assert_eq!(evs[0], Event::Session("thr_7".into()));
+        assert!(matches!(evs[1], Event::Send(_)));
+    }
+
+    #[test]
+    fn resume_sends_thread_resume() {
+        let mut p = proto(Some("m"));
+        let open = p.resume("thr_9", "again");
+        assert_eq!(open.len(), 1);
+        assert_eq!(parse(&open[0])["method"], "initialize");
+        let next = sent(p.on_line(r#"{"id":1,"result":{}}"#));
+        assert_eq!(
+            next,
+            [
+                json!({"method":"initialized","params":{}}),
+                json!({"id":2,"method":"thread/resume","params":{"threadId":"thr_9","approvalPolicy":"untrusted","sandbox":"workspace-write"}}),
+            ]
+        );
+        let evs = p.on_line(r#"{"id":2,"result":{"thread":{"id":"thr_9"}}}"#);
+        assert_eq!(evs[0], Event::Session("thr_9".into()));
+        let Event::Send(l) = &evs[1] else {
+            panic!("no turn/start: {evs:?}")
+        };
+        assert_eq!(
+            parse(l),
+            json!({"id":3,"method":"turn/start","params":{"threadId":"thr_9","input":[{"type":"text","text":"again"}]}})
+        );
+    }
+
+    #[test]
+    fn thread_resume_error_is_fatal() {
+        let mut p = proto(None);
+        p.resume("thr_9", "x");
+        p.on_line(r#"{"id":1,"result":{}}"#);
+        assert_eq!(
+            p.on_line(r#"{"id":2,"error":{"code":-32600,"message":"no such thread"}}"#),
+            [Event::Fatal("thread/resume: no such thread".into())]
+        );
     }
 }

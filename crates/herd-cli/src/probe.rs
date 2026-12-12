@@ -119,7 +119,7 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
         )],
     );
     let mut cmd = Command::new(binary);
-    cmd.args(claude::argv(p.model.as_deref()))
+    cmd.args(claude::argv(p.model.as_deref(), None))
         .current_dir(&scratch.0)
         .env_clear()
         .envs(env)
@@ -161,6 +161,8 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
             |_| {},
             claude::DriveOptions {
                 follow_up_questions: false,
+                resume_session: None,
+                park: false,
             },
             None,
         ),
@@ -293,6 +295,8 @@ pub async fn probe_server(id: &ProfileId, p: &ProfileConfig, timeout: Duration) 
     });
     let opts = DriveOptions {
         follow_up_questions: false,
+        resume_session: None,
+        park: false,
     };
     let cwd = scratch.0.clone();
     let fut = async {

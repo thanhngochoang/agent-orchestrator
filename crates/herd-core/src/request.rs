@@ -105,6 +105,11 @@ pub const EXPIRED_MESSAGE: &str = "timed out waiting for the user";
 /// Decides an [`Ask`]. Implementations must fail closed (deny on internal error).
 pub trait Broker: Send + Sync + 'static {
     fn decide(&self, ask: Ask) -> impl Future<Output = Decision> + Send;
+    /// The CLI session id of the run, new or changed. Best effort: the default
+    /// does nothing, and a failure to record it must not stop the run.
+    fn record_session(&self, _id: &str) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

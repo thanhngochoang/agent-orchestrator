@@ -214,6 +214,11 @@ pub struct AcpProtocol {
     next_id: u64,
     init_id: Option<u64>,
     new_id: Option<u64>,
+    /// The session to reopen with `session/load` (resume).
+    resume_session: Option<String>,
+    /// The `session/load` request whose result is still due; `session/update`
+    /// notifications before it replay history and are ignored.
+    load_id: Option<u64>,
     /// The `session/prompt` of the current turn.
     prompt_id: Option<u64>,
     session_id: Option<String>,
@@ -248,6 +253,8 @@ impl AcpProtocol {
             next_id: 1,
             init_id: None,
             new_id: None,
+            resume_session: None,
+            load_id: None,
             prompt_id: None,
             session_id: None,
             first_prompt: None,
@@ -306,16 +313,41 @@ impl AcpProtocol {
             if let Some(e) = error {
                 return vec![Event::Fatal(format!("initialize: {}", error_message(e)))];
             }
-            let nid = self.id();
-            self.new_id = Some(nid);
             // A null server entry means no herd MCP server (the probe).
             let servers = if self.mcp_server.is_null() {
                 json!([])
             } else {
                 json!([self.mcp_server])
             };
+            let nid = self.id();
+            if let Some(session) = self.resume_session.clone() {
+                let can_load = v
+                    .get("result")
+                    .and_then(|r| r.get("agentCapabilities"))
+                    .and_then(|c| c.get("loadSession"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if !can_load {
+                    return vec![Event::Fatal("agent does not support session/load".into())];
+                }
+                self.load_id = Some(nid);
+                let params = json!({"sessionId": session, "cwd": self.cwd.to_string_lossy(), "mcpServers": servers});
+                return vec![Event::Send(request(nid, "session/load", params))];
+            }
+            self.new_id = Some(nid);
             let params = json!({"cwd": self.cwd.to_string_lossy(), "mcpServers": servers});
             return vec![Event::Send(request(nid, "session/new", params))];
+        }
+        if Some(id) == self.load_id {
+            self.load_id = None;
+            if let Some(e) = error {
+                return vec![Event::Fatal(format!("session/load: {}", error_message(e)))];
+            }
+            let sid = self.resume_session.clone().unwrap_or_default();
+            self.session_id = Some(sid.clone());
+            self.text.clear();
+            let prompt = self.first_prompt.take().unwrap_or_default();
+            return vec![Event::Session(sid), Event::Send(self.prompt_line(&prompt))];
         }
         if Some(id) == self.new_id {
             self.new_id = None;
@@ -327,7 +359,10 @@ impl AcpProtocol {
             };
             self.session_id = Some(sid.to_string());
             let prompt = self.first_prompt.take().unwrap_or_default();
-            return vec![Event::Send(self.prompt_line(&prompt))];
+            return vec![
+                Event::Session(sid.to_string()),
+                Event::Send(self.prompt_line(&prompt)),
+            ];
         }
         if Some(id) == self.prompt_id {
             self.prompt_id = None;
@@ -353,7 +388,8 @@ impl AcpProtocol {
     }
 
     fn on_notification(&mut self, method: &str, params: &Value) {
-        if method != "session/update" {
+        // While `session/load` is open the agent replays the old history.
+        if method != "session/update" || self.load_id.is_some() {
             return;
         }
         let Some(u) = params.get("update") else {
@@ -381,6 +417,12 @@ impl Protocol for AcpProtocol {
             "initialize",
             json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
         )]
+    }
+
+    /// `initialize`, then `session/load` of `session` in place of `session/new`.
+    fn resume(&mut self, session: &str, prompt: &str) -> Vec<String> {
+        self.resume_session = Some(session.to_string());
+        self.open(prompt)
     }
 
     fn on_line(&mut self, line: &str) -> Vec<Event> {
@@ -473,6 +515,7 @@ mod tests {
 
     fn sent(evs: Vec<Event>) -> Vec<Value> {
         evs.into_iter()
+            .filter(|e| !matches!(e, Event::Session(_)))
             .map(|e| match e {
                 Event::Send(l) => parse(&l),
                 other => panic!("not a send: {other:?}"),
@@ -950,5 +993,86 @@ mod tests {
             json!([{"name":"HERD_MCP_TOKEN","value":"<redacted>"}])
         );
         assert_eq!(p.redact("plain"), "plain");
+    }
+
+    const INIT_PLAIN: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#;
+
+    #[test]
+    fn session_new_reports_session() {
+        let mut p = proto();
+        p.open("x");
+        p.on_line(INIT_PLAIN);
+        let evs = p.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        assert_eq!(evs[0], Event::Session("s1".into()));
+        assert!(matches!(evs[1], Event::Send(_)));
+    }
+
+    #[test]
+    fn resume_sends_session_load() {
+        let mut p = proto();
+        let open = p.resume("s9", "again");
+        assert_eq!(parse(&open[0])["method"], "initialize");
+        let init = fixture("acp_initialize_result.json").remove(0).to_string();
+        let load = sent(p.on_line(&init));
+        assert_eq!(
+            load,
+            [
+                json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s9","cwd":"/work/wt","mcpServers":[server()]}})
+            ]
+        );
+        let evs = p.on_line(r#"{"jsonrpc":"2.0","id":2,"result":null}"#);
+        assert_eq!(evs[0], Event::Session("s9".into()));
+        let Event::Send(l) = &evs[1] else {
+            panic!("no prompt: {evs:?}")
+        };
+        let v = parse(l);
+        assert_eq!(v["method"], "session/prompt");
+        assert_eq!(v["params"]["sessionId"], "s9");
+        // The token stays redacted in the transcript.
+        assert!(!p.redact(&load[0].to_string()).contains(TOKEN));
+    }
+
+    #[test]
+    fn resume_without_load_session_is_fatal() {
+        let mut p = proto();
+        p.resume("s9", "x");
+        assert_eq!(
+            p.on_line(INIT_PLAIN),
+            [Event::Fatal("agent does not support session/load".into())]
+        );
+        let mut p = proto();
+        p.resume("s9", "x");
+        assert_eq!(
+            p.on_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":false}}}"#
+            ),
+            [Event::Fatal("agent does not support session/load".into())]
+        );
+        let mut p = proto();
+        p.resume("s9", "x");
+        p.on_line(&fixture("acp_initialize_result.json").remove(0).to_string());
+        assert_eq!(
+            p.on_line(
+                r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"unknown session"}}"#
+            ),
+            [Event::Fatal("session/load: unknown session".into())]
+        );
+    }
+
+    #[test]
+    fn replayed_updates_before_load_result_are_ignored() {
+        let mut p = proto();
+        p.resume("s9", "x");
+        p.on_line(&fixture("acp_initialize_result.json").remove(0).to_string());
+        let replay = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s9","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OLD"}}}}"#;
+        assert!(p.on_line(replay).is_empty());
+        p.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+        let new = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s9","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"NEW"}}}}"#;
+        assert!(p.on_line(new).is_empty());
+        let evs = p.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#);
+        let [Event::TurnEnded(t)] = evs.as_slice() else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(t.text.as_deref(), Some("NEW"));
     }
 }

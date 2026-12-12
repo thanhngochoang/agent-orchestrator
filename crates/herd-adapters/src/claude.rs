@@ -19,7 +19,8 @@ pub use crate::session::{DriveOptions, ends_with_question, note_text};
 pub const PROMPT_SUFFIX: &str = "\n\n---\nYou are running under herd. If you are missing information you need, ask the user with the AskUserQuestion tool instead of guessing. Only change files inside the current working directory.";
 
 /// Arguments after the binary.
-pub fn argv(model: Option<&str>) -> Vec<String> {
+/// With `resume`, `--resume <id>` continues that session.
+pub fn argv(model: Option<&str>, resume: Option<&str>) -> Vec<String> {
     let mut v: Vec<String> = [
         "-p",
         "--input-format",
@@ -43,6 +44,10 @@ pub fn argv(model: Option<&str>) -> Vec<String> {
     if let Some(m) = model {
         v.push("--model".into());
         v.push(m.into());
+    }
+    if let Some(id) = resume {
+        v.push("--resume".into());
+        v.push(id.into());
     }
     v
 }
@@ -255,17 +260,48 @@ pub struct ClaudeProtocol {
     inputs: HashMap<String, Value>,
     /// The last `result` seen, for [`drive`].
     last: Arc<std::sync::Mutex<Option<ResultMsg>>>,
+    /// The last session id reported.
+    session: Option<String>,
 }
 
 impl ClaudeProtocol {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// A `Session` event when `id` is new or changed.
+    fn session_event(&mut self, id: Option<String>) -> Vec<Event> {
+        match id {
+            Some(id) if self.session.as_deref() != Some(id.as_str()) => {
+                self.session = Some(id.clone());
+                vec![Event::Session(id)]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The `system`/`init` line carries the session id.
+    fn init_session(&mut self, line: &str) -> Vec<Event> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return vec![];
+        };
+        if str_field(&v, "type").as_deref() == Some("system")
+            && str_field(&v, "subtype").as_deref() == Some("init")
+        {
+            return self.session_event(str_field(&v, "session_id"));
+        }
+        vec![]
+    }
 }
 
 impl Protocol for ClaudeProtocol {
     fn open(&mut self, prompt: &str) -> Vec<String> {
         vec![initialize_line(), user_line(prompt)]
+    }
+
+    /// The session is chosen with `--resume` in argv.
+    fn resume(&mut self, _session: &str, prompt: &str) -> Vec<String> {
+        self.open(prompt)
     }
 
     /// Tool requests become asks; unusable control requests get an error
@@ -286,11 +322,12 @@ impl Protocol for ClaudeProtocol {
             }
             Inbound::Control { request_id, .. } => vec![Event::Send(error_line(&request_id))],
             Inbound::Result(r) => {
-                let t = turn_end(&r);
+                let mut evs = self.session_event(r.session_id.clone());
+                evs.push(Event::TurnEnded(turn_end(&r)));
                 *self.last.lock().expect("result lock") = Some(r);
-                vec![Event::TurnEnded(t)]
+                evs
             }
-            Inbound::Other => vec![],
+            Inbound::Other => self.init_session(line),
         }
     }
 
@@ -371,10 +408,10 @@ mod tests {
             "--settings",
             r#"{"sandbox":{"autoAllowBashIfSandboxed":false}}"#,
         ];
-        assert_eq!(argv(None), expect);
+        assert_eq!(argv(None, None), expect);
         let mut with = expect.map(String::from).to_vec();
         with.extend(["--model".into(), "opus".into()]);
-        assert_eq!(argv(Some("opus")), with);
+        assert_eq!(argv(Some("opus"), None), with);
     }
 
     #[test]
@@ -588,6 +625,8 @@ mod tests {
                     move |l| sent2.lock().unwrap().push(l.to_string()),
                     DriveOptions {
                         follow_up_questions: false,
+                        resume_session: None,
+                        park: false,
                     },
                     None,
                 )
@@ -643,6 +682,8 @@ mod tests {
             |_| {},
             DriveOptions {
                 follow_up_questions: false,
+                resume_session: None,
+                park: false,
             },
             None,
         )
@@ -686,6 +727,8 @@ mod tests {
                 |_| {},
                 DriveOptions {
                     follow_up_questions: false,
+                    resume_session: None,
+                    park: false,
                 },
                 None,
             ),
@@ -719,6 +762,8 @@ mod tests {
                 |_| {},
                 DriveOptions {
                     follow_up_questions: false,
+                    resume_session: None,
+                    park: false,
                 },
                 None,
             ),
@@ -749,6 +794,8 @@ mod tests {
             |_| {},
             DriveOptions {
                 follow_up_questions: false,
+                resume_session: None,
+                park: false,
             },
             None,
         )
@@ -799,6 +846,8 @@ mod tests {
 
     const FOLLOW: DriveOptions = DriveOptions {
         follow_up_questions: true,
+        resume_session: None,
+        park: false,
     };
 
     async fn notes_drive() -> (
@@ -980,6 +1029,8 @@ mod tests {
             |_| {},
             DriveOptions {
                 follow_up_questions: false,
+                resume_session: None,
+                park: false,
             },
             None,
         )
@@ -1059,6 +1110,8 @@ mod tests {
                 |_| {},
                 DriveOptions {
                     follow_up_questions: false,
+                    resume_session: None,
+                    park: false,
                 },
                 None,
             ),
@@ -1066,5 +1119,34 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(out, Outcome::Result(_)));
+    }
+
+    #[test]
+    fn argv_with_resume() {
+        let v = argv(None, Some("abc"));
+        assert_eq!(v[v.len() - 2..], ["--resume", "abc"]);
+        assert!(!argv(None, None).contains(&"--resume".to_string()));
+        let v = argv(Some("opus"), Some("abc"));
+        assert_eq!(v[v.len() - 2..], ["--resume", "abc"]);
+    }
+
+    #[test]
+    fn system_init_reports_session() {
+        let mut p = ClaudeProtocol::new();
+        let init = r#"{"type":"system","subtype":"init","session_id":"abc","cwd":"/x"}"#;
+        assert_eq!(p.on_line(init), [Event::Session("abc".into())]);
+        assert!(p.on_line(init).is_empty());
+        // A result with another id reports the change, before the turn end.
+        let r = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"def"}"#;
+        let evs = p.on_line(r);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0], Event::Session("def".into()));
+        assert!(matches!(evs[1], Event::TurnEnded(_)));
+        // The same id on a later result is not reported again.
+        let evs = p.on_line(r);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(evs[0], Event::TurnEnded(_)));
+        // resume = open.
+        assert_eq!(p.resume("abc", "go"), ClaudeProtocol::new().open("go"));
     }
 }

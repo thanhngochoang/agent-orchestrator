@@ -38,6 +38,8 @@ pub enum Event {
         ask: Ask,
     },
     TurnEnded(TurnEnd),
+    /// The CLI's session id, new or changed; recorded through [`Broker::record_session`].
+    Session(String),
     /// The protocol is broken (e.g. the handshake was refused).
     Fatal(String),
 }
@@ -46,6 +48,8 @@ pub enum Event {
 pub trait Protocol: Send + 'static {
     /// Lines written first, starting the first turn with `prompt`.
     fn open(&mut self, prompt: &str) -> Vec<String>;
+    /// Like [`Protocol::open`], but continues the CLI session `session`.
+    fn resume(&mut self, session: &str, prompt: &str) -> Vec<String>;
     fn on_line(&mut self, line: &str) -> Vec<Event>;
     fn answer(&mut self, key: &str, decision: &Decision) -> Vec<String>;
     /// Starts a new turn with `text`; only called between turns.
@@ -58,11 +62,16 @@ pub trait Protocol: Send + 'static {
     fn is_server(&self) -> bool;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DriveOptions {
     /// Turn a successful turn end that ends with a question into a `question`
     /// request, and continue the session with the answer.
     pub follow_up_questions: bool,
+    /// `Some(id)`: continue that CLI session ([`Protocol::resume`]) instead of
+    /// starting one ([`Protocol::open`]).
+    pub resume_session: Option<String>,
+    /// Park-and-resume mode (not acted on yet).
+    pub park: bool,
 }
 
 /// Longest question text (chars) sent to the user.
@@ -170,6 +179,10 @@ async fn handle<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'static>(
             });
             None
         }
+        Event::Session(id) => {
+            broker.record_session(&id).await;
+            None
+        }
         Event::TurnEnded(t) => Some(Stop::Turn(t)),
         Event::Fatal(m) => Some(Stop::Fatal(m)),
     }
@@ -236,7 +249,11 @@ pub async fn drive<P: Protocol, B: Broker, W: AsyncWrite + Unpin + Send + 'stati
         proto: Arc::new(std::sync::Mutex::new(proto)),
         on_sent: Arc::new(on_sent),
     };
-    if out.send(out.call(|p| p.open(prompt))).await.is_err() {
+    let first = match &opts.resume_session {
+        Some(id) => out.call(|p| p.resume(id, prompt)),
+        None => out.call(|p| p.open(prompt)),
+    };
+    if out.send(first).await.is_err() {
         return Outcome::EndOfOutput;
     }
 
@@ -362,9 +379,14 @@ mod tests {
         fn open(&mut self, prompt: &str) -> Vec<String> {
             vec!["hello".into(), format!("prompt {prompt}")]
         }
+        fn resume(&mut self, session: &str, prompt: &str) -> Vec<String> {
+            vec![format!("resume {session}"), format!("prompt {prompt}")]
+        }
         fn on_line(&mut self, line: &str) -> Vec<Event> {
             let v: Value = serde_json::from_str(line).unwrap();
-            let ev = if let Some(l) = v.get("send") {
+            let ev = if let Some(s) = v.get("session") {
+                Event::Session(s.as_str().unwrap().into())
+            } else if let Some(l) = v.get("send") {
                 Event::Send(l.as_str().unwrap().into())
             } else if let Some(k) = v.get("ask") {
                 Event::Ask {
@@ -407,15 +429,23 @@ mod tests {
         }
     }
 
-    struct AllowBroker;
+    #[derive(Default)]
+    struct AllowBroker {
+        sessions: std::sync::Mutex<Vec<String>>,
+    }
     impl Broker for AllowBroker {
         async fn decide(&self, _ask: Ask) -> Decision {
             Decision::Allow
+        }
+        async fn record_session(&self, id: &str) {
+            self.sessions.lock().unwrap().push(id.to_string());
         }
     }
 
     const NO_FOLLOW: DriveOptions = DriveOptions {
         follow_up_questions: false,
+        resume_session: None,
+        park: false,
     };
 
     type Sent = Arc<std::sync::Mutex<Vec<String>>>;
@@ -439,7 +469,7 @@ mod tests {
                 prompt,
                 rx,
                 w,
-                Arc::new(AllowBroker),
+                Arc::new(AllowBroker::default()),
                 move |l| sent2.lock().unwrap().push(l.to_string()),
                 NO_FOLLOW,
                 None,
@@ -530,6 +560,9 @@ mod tests {
             fn open(&mut self, _: &str) -> Vec<String> {
                 vec![]
             }
+            fn resume(&mut self, _: &str, _: &str) -> Vec<String> {
+                vec![]
+            }
             fn on_line(&mut self, _: &str) -> Vec<Event> {
                 vec![]
             }
@@ -560,5 +593,57 @@ mod tests {
         let sent = sent.lock().unwrap();
         assert!(sent.iter().all(|l| !l.contains("SECRET")), "{sent:?}");
         assert_eq!(*sent, ["hello", "prompt <redacted>", "x <redacted> y"]);
+    }
+
+    #[tokio::test]
+    async fn drive_records_session() {
+        let (tx, rx) = mpsc::channel(16);
+        let (w, _r) = tokio::io::duplex(1 << 16);
+        let broker = Arc::new(AllowBroker::default());
+        let b2 = broker.clone();
+        let h = tokio::spawn(async move {
+            drive(
+                FakeProtocol { server: false },
+                "p",
+                rx,
+                w,
+                b2,
+                |_| {},
+                NO_FOLLOW,
+                None,
+            )
+            .await
+        });
+        tx.send(json!({"session":"x"}).to_string()).await.unwrap();
+        tx.send(turn(true, "done")).await.unwrap();
+        h.await.unwrap();
+        assert_eq!(*broker.sessions.lock().unwrap(), ["x"]);
+    }
+
+    #[tokio::test]
+    async fn drive_resume_calls_resume() {
+        let (tx, rx) = mpsc::channel(16);
+        let (w, r) = tokio::io::duplex(1 << 16);
+        let h = tokio::spawn(async move {
+            drive(
+                FakeProtocol { server: false },
+                "p",
+                rx,
+                w,
+                Arc::new(AllowBroker::default()),
+                |_| {},
+                DriveOptions {
+                    resume_session: Some("x".into()),
+                    ..NO_FOLLOW
+                },
+                None,
+            )
+            .await
+        });
+        let mut rd = BufReader::new(r).lines();
+        assert_eq!(rd.next_line().await.unwrap().unwrap(), "resume x");
+        assert_eq!(rd.next_line().await.unwrap().unwrap(), "prompt p");
+        tx.send(turn(true, "done")).await.unwrap();
+        h.await.unwrap();
     }
 }

@@ -42,7 +42,7 @@ pub(crate) fn command(
     env: Vec<(String, String)>,
 ) -> Command {
     let (default_bin, args) = match profile.kind {
-        ProfileKind::Claude => ("claude", claude::argv(profile.model.as_deref())),
+        ProfileKind::Claude => ("claude", claude::argv(profile.model.as_deref(), None)),
         ProfileKind::Antigravity => ("agy", acp::argv(profile.home.as_deref())),
         ProfileKind::Codex | ProfileKind::Local => ("codex", codex::argv()),
         k => unreachable!("no command for kind {k:?}: checked by start_agent"),
@@ -208,6 +208,8 @@ fn spawn_protocol<P: Protocol>(
             },
             DriveOptions {
                 follow_up_questions: true,
+                resume_session: None,
+                park: false,
             },
             Some(notes),
         )

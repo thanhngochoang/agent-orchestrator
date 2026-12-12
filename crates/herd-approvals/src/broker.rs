@@ -173,4 +173,11 @@ impl Broker for StoreBroker {
     async fn decide(&self, ask: Ask) -> Decision {
         self.decide_or_cancel(ask, std::future::pending()).await
     }
+
+    /// Fail-open: a write error is noted, never fatal.
+    async fn record_session(&self, id: &str) {
+        if let Err(e) = self.store.set_session_id(&self.run, id).await {
+            (self.note)(&format!("could not record session id: {e}"));
+        }
+    }
 }

@@ -225,3 +225,15 @@ async fn store_error_fails_closed() {
         .unwrap();
     assert!(pending.is_empty(), "orphaned pending request: {pending:?}");
 }
+
+#[tokio::test]
+async fn store_broker_records_session() {
+    let f = fixture().await;
+    let b = f.broker(Duration::from_secs(5));
+    b.record_session("sess-1").await;
+    let rec = f.store.get_run(&f.run).await.unwrap().unwrap();
+    assert_eq!(rec.session_id.as_deref(), Some("sess-1"));
+    b.record_session("sess-2").await;
+    let rec = f.store.get_run(&f.run).await.unwrap().unwrap();
+    assert_eq!(rec.session_id.as_deref(), Some("sess-2"));
+}

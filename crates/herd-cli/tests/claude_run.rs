@@ -53,7 +53,7 @@ async fn argv_and_env_are_isolated() {
 
     let argv = std::fs::read_to_string(env.claude_dir("c").join("argv.txt")).unwrap();
     let argv: Vec<&str> = argv.lines().collect();
-    assert_eq!(argv, claude::argv(None));
+    assert_eq!(argv, claude::argv(None, None));
 
     let got = env.claude_received("c");
     assert_eq!(got.len(), 2, "{got:?}");
