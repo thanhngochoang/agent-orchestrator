@@ -2,7 +2,7 @@
 
 > Orchestrator viết bằng Rust, cho nhiều AI coding agent cùng làm việc trên **một repo** — mỗi agent đăng nhập bằng **CLI chính chủ** của nó: **Claude Code**, **Codex**, **Antigravity CLI**, và **local model** (qua một CLI agent có sẵn trỏ vào Ollama, llama.cpp, vLLM, LM Studio).
 
-**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`) M3 (adapter `antigravity` / `codex` / `local` trên một driver chung, `herd __mcp` cho `ask_user`, `herd reassign`) lõi M4 (bốn `merge.strategy`, huỷ / sửa task đang chờ, `plan amend`, kiểm tra CLI khi bắt đầu run, tách `home` cho nhiều profile agy) và M5 (`herd tui` xem trạng thái + hộp duyệt, timeout cho mọi lệnh git / gh của herd, sửa lỗi nhỏ của `merge` / `pr` / `plan amend`); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
+**Trạng thái:** đã có M0 (nền), M1 (một agent `claude` mỗi task: hộp duyệt, verify, `compare` / `diff` / `pick` / `merge`) M2 (plan do planner soạn, phụ thuộc giữa task, hàng đợi, câu hỏi cuối lượt, `answer --all`) M3 (adapter `antigravity` / `codex` / `local` trên một driver chung, `herd __mcp` cho `ask_user`, `herd reassign`) lõi M4 (bốn `merge.strategy`, huỷ / sửa task đang chờ, `plan amend`, kiểm tra CLI khi bắt đầu run, tách `home` cho nhiều profile agy) M5 (`herd tui` xem trạng thái + hộp duyệt, timeout cho mọi lệnh git / gh của herd, sửa lỗi nhỏ của `merge` / `pr` / `plan amend`) và M6 (`herd resume` chạy lại run mất supervisor trong cùng phiên CLI, park-and-resume với `blocking_approval = false`, sửa các tồn đọng của M5); xem [Roadmap](#roadmap). Thiết kế chi tiết đã duyệt: [`docs/superpowers/specs/2026-12-11-herd-redesign-design.md`](docs/superpowers/specs/2026-12-11-herd-redesign-design.md) — với phần còn lại tài liệu thiết kế là chuẩn. **Ngoại lệ (M2):** các quyết định M2 ghi trong README / `CLAUDE.md` (resume cùng process thay cho `--resume`, ghi chú chỉ gửi giữa các lượt, `scope` rỗng = cả repo, `verify` của plan cộng thêm vào `[verify].commands`) khác tài liệu thiết kế; README / `CLAUDE.md` là bản hiện hành, tài liệu thiết kế đang cũ hơn — hãy báo chỗ lệch, đừng tự chọn.
 
 ### Ý tưởng
 
@@ -138,6 +138,7 @@ Nhãn loại request: `COMMAND`, `FILE`, `PERMISSION`, `QUESTION`, `NOTICE`. Vă
 
 - **Tự duyệt:** sửa file trong worktree của run, **trừ** mọi đường dẫn có thành phần `.git` hoặc `.claude` (so không phân biệt hoa thường, cả đường dẫn gốc lẫn sau khi resolve symlink) — những file đó luôn hỏi bạn; lệnh khớp `auto_approve` (argv-prefix, không bao giờ khi lệnh chứa `;` `&&` `||` `|` `` ` `` `$(` `>` `<`, không bao giờ khi gọi `herd`). Quy tắc đường dẫn chỉ áp cho **yêu cầu sửa file**; code chạy bởi một lệnh đã được duyệt (hoặc khớp `auto_approve`) có thể ghi bất kỳ đâu nó có quyền.
 - **Hết hạn:** request chờ quá `approval_timeout` (mặc định 30 phút) → tự từ chối.
+- **`blocking_approval` (M6):** mặc định `true`: agent đứng chờ tại chỗ tới khi bạn trả lời (Claude không bao giờ timeout; agy đã kiểm ≥ 15 phút). Với CLI hết hạn chờ sớm hơn `approval_timeout`, đặt `blocking_approval = false` cho profile đó (park-and-resume): mỗi request cần người dùng được trả lời **ngay** bằng một từ chối kèm lời dặn "end your turn now" (`PARK_MESSAGE`), herd quyết định request ở nền, và lượt sau bắt đầu bằng một tin `herd: decisions on your earlier requests:` kèm quyết định từng request. Request được duyệt thành **quyền dùng một lần**, khớp khi `kind` VÀ `detail` giống hệt; quyền chưa dùng còn hiệu lực tới hết run. Với codex / local, `detail` của request có item id riêng cho mỗi lời gọi nên quyền không bao giờ khớp: request lặp lại bị park tiếp (an toàn, nhưng park ít giúp ích ở codex / local). **Chưa kiểm với CLI thật** việc CLI có kết thúc lượt khi nhận `PARK_MESSAGE` hay không. `herd profile check` luôn chạy ở chế độ blocking. `blocking_approval = false` với profile `exec` là lỗi cấu hình.
 - **Câu trả lời** chỉ gửi cho agent đã hỏi; `herd answer <id> "..." --all` gửi thêm, như một ghi chú (kèm câu hỏi và câu trả lời), cho mọi run chưa kết thúc (`Starting`, `Running`, `Waiting`) của cùng plan, trừ run đã hỏi. Request không thuộc plan nào → lỗi trước khi quyết định gì (request vẫn `pending`). Run không nhận được ghi chú (ví dụ `exec`) được đếm riêng: `noted for N run(s); skipped M run(s) that cannot receive notes`. Ghi chú chỉ được giao **giữa các lượt**: đến giữa lượt thì được giữ lại, gộp thành một message `user` và gửi khi lượt hiện tại kết thúc (agent làm thêm một lượt để xử lý nó); nếu run `claude` đang chờ trả lời câu hỏi cuối lượt thì gửi ngay; run agy / codex / `local` (CLI dạng server, mỗi lúc chỉ một lượt) thì giữ lại và gửi **cùng** câu trả lời trong một message (câu trả lời, dòng trống, rồi các ghi chú); nếu câu hỏi bị từ chối / hết hạn thì run kết thúc và ghi chú đang giữ bị bỏ.
 - Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). **Câu hỏi cuối lượt (M2, `claude`):** nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool (dòng không rỗng cuối cùng của kết quả, sau khi bỏ khoảng trắng và các ký tự `*` `_` `"` `` ` `` `)` ở cuối, kết thúc bằng `?` hoặc `？`), herd tạo request `question` (đoạn cuối, tối đa 2000 ký tự), run vào `Waiting`, và `herd answer` gửi câu trả lời như message `user` kế tiếp **trong cùng process** (không dùng `--resume`). Mỗi lúc chỉ một câu hỏi như vậy đang chờ. Bạn `deny` hoặc request hết hạn → run kết thúc với kết quả cuối cùng, không treo. `herd profile check` không bao giờ chờ cơ chế này.
 
@@ -225,6 +226,7 @@ kind           = "claude"
 config_dir     = "/Users/you/.herd/profiles/claude-max"   # đường dẫn tuyệt đối, không mở rộng ~; `herd profile add` tự điền
 max_concurrent = 2
 auto_approve   = ["cargo test", "cargo build", "git diff", "git status"]
+# blocking_approval = true     # mặc định; false = park-and-resume (xem "Hộp duyệt"); không dùng cho kind "exec"
 
 [profiles.codex-plus]
 kind           = "codex"
@@ -275,6 +277,9 @@ herd approve 31 | herd deny 32 "lý do" | herd answer 33 "..."   # answer --all:
 
 # Làm tiếp bằng agent khác (người dùng gọi, không xếp hàng)
 herd reassign task-12 --to codex-plus [--from claude-max]
+
+# Chạy lại run mất supervisor, cùng worktree và phiên CLI
+herd resume task-12 [--agent claude-max]
 
 # Theo dõi
 herd status
@@ -352,6 +357,18 @@ Mỗi cột `#n` là một lệnh trong `[verify].commands` (chú thích ở dư
 
 Run mới **chạy ngay** theo luật hàng đợi trong một transaction, hoặc bị từ chối với `cannot start now: …; try again later` — không bao giờ xếp hàng. Prompt = prompt gốc + diff của lần thử trước (tối đa 100 KiB, giữ phần đầu) + các dòng stdout cuối của transcript (tối đa 8 KiB, giữ phần cuối). Lệnh xoá trạng thái pick / conflict của task. `herd status` gợi ý đúng lệnh này cho run hết quota. `reassign` được xét **riêng**, không theo thứ tự FIFO: nó có thể chiếm một chỗ (`max_parallel`) trước các task đang xếp hàng từ trước, vì đây là lệnh tường minh của người dùng.
 
+### `herd resume`
+
+`herd resume <task> [--agent <profile>]` chạy lại một run bị mất supervisor (`supervisor-lost`: supervisor chết, ví dụ `kill -9` hoặc máy khởi động lại) **trong cùng worktree và cùng phiên CLI**: agent nhớ ngữ cảnh và nhận một lượt đầu "herd: your previous session was interrupted …" (`RESUME_PROMPT`). Chỉ người dùng gọi được (từ chối bên trong run của agent); herd không bao giờ tự resume. `herd status` gợi ý đúng lệnh cho run đủ điều kiện. Điều kiện:
+
+- Task `work` đang `Running` / `Ready`; run là `supervisor-lost` (nhiều run như vậy thì phải có `--agent`).
+- Run đã có mã phiên CLI (`session_id`, lưu khi CLI báo phiên) và profile không phải `exec`.
+- Worktree của run còn.
+- Process group của agent cũ (cùng lần boot) đã hết: nếu còn, `the agent of {run} is still running (process group {pg}); try again later` — herd không bao giờ gửi tín hiệu cho nó.
+- Chạy **ngay** theo luật hàng đợi trong một transaction, hoặc `cannot start now: …; try again later` — không xếp hàng.
+
+Các trường hợp còn lại (không có mã phiên, `exec`, mất worktree, phiên hết hạn) dùng `herd reassign`. Chi tiết: run giữ nguyên id, `resumes` đếm số lần khởi động lại, heartbeat đặt mới và `boot_id` xoá để run không bị reap lại trước khi supervisor mới đăng ký; transcript được ghi nối tiếp, đánh dấu bằng một dòng `stream:"herd"`. Run agy resume nhận token MCP và tên server mới. Phiên không tồn tại / đã hết hạn làm run resume thất bại trong một lượt (phân loại `unknown`): dùng `herd reassign`. **Chưa kiểm với CLI thật:** `claude --resume` ở chế độ SDK stream-json, `thread/resume` của codex, `session/load` của agy — xem `docs/m6/probes/resume.md`.
+
 ## Hết quota & lỗi
 
 - Adapter phân loại lỗi qua `classify_failure`: `QuotaExhausted{retry_after}`, `AuthExpired`, `ContextOverflow`, `ToolError`, `TaskFailed`, `Unknown`.
@@ -405,11 +422,12 @@ herd/
 │   │   (MCP server ask_user = herd-cli/src/mcp.rs; reassign = herd-cli/src/reassign.rs)
 │   ├── herd-verify/           # chạy verify commands, thu kết quả
 │   ├── herd-store/            # SQLite: plans, tasks, runs, requests; transcript JSONL
-│   └── herd-cli/              # clap CLI, supervisor (herd __supervise); ratatui TUI (`herd tui`)
+│   └── herd-cli/              # clap CLI, supervisor (herd __supervise); ratatui TUI (`herd tui`); resume.rs (herd resume)
 └── docs/
     ├── PLAN.md                # kết quả khảo sát M-1
     ├── m1/                    # fixture + script thử của M-1
     ├── m3/                    # fixture (codex, _verified: false) + probe của M3
+    ├── m6/probes/resume.md    # các bước nghiệm thu tay resume / park
     └── superpowers/specs/     # tài liệu thiết kế
 ```
 
@@ -455,7 +473,12 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [x] `herd tui`: xem task / run / request, log, diff, duyệt / từ chối / trả lời (`answer --all`) trong hộp duyệt
 - [x] `[git] timeout` cho mọi lệnh git / gh; sửa lỗi nhỏ của M4 (giữ nhánh theo lý do, ghi nhận PR đã mở, ghi chú PR còn mở, `plan amend` chỉ động tới task của plan, không lồng `config_dir` / `home`)
 - [ ] Nghiệm thu thủ công `herd tui` với run thật — xem `docs/PLAN.md`
-- [ ] Sandbox Linux, daemon nếu cần realtime, park-and-resume (`blocking_approval = false`), resume phiên sau khi supervisor chết
+**M6 — resume và park-and-resume**
+- [x] `herd resume <task> [--agent]`: chạy lại run `supervisor-lost` trong cùng worktree và phiên CLI (migration `0007_m6.sql`: `session_id`, `resumes`)
+- [x] `blocking_approval = false`: park-and-resume, quyền dùng một lần
+- [x] Tồn đọng M5: lời nhắc `index.lock` có sẵn từ trước, ECHILD không `killpg`, cảnh báo khi `gh pr list` lỗi, ghi chú PR của `reassign` kể cả khi không khởi động được, lỗi CLI được làm sạch, TUI (cuộn log neo từ đáy, độ rộng hiển thị của thanh, đọc đuôi transcript 256 KiB cuối, request mồ côi hiện `?`)
+- [ ] Nghiệm thu thủ công resume / park với CLI thật — xem `docs/m6/probes/resume.md` và `docs/PLAN.md`
+- [ ] Sandbox Linux, daemon nếu cần realtime
 
 ## Non-goals
 
