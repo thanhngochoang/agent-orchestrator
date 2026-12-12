@@ -72,7 +72,7 @@ Tham khảo khi build: executor của Vibe Kanban (parse output Claude Code / Co
 | `antigravity` | `agy acp` (Agent Client Protocol qua stdio), cwd = worktree | `session/request_permission` → hộp duyệt; câu hỏi qua tool `ask_user` của `herd __mcp` — **đã chạy thật ở M-1**; adapter M3 chờ nghiệm thu lại | nhiều profile được nếu mỗi profile có `home` (`--app-data-dir` / `--gemini-dir`; **chưa kiểm chứng với CLI thật**) |
 | `local` | Adapter `codex` với provider local: `ollama` / `lmstudio` có sẵn, hoặc provider tự khai báo (`base_url`) cho vLLM / llama.cpp | Như `codex` — theo tài liệu, chờ nghiệm thu | Như `codex` |
 
-> Flag CLI thay đổi theo phiên bản. `herd profile check` chạy `--version` và `--help` của binary và tìm các flag / lệnh con mà loại profile cần; thiếu → cột trạng thái ghi `unsupported` (và không chạy lượt thử deny). Lúc khởi động một run thì **chưa** kiểm tra điều này (dự kiến, chưa làm).
+> Flag CLI thay đổi theo phiên bản. `herd profile check` chạy `--version` và `--help` của binary và tìm các flag / lệnh con mà loại profile cần; thiếu → cột trạng thái ghi `unsupported` (và không chạy lượt thử deny). Khi khởi động một run (M4), herd cũng kiểm tra phần tĩnh này **trước khi tạo worktree**: không đạt → run `Failed(profile-unavailable)` và profile thành `unavailable` (không dùng được) — chỉ khi trạng thái trước đó là dùng được (ok / hết cooldown) hoặc đã `unavailable`; `needs-login`, `unsafe-auto-approve` và cooldown đang chạy được giữ nguyên. `herd profile check` đưa profile về `ok` khi kiểm tra đạt lại.
 
 ### Ghi chú Codex và local
 
