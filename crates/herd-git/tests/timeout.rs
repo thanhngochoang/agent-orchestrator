@@ -138,12 +138,8 @@ fn timeout_names_stale_index_lock() {
 fn lock_present_before_is_not_blamed() {
     set_command_timeout(Duration::from_secs(1));
     let (d, wt) = diverged();
-    git(d.path(), &["config", "filter.slow.clean", "sleep 30"]);
-    std::fs::create_dir_all(d.path().join(".git/info")).unwrap();
-    std::fs::write(d.path().join(".git/info/attributes"), "*.txt filter=slow\n").unwrap();
-    std::fs::write(wt.path.join("new.txt"), "x\n").unwrap();
-    // Someone else's lock: `git add` fails at once on it, so use a command
-    // that hangs without needing the lock instead.
+    // Someone else's lock is already there; the rebase then hangs in signing
+    // (which does not need the lock), so the lock is not the killed git's.
     let lock = wt.git_dir.join("index.lock");
     std::fs::write(&lock, "").unwrap();
     let gpg = d.path().join("gpg.sh");

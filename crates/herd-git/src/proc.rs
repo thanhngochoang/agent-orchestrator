@@ -89,6 +89,14 @@ fn poll_child(pid: libc::pid_t) -> std::io::Result<Wait> {
 /// SIGKILLs the child's whole process group (stopped members die too), then
 /// reaps the child. The child is not reaped yet, so its pid (= the group id)
 /// cannot have been reused.
+fn kill_group(pgid: libc::pid_t) {
+    // SAFETY: the child led its own group (process_group(0)) and was not
+    // reaped before this call, so the pgid is still ours.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
 fn kill_and_reap(pid: libc::pid_t) {
     let mut status = 0;
     // A child someone else already reaped (ECHILD) no longer holds its pgid:
@@ -97,6 +105,9 @@ fn kill_and_reap(pid: libc::pid_t) {
         // SAFETY: `status` is a valid out pointer; WNOHANG does not block.
         let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         if r == pid {
+            // Reaped just now (it had exited): its group may still have live
+            // members, and the pgid cannot be reused while they exist.
+            kill_group(pid);
             return;
         }
         if r == -1 {
@@ -110,10 +121,7 @@ fn kill_and_reap(pid: libc::pid_t) {
         }
         break;
     }
-    // SAFETY: the child leads its own group (process_group(0)) and is unreaped.
-    unsafe {
-        libc::killpg(pid, libc::SIGKILL);
-    }
+    kill_group(pid);
     loop {
         // SAFETY: as above; blocking wait for our own child.
         let r = unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -291,5 +299,37 @@ mod tests {
         unsafe { libc::kill(sleeper, libc::SIGKILL) };
         std::mem::forget(child); // already reaped by hand above
         assert!(alive, "kill_and_reap signalled the group of a reaped child");
+    }
+
+    #[test]
+    fn exited_leader_still_gets_its_group_killed() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let sleeper: libc::pid_t = line.trim().parse().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200)); // leader exits
+        kill_and_reap(pid);
+        std::mem::forget(child); // reaped by kill_and_reap
+        let mut dead = false;
+        for _ in 0..40 {
+            // SAFETY: signal 0 only checks existence.
+            if unsafe { libc::kill(sleeper, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !dead {
+            unsafe { libc::kill(sleeper, libc::SIGKILL) };
+        }
+        assert!(dead, "group member survived kill_and_reap");
     }
 }
