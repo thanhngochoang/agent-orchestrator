@@ -50,12 +50,17 @@ pub struct App {
     pub pane: Pane,
     pub detail: Detail,
     pub detail_lines: Vec<String>,
-    /// First visible (wrapped) line of the detail pane; `None` = the bottom
-    /// (a log follows new lines while it stays there).
+    /// Scroll position of the detail pane. For a log: wrapped lines above the
+    /// bottom (`None`/`Some(0)` = the bottom, which follows new lines), so a
+    /// sliding tail window does not move what is shown. Otherwise: the first
+    /// visible (wrapped) line, `None` = the bottom.
     pub detail_scroll: Option<usize>,
     /// `(last top line, page height)` of the detail pane, written by the
     /// renderer so page keys know how far they can go.
     pub detail_view: Cell<(usize, usize)>,
+    /// Text width of the detail pane, written by the renderer (to count the
+    /// wrapped rows of lines that arrive while scrolled up).
+    pub detail_width: Cell<usize>,
     pub input: Input,
     pub status: String,
     task_sel: usize,
@@ -80,6 +85,7 @@ impl App {
             detail_lines: Vec::new(),
             detail_scroll: None,
             detail_view: Cell::new((0, 0)),
+            detail_width: Cell::new(0),
             input: Input::None,
             status: String::new(),
             task_sel: 0,
@@ -172,9 +178,45 @@ impl App {
         self.detail_lines = lines;
     }
 
+    /// Replaces the lines of the open log with a newer tail. While scrolled
+    /// up the position follows the content: the rows that arrived at the
+    /// bottom are added to the distance from the bottom, so what is shown
+    /// stays put even when the tail window slides.
+    pub fn update_log_lines(&mut self, new: Vec<String>) {
+        if let Some(up) = self.detail_scroll.filter(|u| *u > 0) {
+            let old = &self.detail_lines;
+            // Smallest k with old[k..] == new[..old.len() - k]: k lines left
+            // at the top, so the last new.len() - (old.len() - k) are fresh.
+            let k = (0..=old.len())
+                .find(|&k| {
+                    let keep = old.len() - k;
+                    keep <= new.len() && old[k..] == new[..keep]
+                })
+                .unwrap_or(old.len());
+            let fresh = &new[(old.len() - k).min(new.len())..];
+            let width = self.detail_width.get();
+            let rows: usize = fresh
+                .iter()
+                .map(|l| super::view::wrapped_rows(l, width))
+                .sum();
+            self.detail_scroll = Some(up + rows);
+        }
+        self.detail_lines = new;
+    }
+
     fn scroll_detail(&mut self, code: KeyCode) {
         let (max_top, page) = self.detail_view.get();
         let page = page.max(1);
+        if matches!(self.detail, Detail::Log(_)) {
+            let up = self.detail_scroll.unwrap_or(0).min(max_top);
+            self.detail_scroll = match code {
+                KeyCode::PageUp => Some((up + page).min(max_top)),
+                KeyCode::PageDown if up > page => Some(up - page),
+                KeyCode::Home => Some(max_top),
+                _ => None,
+            };
+            return;
+        }
         let top = self.detail_scroll.unwrap_or(max_top).min(max_top);
         self.detail_scroll = match code {
             KeyCode::PageUp => Some(top.saturating_sub(page)),
@@ -506,11 +548,11 @@ mod tests {
         assert_eq!(a.detail_scroll, None);
         a.detail_view.set((40, 10));
         a.on_key(key(KeyCode::PageUp));
-        assert_eq!(a.detail_scroll, Some(30));
+        assert_eq!(a.detail_scroll, Some(10), "lines above the bottom");
         a.on_key(key(KeyCode::Home));
-        assert_eq!(a.detail_scroll, Some(0));
+        assert_eq!(a.detail_scroll, Some(40));
         a.on_key(key(KeyCode::PageDown));
-        assert_eq!(a.detail_scroll, Some(10));
+        assert_eq!(a.detail_scroll, Some(30));
         a.on_key(key(KeyCode::End));
         assert_eq!(a.detail_scroll, None);
         a.on_key(key(KeyCode::PageUp));

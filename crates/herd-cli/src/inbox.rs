@@ -166,6 +166,15 @@ pub async fn answer_all(
 pub(crate) use herd_core::text::sanitise;
 
 pub fn format_request(r: &RequestRecord, task: &TaskId, profile: &ProfileId) -> String {
+    format_request_with(r, &task.to_string(), &profile.to_string())
+}
+
+/// Like `format_request` for a request whose run no longer exists.
+pub fn format_request_orphan(r: &RequestRecord) -> String {
+    format_request_with(r, "?", "?")
+}
+
+fn format_request_with(r: &RequestRecord, task: &str, profile: &str) -> String {
     let flat = sanitise(&r.summary);
     let mut summary: String = flat.chars().take(SUMMARY_MAX).collect();
     if flat.chars().count() > SUMMARY_MAX {

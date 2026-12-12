@@ -2,16 +2,19 @@
 //! requests, plus transcript and diff readers. Nothing here writes state or reaps.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use anyhow::{Context, Result};
 use herd_core::ids::RunId;
 use herd_core::request::{RequestKind, RequestState};
 use herd_store::Store;
 
-use crate::inbox::{format_request, sanitise};
+use crate::inbox::{format_request, format_request_orphan, sanitise};
 use crate::paths::HerdPaths;
 use crate::task::{StatusView, status_view};
+
+/// How much of the end of a transcript the TUI reads.
+const TAIL_WINDOW: u64 = 256 * 1024;
 
 pub struct RequestLine {
     pub id: i64,
@@ -32,12 +35,14 @@ impl Snapshot {
         let view = status_view(paths, store).await?;
         let mut requests = Vec::new();
         for r in store.list_requests(Some(RequestState::Pending), 0).await? {
-            let Some(run) = store.get_run(&r.run).await? else {
-                continue;
+            // A request whose run is gone is still pending work for the user.
+            let line = match store.get_run(&r.run).await? {
+                Some(run) => format_request(&r, &run.task, &run.profile),
+                None => format_request_orphan(&r),
             };
             requests.push(RequestLine {
                 id: r.id,
-                line: format_request(&r, &run.task, &run.profile),
+                line,
                 run: r.run,
                 kind: r.kind,
             });
@@ -75,13 +80,29 @@ pub fn expand_tabs(s: &str) -> String {
 /// (sanitised); empty when there is no transcript yet.
 pub fn transcript_tail(paths: &HerdPaths, run: &RunId, max_lines: usize) -> Result<Vec<String>> {
     let path = paths.runs.join(run.as_str()).join("transcript.jsonl");
-    let file = match std::fs::File::open(&path) {
+    let mut file = match std::fs::File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
+    // Only the last TAIL_WINDOW bytes: seek from the end and drop the first
+    // line when it is cut.
+    let len = file
+        .metadata()
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .len();
+    let start = len.saturating_sub(TAIL_WINDOW);
+    file.seek(SeekFrom::Start(start))
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    if start > 0 {
+        let mut cut = Vec::new();
+        reader
+            .read_until(b'\n', &mut cut)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+    }
     let mut tail: VecDeque<String> = VecDeque::new();
-    for raw in BufReader::new(file).split(b'\n') {
+    for raw in reader.split(b'\n') {
         let raw = raw.with_context(|| format!("cannot read {}", path.display()))?;
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
             continue; // partial or foreign line

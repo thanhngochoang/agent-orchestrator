@@ -26,6 +26,7 @@ serde_json.workspace = true
 libc.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "io-std", "time", "sync"] }
 ratatui = "0.30.2"
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 assert_cmd.workspace = true

@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 use super::app::{App, Detail, Input, Pane};
 use crate::inbox::sanitise;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const HELP: &str = "Tab pane  j/k move  l log  d diff  Enter open  PgUp/PgDn scroll  y approve  n deny  a answer  A answer all  r refresh  Esc close  q quit";
 
@@ -33,6 +34,16 @@ fn wrap_into(s: &str, width: usize, out: &mut Vec<String>) {
     out.push(cur);
 }
 
+/// Rows `s` takes in the detail pane at `width` (one when unwrapped).
+pub(super) fn wrapped_rows(s: &str, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let mut v = Vec::new();
+    wrap_into(&sanitise(s), width, &mut v);
+    v.len()
+}
+
 /// The detail pane: sanitised, wrapped for a log or request (a diff keeps
 /// its columns), scrolled to `app.detail_scroll` (`None` = bottom). Records
 /// the page size for the page keys.
@@ -45,6 +56,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     };
     let width = usize::from(area.width.saturating_sub(2));
     let height = usize::from(area.height.saturating_sub(2));
+    app.detail_width.set(width);
     let wrap = matches!(app.detail, Detail::Log(_) | Detail::Request(_)) && width > 0;
     let mut lines = Vec::new();
     for l in &app.detail_lines {
@@ -57,7 +69,10 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     }
     let max_top = lines.len().saturating_sub(height);
     app.detail_view.set((max_top, height));
-    let top = app.detail_scroll.unwrap_or(max_top).min(max_top);
+    let top = match app.detail {
+        Detail::Log(_) => max_top - app.detail_scroll.unwrap_or(0).min(max_top),
+        _ => app.detail_scroll.unwrap_or(max_top).min(max_top),
+    };
     let shown: Vec<Line> = lines
         .into_iter()
         .skip(top)
@@ -227,13 +242,27 @@ pub fn render(frame: &mut Frame, app: &App) {
             Some(r) => sanitise(&r.line),
             None => "(no longer pending)".to_string(),
         };
-        let room = (bottom.width as usize).saturating_sub(bar.chars().count() + 3);
-        if room > 0 {
-            bar.push_str("  ");
-            bar.extend(target.chars().take(room));
-        }
+        bar = fit_bar(&bar, &target, usize::from(bottom.width));
     }
     frame.render_widget(Paragraph::new(bar), bottom);
+}
+
+/// `bar` followed by as much of `target` as fits in `width` display cells.
+fn fit_bar(bar: &str, target: &str, width: usize) -> String {
+    let mut room = width.saturating_sub(bar.width() + 3);
+    let mut out = bar.to_string();
+    if room > 0 {
+        out.push_str("  ");
+        for c in target.chars() {
+            let cw = c.width().unwrap_or(0);
+            if cw > room {
+                break;
+            }
+            room -= cw;
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn v_requests(app: &App) -> Vec<Vec<String>> {
@@ -383,12 +412,40 @@ mod tests {
         assert!(s.contains("L180"), "{s}");
         a.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         assert!(draw(&a, 100, 40).contains("L001"));
-        // A refresh while scrolled up keeps the position.
-        a.detail_lines.push("L201".into());
-        assert!(draw(&a, 100, 40).contains("L001"));
         a.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         a.detail_lines.push("L202".into());
         assert!(draw(&a, 100, 40).contains("L202"), "End follows again");
+    }
+
+    #[test]
+    fn scrolled_log_does_not_drift() {
+        let mut a = app_with_title("hello");
+        let lines: Vec<String> = (1..=200).map(|i| format!("L{i:03}")).collect();
+        a.open_detail(Detail::Log(RunId::parse("task-3-claude").unwrap()), lines);
+        draw(&a, 100, 40); // records the page size
+        for _ in 0..5 {
+            a.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+            draw(&a, 100, 40);
+        }
+        let before = detail_text(&a, 100, 40);
+        // The tail window slides: three lines leave at the top, three arrive.
+        let mut newer = a.detail_lines.clone();
+        newer.drain(..3);
+        newer.extend((201..=203).map(|i| format!("L{i}")));
+        a.update_log_lines(newer);
+        assert_eq!(detail_text(&a, 100, 40), before, "new lines moved the view");
+        a.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert!(draw(&a, 100, 40).contains("L203"));
+    }
+
+    #[test]
+    fn bar_width_counts_display_width() {
+        use unicode_width::UnicodeWidthStr;
+        let out = super::fit_bar("approve #7?", &"世界".repeat(40), 30);
+        assert!(out.width() <= 30, "{out} is {} cells", out.width());
+        assert!(out.contains('世'), "{out}");
+        // A bar already wider than the room gets no target.
+        assert_eq!(super::fit_bar("approve #7?", "世界", 5), "approve #7?");
     }
 
     #[test]

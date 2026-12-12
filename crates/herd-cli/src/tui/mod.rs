@@ -240,7 +240,7 @@ fn refresh_detail(app: &mut App, paths: &HerdPaths) {
     if let Detail::Log(run) = app.detail.clone()
         && let Ok(lines) = transcript_tail(paths, &run, LOG_LINES)
     {
-        app.detail_lines = lines;
+        app.update_log_lines(lines);
     }
 }
 
