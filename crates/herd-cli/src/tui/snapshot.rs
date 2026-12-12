@@ -46,6 +46,31 @@ impl Snapshot {
     }
 }
 
+/// Replaces each tab with spaces up to the next multiple of 8 columns
+/// (`sanitise` would turn a tab into U+FFFD).
+pub fn expand_tabs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0usize;
+    for c in s.chars() {
+        match c {
+            '\t' => {
+                let n = 8 - col % 8;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
+            }
+            '\n' => {
+                out.push(c);
+                col = 0;
+            }
+            c => {
+                out.push(c);
+                col += 1;
+            }
+        }
+    }
+    out
+}
+
 /// The last `max_lines` lines of the run's transcript as `"{stream}: {line}"`
 /// (sanitised); empty when there is no transcript yet.
 pub fn transcript_tail(paths: &HerdPaths, run: &RunId, max_lines: usize) -> Result<Vec<String>> {
@@ -69,7 +94,7 @@ pub fn transcript_tail(paths: &HerdPaths, run: &RunId, max_lines: usize) -> Resu
         if tail.len() == max_lines {
             tail.pop_front();
         }
-        tail.push_back(sanitise(&format!("{stream}: {line}")));
+        tail.push_back(sanitise(&expand_tabs(&format!("{stream}: {line}"))));
     }
     Ok(tail.into())
 }
@@ -84,6 +109,19 @@ pub fn run_diff(paths: &HerdPaths, run: &RunId) -> Result<Option<String>> {
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<String> = text.lines().map(sanitise).collect();
+    let lines: Vec<String> = text.lines().map(|l| sanitise(&expand_tabs(l))).collect();
     Ok(Some(lines.join("\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_tabs;
+
+    #[test]
+    fn tabs_expand_to_stops_of_8() {
+        assert_eq!(expand_tabs("a\tb"), "a       b");
+        assert_eq!(expand_tabs("\tx"), "        x");
+        assert_eq!(expand_tabs("12345678\tx"), "12345678        x");
+        assert_eq!(expand_tabs("plain"), "plain");
+    }
 }

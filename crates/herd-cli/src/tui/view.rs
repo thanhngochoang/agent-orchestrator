@@ -160,17 +160,33 @@ pub fn render(frame: &mut Frame, app: &App) {
         frame.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
     }
 
-    let bar = match &app.input {
-        Input::ConfirmApprove(id) => format!("approve #{id}? [y/N]"),
-        Input::Deny { id, reason } => format!("deny #{id}? reason (Enter = none): {reason}"),
+    let (bar, acts_on) = match &app.input {
+        Input::ConfirmApprove(id) => (format!("approve #{id}? [y/N]"), Some(*id)),
+        Input::Deny { id, reason } => (
+            format!("deny #{id}? reason (Enter = none): {reason}"),
+            Some(*id),
+        ),
         Input::Answer { id, text, all } => {
             let scope = if *all { " (all)" } else { "" };
-            format!("answer #{id}{scope}: {text}")
+            (format!("answer #{id}{scope}: {text}"), Some(*id))
         }
-        Input::None if !app.status.is_empty() => app.status.clone(),
-        Input::None => HELP.to_string(),
+        Input::None if !app.status.is_empty() => (app.status.clone(), None),
+        Input::None => (HELP.to_string(), None),
     };
-    frame.render_widget(Paragraph::new(sanitise(&bar)), bottom);
+    let mut bar = sanitise(&bar);
+    if let Some(id) = acts_on {
+        // Show what is being decided, truncated to the width that is left.
+        let target = match app.snapshot.requests.iter().find(|r| r.id == id) {
+            Some(r) => sanitise(&r.line),
+            None => "(no longer pending)".to_string(),
+        };
+        let room = (bottom.width as usize).saturating_sub(bar.chars().count() + 3);
+        if room > 0 {
+            bar.push_str("  ");
+            bar.extend(target.chars().take(room));
+        }
+    }
+    frame.render_widget(Paragraph::new(bar), bottom);
 }
 
 fn v_requests(app: &App) -> Vec<Vec<String>> {
@@ -244,6 +260,24 @@ mod tests {
         let mut a = app_with_title("hello");
         a.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(draw(&a, 120, 40).contains("approve #7? [y/N]"));
+    }
+
+    #[test]
+    fn render_confirm_bar_shows_request() {
+        let mut a = app_with_title("hello");
+        a.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(draw(&a, 120, 40).contains("approve #7? [y/N]  #7 COMMAND cargo test"));
+        a.set_snapshot(Snapshot {
+            view: StatusView {
+                plans: vec![],
+                tasks: vec![],
+                runs: vec![],
+            },
+            requests: vec![],
+        });
+        assert!(draw(&a, 120, 40).contains("approve #7? [y/N]  (no longer pending)"));
+        // truncated, never panics on a narrow bar
+        draw(&a, 24, 5);
     }
 
     #[test]

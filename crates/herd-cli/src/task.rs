@@ -18,7 +18,7 @@ use crate::paths::HerdPaths;
 
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
 
-const NO_STATE: &str = "no herd state in this repo";
+pub(crate) const NO_STATE: &str = "no herd state in this repo";
 
 pub(crate) async fn open_store(paths: &HerdPaths) -> Result<Store> {
     paths.ensure_dirs()?;

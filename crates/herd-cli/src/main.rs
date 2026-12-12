@@ -34,6 +34,8 @@ enum Cmd {
     Plan(PlanArgs),
     /// Show tasks and runs
     Status,
+    /// Interactive view of tasks, runs and the approval inbox
+    Tui,
     /// Start every queued task that may run now
     Dispatch,
     /// Print a task's agent transcripts
@@ -399,6 +401,10 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Status => {
             print!("{}", block_on(task::status(&paths()?))?);
+            Ok(0)
+        }
+        Cmd::Tui => {
+            block_on(herd_cli::tui::run(&paths()?))?;
             Ok(0)
         }
         Cmd::Dispatch => {
