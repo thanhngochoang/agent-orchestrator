@@ -14,6 +14,7 @@ pub mod profile;
 pub mod reassign;
 pub mod resume;
 pub mod review;
+pub mod sandbox;
 pub mod supervisor;
 pub mod task;
 pub mod tui;

@@ -162,6 +162,17 @@ async fn misc_setters_and_not_found() {
 }
 
 #[tokio::test]
+async fn failure_kind_sandbox_unavailable_roundtrip() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("x", "y", &[]).await.unwrap();
+    let r = s.create_run(&t, &pid("p")).await.unwrap();
+    s.set_run_state(&r.id, &RunState::Running).await.unwrap();
+    let st = RunState::Failed(FailureKind::SandboxUnavailable);
+    s.set_run_state(&r.id, &st).await.unwrap();
+    assert_eq!(s.get_run(&r.id).await.unwrap().unwrap().state, st);
+}
+
+#[tokio::test]
 async fn failure_kind_profile_unavailable_roundtrip() {
     let (_d, s) = open_tmp().await;
     let t = s.create_task("x", "y", &[]).await.unwrap();

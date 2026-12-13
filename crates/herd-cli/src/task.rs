@@ -405,7 +405,7 @@ fn failure_str(k: &FailureKind) -> String {
         FailureKind::QuotaExhausted {
             retry_after_secs: Some(s),
         } => format!("QuotaExhausted (retry after {s}s)"),
-        FailureKind::ProfileUnavailable => "profile-unavailable".to_string(),
+        FailureKind::ProfileUnavailable | FailureKind::SandboxUnavailable => k.as_str().to_string(),
         other => format!("{other:?}"),
     }
 }

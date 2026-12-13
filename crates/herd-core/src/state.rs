@@ -9,7 +9,43 @@ pub enum FailureKind {
     TaskFailed,
     SupervisorLost,
     ProfileUnavailable,
+    SandboxUnavailable,
     Unknown,
+}
+
+impl FailureKind {
+    /// User-facing name. `parse` gives `retry_after_secs: None` for
+    /// `quota-exhausted`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FailureKind::QuotaExhausted { .. } => "quota-exhausted",
+            FailureKind::AuthExpired => "auth-expired",
+            FailureKind::ContextOverflow => "context-overflow",
+            FailureKind::ToolError => "tool-error",
+            FailureKind::TaskFailed => "task-failed",
+            FailureKind::SupervisorLost => "supervisor-lost",
+            FailureKind::ProfileUnavailable => "profile-unavailable",
+            FailureKind::SandboxUnavailable => "sandbox-unavailable",
+            FailureKind::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<FailureKind> {
+        Some(match s {
+            "quota-exhausted" => FailureKind::QuotaExhausted {
+                retry_after_secs: None,
+            },
+            "auth-expired" => FailureKind::AuthExpired,
+            "context-overflow" => FailureKind::ContextOverflow,
+            "tool-error" => FailureKind::ToolError,
+            "task-failed" => FailureKind::TaskFailed,
+            "supervisor-lost" => FailureKind::SupervisorLost,
+            "profile-unavailable" => FailureKind::ProfileUnavailable,
+            "sandbox-unavailable" => FailureKind::SandboxUnavailable,
+            "unknown" => FailureKind::Unknown,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +188,34 @@ mod tests {
             }
         }
         assert!(!Running.is_terminal());
+    }
+
+    #[test]
+    fn failure_kind_sandbox_unavailable_round_trips() {
+        assert_eq!(
+            FailureKind::SandboxUnavailable.as_str(),
+            "sandbox-unavailable"
+        );
+        assert_eq!(
+            FailureKind::parse("sandbox-unavailable"),
+            Some(FailureKind::SandboxUnavailable)
+        );
+        for k in [
+            FailureKind::QuotaExhausted {
+                retry_after_secs: None,
+            },
+            FailureKind::AuthExpired,
+            FailureKind::ContextOverflow,
+            FailureKind::ToolError,
+            FailureKind::TaskFailed,
+            FailureKind::SupervisorLost,
+            FailureKind::ProfileUnavailable,
+            FailureKind::SandboxUnavailable,
+            FailureKind::Unknown,
+        ] {
+            assert_eq!(FailureKind::parse(k.as_str()), Some(k));
+        }
+        assert_eq!(FailureKind::parse("x"), None);
     }
 
     #[test]

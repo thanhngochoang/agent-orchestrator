@@ -173,6 +173,12 @@ pub struct ProfileConfig {
     /// Agent CLIs only.
     #[serde(default = "default_true")]
     pub blocking_approval: bool,
+    /// Run the agent under a write sandbox (Linux Landlock).
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Extra absolute paths the sandboxed agent may write beneath.
+    #[serde(default)]
+    pub sandbox_write: Vec<PathBuf>,
 }
 
 fn default_max_concurrent() -> u32 {
@@ -242,6 +248,17 @@ impl HerdConfig {
                         d.display()
                     ));
                 }
+            }
+            if !p.sandbox_write.is_empty() && !p.sandbox {
+                return invalid(format!("profiles.{id}.sandbox_write needs sandbox = true"));
+            }
+            if p.sandbox_write
+                .iter()
+                .any(|d| !d.is_absolute() || d.components().any(|c| c == Component::ParentDir))
+            {
+                return invalid(format!(
+                    "profiles.{id}.sandbox_write entries must be absolute paths without .."
+                ));
             }
             if p.kind == ProfileKind::Exec && !p.blocking_approval {
                 return invalid(format!(
@@ -423,6 +440,54 @@ mod tests {
         let p = &c.profiles["claude-max"];
         assert_eq!(p.kind, ProfileKind::Claude);
         assert_eq!(p.max_concurrent, 1);
+    }
+
+    #[test]
+    fn sandbox_defaults_off() {
+        let c = HerdConfig::from_toml_str("[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x\"\n")
+            .unwrap();
+        let p = &c.profiles["a"];
+        assert!(!p.sandbox);
+        assert!(p.sandbox_write.is_empty());
+        let c = HerdConfig::from_toml_str(
+            "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x\"\nsandbox = true\nsandbox_write = [\"/data\"]\n",
+        )
+        .unwrap();
+        let p = &c.profiles["a"];
+        assert!(p.sandbox);
+        assert_eq!(p.sandbox_write, [PathBuf::from("/data")]);
+    }
+
+    #[test]
+    fn sandbox_write_needs_sandbox() {
+        for toml in [
+            "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x\"\nsandbox_write = [\"/data\"]\n",
+            // checked before the entries themselves
+            "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x\"\nsandbox = false\nsandbox_write = [\"rel\"]\n",
+        ] {
+            match HerdConfig::from_toml_str(toml) {
+                Err(ConfigError::Invalid(m)) => {
+                    assert_eq!(m, "profiles.a.sandbox_write needs sandbox = true")
+                }
+                other => panic!("{toml}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sandbox_write_must_be_absolute() {
+        for bad in ["rel/x", "/a/../b", ""] {
+            let toml = format!(
+                "[profiles.a]\nkind = \"claude\"\nconfig_dir = \"/x\"\nsandbox = true\nsandbox_write = [\"/ok\", \"{bad}\"]\n"
+            );
+            match HerdConfig::from_toml_str(&toml) {
+                Err(ConfigError::Invalid(m)) => assert_eq!(
+                    m,
+                    "profiles.a.sandbox_write entries must be absolute paths without .."
+                ),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
     }
 
     #[test]

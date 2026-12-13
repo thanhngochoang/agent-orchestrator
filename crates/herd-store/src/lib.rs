@@ -245,6 +245,7 @@ fn encode_state(s: &RunState) -> StateCols {
                 FailureKind::TaskFailed => ("task_failed", None),
                 FailureKind::SupervisorLost => ("supervisor_lost", None),
                 FailureKind::ProfileUnavailable => ("profile_unavailable", None),
+                FailureKind::SandboxUnavailable => ("sandbox_unavailable", None),
                 FailureKind::Unknown => ("unknown", None),
             };
             ("failed", None, Some(name), retry)
@@ -277,6 +278,7 @@ fn decode_state(
             Some("task_failed") => FailureKind::TaskFailed,
             Some("supervisor_lost") => FailureKind::SupervisorLost,
             Some("profile_unavailable") => FailureKind::ProfileUnavailable,
+            Some("sandbox_unavailable") => FailureKind::SandboxUnavailable,
             Some("unknown") => FailureKind::Unknown,
             other => return Err(corrupt("failure kind", format!("{other:?}"))),
         }),

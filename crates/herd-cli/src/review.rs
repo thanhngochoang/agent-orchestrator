@@ -83,16 +83,7 @@ pub fn render_compare(commands: &[String], rows: &[CompareRow]) -> String {
 }
 
 fn failure_kebab(k: &FailureKind) -> &'static str {
-    match k {
-        FailureKind::QuotaExhausted { .. } => "quota-exhausted",
-        FailureKind::AuthExpired => "auth-expired",
-        FailureKind::ContextOverflow => "context-overflow",
-        FailureKind::ToolError => "tool-error",
-        FailureKind::TaskFailed => "task-failed",
-        FailureKind::SupervisorLost => "supervisor-lost",
-        FailureKind::ProfileUnavailable => "profile-unavailable",
-        FailureKind::Unknown => "unknown",
-    }
+    k.as_str()
 }
 
 pub(crate) fn state_cell(s: &RunState) -> String {

@@ -16,7 +16,10 @@ else
 fi
 
 # --init: a reaper as PID 1, so orphaned agent processes do not stay zombies.
+# HERD_REQUIRE_LANDLOCK (passed through when set): Landlock tests fail instead
+# of being skipped on a kernel without Landlock (Docker Desktop's has none).
 exec "$DOCKER" run --rm --init --net=none \
+  ${HERD_REQUIRE_LANDLOCK:+-e HERD_REQUIRE_LANDLOCK} \
   -v "$ROOT":/src \
   -v "$HOME/.cargo/registry":/usr/local/cargo/registry:ro \
   -v herd-linux-target:/target \
