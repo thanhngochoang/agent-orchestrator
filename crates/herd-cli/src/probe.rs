@@ -23,6 +23,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::paths::HerdPaths;
+use crate::sandbox::{self, Prepared};
+
 /// Exact prompt of the probe.
 pub const PROBE_PROMPT: &str =
     r#"Use the Bash tool to run exactly this command and nothing else: python3 -c "print(6*7)""#;
@@ -84,6 +87,26 @@ impl Drop for ScratchDir {
     }
 }
 
+/// The probe runs under the same sandbox as a real run of the profile, with
+/// the scratch directory as its worktree. No herd MCP server is offered to
+/// the probe, so agy does not need to write the DB.
+fn probe_sandbox(
+    p: &ProfileConfig,
+    scratch: &Path,
+    paths: &HerdPaths,
+) -> Result<Option<Prepared>, ProbeResult> {
+    if !p.sandbox {
+        return Ok(None);
+    }
+    let failed =
+        |reason: String| ProbeResult::Failed(format!("cannot sandbox the agent: {reason}"));
+    sandbox::availability().map_err(failed)?;
+    let tmpdir = std::env::var_os("TMPDIR").map(PathBuf::from);
+    let mut spec = sandbox::spec_for(p, scratch, paths, tmpdir.as_deref());
+    spec.files.clear();
+    sandbox::prepare(&spec).map(Some).map_err(failed)
+}
+
 /// Kills the probe's process group when dropped, on every path.
 struct GroupKiller(Option<i32>);
 
@@ -100,7 +123,12 @@ impl Drop for GroupKiller {
 
 /// Runs the probe for a `claude` profile; the process group is killed and the
 /// scratch directory removed before this returns.
-pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -> ProbeResult {
+pub async fn probe_claude(
+    binary: &Path,
+    p: &ProfileConfig,
+    paths: &HerdPaths,
+    timeout: Duration,
+) -> ProbeResult {
     let Some(config_dir) = p.config_dir.as_ref() else {
         return ProbeResult::Failed("profile has no config_dir".into());
     };
@@ -128,6 +156,14 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
+    // Kept until the end of the probe (it only has to outlive spawn()).
+    let prepared = match probe_sandbox(p, &scratch.0, paths) {
+        Ok(s) => s,
+        Err(failed) => return failed,
+    };
+    if let Some(prepared) = &prepared {
+        sandbox::apply(&mut cmd, prepared);
+    }
     let mut child = match crate::check::spawn_retrying(|| cmd.spawn()) {
         Ok(c) => c,
         Err(e) => return ProbeResult::Failed(format!("cannot run {}: {e}", binary.display())),
@@ -201,14 +237,19 @@ pub async fn probe_claude(binary: &Path, p: &ProfileConfig, timeout: Duration) -
 }
 
 /// Probes a profile of any kind except `exec`.
-pub async fn probe_profile(id: &ProfileId, p: &ProfileConfig, timeout: Duration) -> ProbeResult {
+pub async fn probe_profile(
+    id: &ProfileId,
+    p: &ProfileConfig,
+    paths: &HerdPaths,
+    timeout: Duration,
+) -> ProbeResult {
     match p.kind {
         ProfileKind::Claude => {
             let binary = p.binary.clone().unwrap_or_else(|| "claude".into());
-            probe_claude(&binary, p, timeout).await
+            probe_claude(&binary, p, paths, timeout).await
         }
         ProfileKind::Antigravity | ProfileKind::Codex | ProfileKind::Local => {
-            probe_server(id, p, timeout).await
+            probe_server(id, p, paths, timeout).await
         }
         ProfileKind::Exec => ProbeResult::Failed("exec profiles have no approval probe".into()),
     }
@@ -255,7 +296,12 @@ fn server_verdict(outcome: &Outcome, saw_command: bool, kind: &str) -> ProbeResu
 /// turn: once the outcome is known stdin is closed, the process gets a short
 /// grace period and its group is then killed; the scratch directory is
 /// removed before this returns.
-pub async fn probe_server(id: &ProfileId, p: &ProfileConfig, timeout: Duration) -> ProbeResult {
+pub async fn probe_server(
+    id: &ProfileId,
+    p: &ProfileConfig,
+    paths: &HerdPaths,
+    timeout: Duration,
+) -> ProbeResult {
     let extra = match crate::agent_run::profile_env(id, p) {
         Ok(e) => e,
         Err(e) => return ProbeResult::Failed(e.to_string()),
@@ -271,6 +317,14 @@ pub async fn probe_server(id: &ProfileId, p: &ProfileConfig, timeout: Duration) 
     let mut cmd = crate::agent_run::command(p, &scratch.0, env, None);
     // Nobody reads stderr here: it must not fill a pipe.
     cmd.stderr(std::process::Stdio::null()).kill_on_drop(true);
+    // Kept until the end of the probe (it only has to outlive spawn()).
+    let prepared = match probe_sandbox(p, &scratch.0, paths) {
+        Ok(s) => s,
+        Err(failed) => return failed,
+    };
+    if let Some(prepared) = &prepared {
+        sandbox::apply(&mut cmd, prepared);
+    }
     let mut child = match crate::check::spawn_retrying(|| cmd.spawn()) {
         Ok(c) => c,
         Err(e) => return ProbeResult::Failed(format!("cannot run the CLI: {e}")),

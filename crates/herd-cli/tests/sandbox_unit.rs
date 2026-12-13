@@ -5,6 +5,9 @@
 //! without CONFIG_SECURITY_LANDLOCK) the tests that need it print why and
 //! return early; set HERD_REQUIRE_LANDLOCK=1 to make that a failure instead.
 
+mod common;
+
+use common::landlock;
 use herd_cli::sandbox::{self, SandboxSpec};
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -33,25 +36,6 @@ async fn run(spec: &SandboxSpec, script: &str, a: &Path, b: &Path) -> Output {
     // The ruleset fd only has to live until spawn() returned.
     drop(prepared);
     child.wait_with_output().await.expect("wait")
-}
-
-/// The ABI, or `None` (test skipped) when this kernel has no Landlock.
-fn landlock() -> Option<u32> {
-    match sandbox::availability() {
-        Ok(abi) => Some(abi),
-        Err(e) => {
-            assert!(
-                e.starts_with("Landlock is not available in this kernel: "),
-                "{e}"
-            );
-            assert!(
-                std::env::var_os("HERD_REQUIRE_LANDLOCK").is_none(),
-                "HERD_REQUIRE_LANDLOCK is set, but {e}"
-            );
-            eprintln!("skipped: {e}");
-            None
-        }
-    }
 }
 
 fn stderr(o: &Output) -> String {

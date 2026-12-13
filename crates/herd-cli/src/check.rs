@@ -387,7 +387,7 @@ pub async fn check_command(
         let mut approval = "skipped".to_string();
         let mut approval_ok = true;
         if probe && p.kind != ProfileKind::Exec && s.is_ok() {
-            let result = probe_profile(&pid, p, probe_timeout()).await;
+            let result = probe_profile(&pid, p, paths, probe_timeout()).await;
             let (status, reason) = match &result {
                 ProbeResult::Verified => {
                     approval = "verified".into();
@@ -434,7 +434,30 @@ pub async fn check_command(
             kind_str(p.kind)
         ));
     }
+    out.push_str(&sandbox_lines(&cfg, only));
     Ok((out, all_ok))
+}
+
+/// One line per checked profile with `sandbox = true`, in id order: whether
+/// the sandbox is on (and its Landlock ABI) or why it is unavailable.
+fn sandbox_lines(cfg: &HerdConfig, only: Option<&ProfileId>) -> String {
+    let mut out = String::new();
+    let mut availability = None;
+    for (id, p) in &cfg.profiles {
+        if !p.sandbox || only.is_some_and(|o| o.as_str() != id.as_str()) {
+            continue;
+        }
+        let line = match availability.get_or_insert_with(crate::sandbox::availability) {
+            Ok(abi) if *abi < 3 => format!(
+                "sandbox on (Landlock ABI {abi}); truncate(2) outside the allowed paths is not \
+                 blocked below ABI 3"
+            ),
+            Ok(abi) => format!("sandbox on (Landlock ABI {abi})"),
+            Err(reason) => format!("sandbox unavailable: {}", herd_core::text::sanitise(reason)),
+        };
+        out.push_str(&format!("{id}: {line}\n"));
+    }
+    out
 }
 
 #[cfg(test)]

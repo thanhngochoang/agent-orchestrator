@@ -122,6 +122,36 @@ pub fn apply(cmd: &mut tokio::process::Command, p: &Prepared) {
     }
 }
 
+/// The ruleset for an agent of `profile` running in `worktree`, or `None`
+/// when the profile is not sandboxed. `Err` is the reason the sandbox cannot
+/// be used (no Landlock, a required path missing). `$TMPDIR` is this
+/// process's, which the agent inherits through the env allow-list.
+pub fn prepare_for(
+    profile: &ProfileConfig,
+    worktree: &Path,
+    paths: &HerdPaths,
+) -> Result<Option<Prepared>, String> {
+    if !profile.sandbox {
+        return Ok(None);
+    }
+    availability()?;
+    let tmpdir = std::env::var_os("TMPDIR").map(PathBuf::from);
+    prepare(&spec_for(profile, worktree, paths, tmpdir.as_deref())).map(Some)
+}
+
+/// Error of a run whose sandbox could not be prepared; the supervisor
+/// records `Failed(SandboxUnavailable)` and leaves the profile status alone.
+#[derive(Debug)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot sandbox the agent: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

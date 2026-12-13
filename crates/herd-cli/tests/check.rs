@@ -764,3 +764,70 @@ async fn unsafe_status_survives_missing_binary() {
         .success();
     assert_eq!(status_of(&env, "p").await, ProfileStatus::UnsafeAutoApprove);
 }
+
+/// The line `herd profile check` prints for a sandboxed profile `id`.
+fn sandbox_line(id: &str) -> String {
+    match herd_cli::sandbox::availability() {
+        Ok(abi) if abi < 3 => format!(
+            "{id}: sandbox on (Landlock ABI {abi}); truncate(2) outside the allowed paths is not blocked below ABI 3\n"
+        ),
+        Ok(abi) => format!("{id}: sandbox on (Landlock ABI {abi})\n"),
+        Err(reason) => format!("{id}: sandbox unavailable: {reason}\n"),
+    }
+}
+
+#[test]
+fn profile_check_prints_sandbox_line() {
+    let env = TestEnv::with_config(
+        "[profiles.zz]\nkind = \"exec\"\ncommand = [\"true\"]\nsandbox = true\n\n\
+         [profiles.plain]\nkind = \"exec\"\ncommand = [\"true\"]\n\n\
+         [profiles.aa]\nkind = \"exec\"\ncommand = [\"true\"]\nsandbox = true\n",
+    );
+    if cfg!(target_os = "linux") {
+        if let Ok(abi) = herd_cli::sandbox::availability() {
+            assert!(sandbox_line("aa").starts_with(&format!("aa: sandbox on (Landlock ABI {abi}")));
+        }
+    } else {
+        assert!(sandbox_line("aa").starts_with("aa: sandbox unavailable: the sandbox needs Linux"));
+    }
+    for args in [
+        &["profile", "check"][..],
+        &["profile", "check", "--no-probe"],
+    ] {
+        let out = env.herd(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        // After the table, one line per sandboxed profile, in id order.
+        let want = format!("{}{}", sandbox_line("aa"), sandbox_line("zz"));
+        assert!(stdout.ends_with(&want), "{stdout}");
+        let table_end = stdout.find(&want).unwrap();
+        assert!(stdout[..table_end].contains("plain  exec"), "{stdout}");
+        assert!(!stdout.contains("plain: sandbox"), "{stdout}");
+    }
+    // Only the named profile's line.
+    let out = env.herd(["profile", "check", "zz"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.ends_with(&sandbox_line("zz")), "{stdout}");
+    assert!(!stdout.contains("aa: sandbox"), "{stdout}");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn probe_fails_without_sandbox_and_keeps_status() {
+    let env = TestEnv::with_fake_claude("c", "read\nread\nwait-eof\n", "sandbox = true\n");
+    let out = env.herd(["profile", "check", "c"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.contains("approval: failed: cannot sandbox the agent: the sandbox needs Linux"),
+        "{stdout}"
+    );
+    // The fake CLI never ran, and the earlier `ok` status is kept.
+    assert!(!env.claude_dir("c").join("argv.txt").exists());
+    let (status, _) = env
+        .store()
+        .await
+        .find_profile_status(&pid("c"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, herd_core::request::ProfileStatus::Ok);
+}

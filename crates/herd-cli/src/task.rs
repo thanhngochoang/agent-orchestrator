@@ -76,6 +76,16 @@ pub(crate) async fn unusable_profile_error(
     cfg: &HerdConfig,
     p: &ProfileId,
 ) -> Result<Option<String>> {
+    // First: no status (not even a never-checked exec profile) makes a
+    // sandboxed profile usable on a system without the sandbox.
+    if cfg.profiles.get(p.as_str()).is_some_and(|c| c.sandbox)
+        && let Err(reason) = crate::sandbox::availability()
+    {
+        return Ok(Some(format!(
+            "profile \"{p}\" has sandbox = true, but {}",
+            herd_core::text::sanitise(&reason)
+        )));
+    }
     let Some((status, reason)) = store.find_profile_status(p).await? else {
         // Never checked: only `exec` (no deny-probe) is exempt. A profile
         // missing from the config keeps its own "unknown profile" handling.

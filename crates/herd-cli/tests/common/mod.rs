@@ -107,7 +107,29 @@ fn git(dir: &Path, args: &[&str]) {
 
 impl TestEnv {
     pub fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        Self::from_tempdir(tempfile::tempdir().unwrap())
+    }
+
+    /// Like [`TestEnv::new`], but rooted in cargo's per-target temp dir
+    /// instead of the system temp dir: a sandboxed agent may write `/tmp`,
+    /// `/var/tmp` and `$TMPDIR`, so the repo must not be beneath them.
+    pub fn outside_tmp() -> Self {
+        let parent = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let mut temp_roots = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+        temp_roots.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
+        for t in temp_roots {
+            let t = std::fs::canonicalize(&t).unwrap_or(t);
+            assert!(
+                !parent.starts_with(&t),
+                "{} is beneath {}",
+                parent.display(),
+                t.display()
+            );
+        }
+        Self::from_tempdir(tempfile::tempdir_in(parent).unwrap())
+    }
+
+    fn from_tempdir(tmp: TempDir) -> Self {
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let repo = root.join("repo");
         let herd_home = root.join("home");
@@ -394,7 +416,7 @@ impl TestEnv {
     /// Sets up the fake CLI of `kind` (`"claude"`, `"antigravity"`, `"codex"`
     /// or `"local"`; codex/local use the state dir as `home`) for
     /// `profile` running `scenario`, and returns its `herd.toml` table.
-    fn fake_profile_toml(&self, profile: &str, kind: &str, scenario: &str) -> String {
+    pub fn fake_profile_toml(&self, profile: &str, kind: &str, scenario: &str) -> String {
         use std::os::unix::fs::DirBuilderExt;
         let dir = self.cli_dir(profile);
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -557,4 +579,26 @@ pub fn write_executable(path: &Path, body: &str) {
     std::fs::write(&tmp, body).unwrap();
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::rename(&tmp, path).unwrap();
+}
+
+/// The Landlock ABI, or `None` (test skipped) when this kernel has no
+/// Landlock (e.g. Docker Desktop's linuxkit kernel). With
+/// `HERD_REQUIRE_LANDLOCK` set a missing Landlock is a failure instead.
+#[cfg(target_os = "linux")]
+pub fn landlock() -> Option<u32> {
+    match herd_cli::sandbox::availability() {
+        Ok(abi) => Some(abi),
+        Err(e) => {
+            assert!(
+                e.starts_with("Landlock is not available in this kernel: "),
+                "{e}"
+            );
+            assert!(
+                std::env::var_os("HERD_REQUIRE_LANDLOCK").is_none(),
+                "HERD_REQUIRE_LANDLOCK is set, but {e}"
+            );
+            eprintln!("skipped: {e}");
+            None
+        }
+    }
 }

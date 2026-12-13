@@ -8,7 +8,10 @@
 //! Outcome rules:
 //! - Any failure before the agent is running (config, unknown profile,
 //!   worktree, spawn) → `Failed(Unknown)`, reason logged in
-//!   `supervisor.log`.
+//!   `supervisor.log`. A sandboxed profile (`sandbox = true`) whose sandbox
+//!   cannot be prepared → `Failed(SandboxUnavailable)` plus a `herd`
+//!   transcript line `cannot sandbox the agent: {reason}`; the profile
+//!   status is left alone.
 //! - Agent killed by a signal → `Failed(TaskFailed)` with `exit_code = None`
 //!   (the signal is only logged, not encoded into the exit code).
 //! - A failing `worktree_diff` is logged and leaves no `diff.patch`; it does not
@@ -243,8 +246,11 @@ async fn run_to_end(
         Err(e) => {
             log.line(format_args!("run failed before the agent started: {e:#}"));
             let unavailable = e.downcast_ref::<crate::check::ProfileUnavailable>();
+            let no_sandbox = e.downcast_ref::<crate::sandbox::Unavailable>();
             let kind = if unavailable.is_some() {
                 FailureKind::ProfileUnavailable
+            } else if no_sandbox.is_some() {
+                FailureKind::SandboxUnavailable
             } else {
                 FailureKind::Unknown
             };
@@ -254,12 +260,16 @@ async fn run_to_end(
                 log.line(format_args!("cannot mark profile unavailable: {e2}"));
             }
             if let Some(plan) = planner {
-                let contents = match unavailable {
-                    Some(u) => herd_core::plan::skeleton(&format!(
+                let contents = match (unavailable, no_sandbox) {
+                    (Some(u), _) => herd_core::plan::skeleton(&format!(
                         "planner run failed: profile unavailable ({})",
                         u.0
                     )),
-                    None => planner_skeleton(&RunState::Failed(kind.clone())),
+                    (None, Some(s)) => herd_core::plan::skeleton(&format!(
+                        "planner run failed: cannot sandbox the agent ({})",
+                        s.0
+                    )),
+                    (None, None) => planner_skeleton(&RunState::Failed(kind.clone())),
                 };
                 crate::planner::finish_planner(paths, store, rec, plan, &contents, &|m: &str| {
                     log.line(m)
@@ -457,6 +467,25 @@ async fn start_agent(
                 &format!("resumed (session {session}, resume {})", rec.resumes),
             )
             .with_context(|| format!("cannot write {}", transcript_path.display()))?;
+    }
+
+    // The worktree exists (created or reused) and, for agy, so do the DB's
+    // `-wal`/`-shm` files: `store` holds a WAL connection. Never run a
+    // sandboxed profile without its sandbox. The ruleset lives until this
+    // function returns, past spawn().
+    let sandbox = match crate::sandbox::prepare_for(profile, &worktree.path, paths) {
+        Ok(s) => s,
+        Err(reason) => {
+            let e = crate::sandbox::Unavailable(reason);
+            if let Err(e2) = transcript.record("herd", &e.to_string()) {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("cannot write {}: {e2}", transcript_path.display())));
+            }
+            return Err(e.into());
+        }
+    };
+    if let Some(prepared) = &sandbox {
+        crate::sandbox::apply(&mut cmd, prepared);
     }
 
     let mut child = cmd.spawn().with_context(|| match profile.kind {
