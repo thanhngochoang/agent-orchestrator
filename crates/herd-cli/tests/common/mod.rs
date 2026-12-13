@@ -368,6 +368,29 @@ impl TestEnv {
         self.claude_dir(profile)
     }
 
+    /// Records `ok` for `profile` in `profile_status`, as `herd profile check`
+    /// would (own thread and runtime: callable from sync and async tests).
+    pub fn mark_checked(&self, profile: &str) {
+        self.paths.ensure_dirs().unwrap();
+        let db = self.paths.db.clone();
+        let id = pid(profile);
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let store = Store::open(&db).await.unwrap();
+                    store
+                        .set_profile_status(&id, &herd_core::request::ProfileStatus::Ok, "", 0)
+                        .await
+                        .unwrap();
+                })
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Sets up the fake CLI of `kind` (`"claude"`, `"antigravity"`, `"codex"`
     /// or `"local"`; codex/local use the state dir as `home`) for
     /// `profile` running `scenario`, and returns its `herd.toml` table.
@@ -375,6 +398,9 @@ impl TestEnv {
         use std::os::unix::fs::DirBuilderExt;
         let dir = self.cli_dir(profile);
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        // herd refuses a never-checked profile (except `exec`); the fake
+        // profiles stand for ones the user already ran `profile check` on.
+        self.mark_checked(profile);
         std::fs::write(dir.join("scenario"), scenario).unwrap();
         let q = |p: &Path| toml_edit::Value::from(p.to_str().unwrap()).to_string();
         match kind {

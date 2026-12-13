@@ -1531,3 +1531,16 @@ async fn resume_run_refused_by_pick() {
     assert_eq!(got.state, RunState::Failed(FailureKind::SupervisorLost));
     assert_eq!(got.resumes, 0);
 }
+
+#[tokio::test]
+async fn find_profile_status_none_without_row() {
+    let (_d, s) = open_tmp().await;
+    assert_eq!(s.find_profile_status(&pid("a")).await.unwrap(), None);
+    s.set_profile_status(&pid("a"), &ProfileStatus::Ok, "", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.find_profile_status(&pid("a")).await.unwrap(),
+        Some((ProfileStatus::Ok, String::new()))
+    );
+}

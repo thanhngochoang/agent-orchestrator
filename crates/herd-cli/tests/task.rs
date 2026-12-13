@@ -481,3 +481,38 @@ async fn task_edit_inside_agent_refused_first() {
         ));
     env.kill_runs().await;
 }
+
+#[tokio::test]
+async fn task_add_refuses_never_checked_profile() {
+    let env = TestEnv::with_fake_claude("c", "ok", "");
+    exec_sql(&env.paths.db, "DELETE FROM profile_status").await;
+    env.herd(["task", "add", "X", "--agents", "c"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(contains(
+            "profile \"c\" has never been checked (run `herd profile check c`)",
+        ));
+    assert!(env.store().await.list_tasks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn task_add_accepts_unchecked_exec_profile() {
+    let env = TestEnv::with_exec_profile("e", &["true"]);
+    env.herd(["task", "add", "X", "--agents", "e"])
+        .assert()
+        .success()
+        .stdout(contains("task-1"));
+    assert_eq!(env.store().await.list_tasks().await.unwrap().len(), 1);
+    env.kill_runs().await;
+}
+
+/// Runs one statement straight on the database file (no sqlite3 CLI).
+async fn exec_sql(db: &std::path::Path, sql: &str) {
+    use sqlx::Connection;
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    sqlx::query(sql).execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+}

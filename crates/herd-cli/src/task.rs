@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use herd_core::config::HerdConfig;
+use herd_core::config::{HerdConfig, ProfileKind};
 use herd_core::ids::{ProfileId, TaskId};
 use herd_core::request::ProfileStatus;
 use herd_core::state::{FailureKind, RunState, TaskKind, TaskState};
@@ -71,8 +71,22 @@ pub(crate) fn require_main_commit(paths: &HerdPaths, cfg: &HerdConfig) -> Result
 /// Why the user must fix `p` before a task can use it (`unsafe-auto-approve`,
 /// `needs-login`, ...); `None` when it is usable or only in a cooldown,
 /// which ends on its own so the task queues.
-pub(crate) async fn unusable_profile_error(store: &Store, p: &ProfileId) -> Result<Option<String>> {
-    let (status, reason) = store.get_profile_status(p).await?;
+pub(crate) async fn unusable_profile_error(
+    store: &Store,
+    cfg: &HerdConfig,
+    p: &ProfileId,
+) -> Result<Option<String>> {
+    let Some((status, reason)) = store.find_profile_status(p).await? else {
+        // Never checked: only `exec` (no deny-probe) is exempt. A profile
+        // missing from the config keeps its own "unknown profile" handling.
+        let needs_check = cfg
+            .profiles
+            .get(p.as_str())
+            .is_some_and(|c| c.kind != ProfileKind::Exec);
+        return Ok(needs_check.then(|| {
+            format!("profile \"{p}\" has never been checked (run `herd profile check {p}`)")
+        }));
+    };
     if status.usable(now_ms()) || matches!(status, ProfileStatus::Cooldown { .. }) {
         return Ok(None);
     }
@@ -93,9 +107,13 @@ pub(crate) async fn unusable_profile_error(store: &Store, p: &ProfileId) -> Resu
 }
 
 /// Refuses profiles the user must fix first; see `unusable_profile_error`.
-pub(crate) async fn refuse_unusable_profiles(store: &Store, profiles: &[ProfileId]) -> Result<()> {
+pub(crate) async fn refuse_unusable_profiles(
+    store: &Store,
+    cfg: &HerdConfig,
+    profiles: &[ProfileId],
+) -> Result<()> {
     for p in profiles {
-        if let Some(e) = unusable_profile_error(store, p).await? {
+        if let Some(e) = unusable_profile_error(store, cfg, p).await? {
             bail!("{e}");
         }
     }
@@ -122,7 +140,7 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
     warn_unignored_worktree_root(&cfg);
 
     let store = open_store(paths).await?;
-    refuse_unusable_profiles(&store, &profiles).await?;
+    refuse_unusable_profiles(&store, &cfg, &profiles).await?;
 
     let prompt = args.prompt.unwrap_or_else(|| args.title.clone());
     let task = store
@@ -329,7 +347,7 @@ pub async fn edit_task(paths: &HerdPaths, task: &str, args: EditArgs) -> Result<
         Some(a) => {
             let cfg = load_config(paths)?;
             let profiles = parse_agents(&cfg, a)?;
-            refuse_unusable_profiles(&store, &profiles).await?;
+            refuse_unusable_profiles(&store, &cfg, &profiles).await?;
             Some(profiles)
         }
         None => None,

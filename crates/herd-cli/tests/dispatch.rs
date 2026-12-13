@@ -346,3 +346,31 @@ async fn status_never_starts_runs() {
     assert!(store.list_runs(None).await.unwrap().is_empty());
     assert_eq!(task_state(&env, 1).await, TaskState::Pending);
 }
+
+#[tokio::test]
+async fn dispatch_skips_never_checked_profile() {
+    let env = TestEnv::with_fake_claude("c", "ok", "");
+    let store = env.store().await;
+    let t = store
+        .create_task_queued(&new_task("one", &["c"]), None)
+        .await
+        .unwrap();
+    {
+        use sqlx::Connection;
+        let mut conn =
+            sqlx::SqliteConnection::connect(&format!("sqlite://{}", env.paths.db.display()))
+                .await
+                .unwrap();
+        sqlx::query("DELETE FROM profile_status")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+    env.herd(["dispatch"]).assert().success();
+    assert!(store.list_runs(Some(&t)).await.unwrap().is_empty());
+    env.herd(["status"])
+        .assert()
+        .success()
+        .stdout(contains("profile c unusable"));
+}

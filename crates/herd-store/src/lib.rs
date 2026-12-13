@@ -1145,17 +1145,29 @@ impl Store {
 
     /// Status and reason of a profile; `(Ok, "")` when nothing was recorded.
     pub async fn get_profile_status(&self, profile: &ProfileId) -> Result<(ProfileStatus, String)> {
+        Ok(self
+            .find_profile_status(profile)
+            .await?
+            .unwrap_or((ProfileStatus::Ok, String::new())))
+    }
+
+    /// Status and reason of a profile, `None` when no row was ever recorded
+    /// (the profile was never checked or logged in through herd).
+    pub async fn find_profile_status(
+        &self,
+        profile: &ProfileId,
+    ) -> Result<Option<(ProfileStatus, String)>> {
         let row =
             sqlx::query("SELECT status, until_ms, reason FROM profile_status WHERE profile = ?")
                 .bind(profile.as_str())
                 .fetch_optional(&self.pool)
                 .await?;
         let Some(row) = row else {
-            return Ok((ProfileStatus::Ok, String::new()));
+            return Ok(None);
         };
         let status: String = row.try_get("status")?;
         let st = parse_profile_status(&status, row.try_get("until_ms")?)?;
-        Ok((st, row.try_get("reason")?))
+        Ok(Some((st, row.try_get("reason")?)))
     }
 
     async fn update_task<'a>(

@@ -29,13 +29,17 @@ pub(crate) fn load_config(paths: &HerdPaths) -> Result<HerdConfig> {
     }
 }
 
-/// Profiles herd can run now: defined in `herd.toml`, with no status row or
-/// a usable one.
+/// Profiles herd can run now: defined in `herd.toml`, with a usable status
+/// row (`exec` profiles also with no row: they have no deny-probe).
 pub(crate) fn usable_profiles(snap: &Snapshot, cfg: &HerdConfig, now: i64) -> BTreeSet<ProfileId> {
     cfg.profiles
-        .keys()
-        .filter_map(|id| ProfileId::parse(id).ok())
-        .filter(|id| snap.statuses.get(id).is_none_or(|(s, _)| s.usable(now)))
+        .iter()
+        .filter_map(|(id, c)| Some((ProfileId::parse(id).ok()?, c.kind)))
+        .filter(|(id, kind)| match snap.statuses.get(id) {
+            Some((s, _)) => s.usable(now),
+            None => *kind == herd_core::config::ProfileKind::Exec,
+        })
+        .map(|(id, _)| id)
         .collect()
 }
 
