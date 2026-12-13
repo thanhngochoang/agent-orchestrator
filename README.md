@@ -142,6 +142,22 @@ Nhãn loại request: `COMMAND`, `FILE`, `PERMISSION`, `QUESTION`, `NOTICE`. Vă
 - **Câu trả lời** chỉ gửi cho agent đã hỏi; `herd answer <id> "..." --all` gửi thêm, như một ghi chú (kèm câu hỏi và câu trả lời), cho mọi run chưa kết thúc (`Starting`, `Running`, `Waiting`) của cùng plan, trừ run đã hỏi. Request không thuộc plan nào → lỗi trước khi quyết định gì (request vẫn `pending`). Run không nhận được ghi chú (ví dụ `exec`) được đếm riêng: `noted for N run(s); skipped M run(s) that cannot receive notes`. Ghi chú chỉ được giao **giữa các lượt**: đến giữa lượt thì được giữ lại, gộp thành một message `user` và gửi khi lượt hiện tại kết thúc (agent làm thêm một lượt để xử lý nó); nếu run `claude` đang chờ trả lời câu hỏi cuối lượt thì gửi ngay; run agy / codex / `local` (CLI dạng server, mỗi lúc chỉ một lượt) thì giữ lại và gửi **cùng** câu trả lời trong một message (câu trả lời, dòng trống, rồi các ghi chú); nếu câu hỏi bị từ chối / hết hạn thì run kết thúc và ghi chú đang giữ bị bỏ.
 - Agent được dặn hỏi khi thiếu thông tin, không tự đoán (Claude: `AskUserQuestion`; agy: `ask_user`). **Câu hỏi cuối lượt (M2, `claude`):** nếu agent kết thúc lượt bằng câu hỏi thay vì gọi tool (dòng không rỗng cuối cùng của kết quả, sau khi bỏ khoảng trắng và các ký tự `*` `_` `"` `` ` `` `)` ở cuối, kết thúc bằng `?` hoặc `？`), herd tạo request `question` (đoạn cuối, tối đa 2000 ký tự), run vào `Waiting`, và `herd answer` gửi câu trả lời như message `user` kế tiếp **trong cùng process** (không dùng `--resume`). Mỗi lúc chỉ một câu hỏi như vậy đang chờ. Bạn `deny` hoặc request hết hạn → run kết thúc với kết quả cuối cùng, không treo. `herd profile check` không bao giờ chờ cơ chế này.
 
+### Sandbox Linux (M7)
+
+Đặt `sandbox = true` cho một profile thì agent của profile đó (và mọi tiến trình con cháu) chạy dưới **Landlock**: chỉ ghi được vào các thư mục sau, phần còn lại của ổ đĩa là chỉ đọc.
+
+- **Được ghi:** worktree của run; `config_dir` và `home` của profile (nếu có); từng thư mục trong `sandbox_write` (phải là **thư mục**, tồn tại, tuyệt đối, không có `..`; cần `sandbox = true`, lỗi cấu hình: `profiles.{id}.sandbox_write needs sandbox = true` / `profiles.{id}.sandbox_write entries must be absolute paths without ..`); `/tmp`, `/var/tmp`, `/dev/shm` và `$TMPDIR` (nếu tồn tại); ghi vào file đã có trong `/dev` (tty, `/dev/null`); riêng kind `antigravity`: ba file `herd.db`, `-wal`, `-shm` (xem giới hạn bên dưới).
+- **Không được ghi:** thư mục git chung của repo (nên trong run có sandbox, các lệnh git ghi vào repo như `add`, `commit`, `stash` thất bại; `git status` / `git diff` vẫn chạy, và herd vẫn tự commit cuối run); `.herd/` trừ DB cho agy; phần còn lại của ổ đĩa. Vì `.git/config` nằm trong thư mục git chung nên run có sandbox cũng không sửa được nó.
+- **Giới hạn:**
+  - Sandbox **chỉ chặn ghi**, không chặn đọc và không chặn mạng.
+  - Landlock ABI < 3 không chặn `truncate(2)` ngoài các đường dẫn được phép (`herd profile check` nói rõ).
+  - Với agy, agent ghi được DB của herd (`herd __mcp` là tiến trình con của agy cần ghi), nên có thể tự trả lời request của chính nó: sandbox không bảo vệ hộp duyệt khỏi agy.
+  - Verify và các lệnh git của herd chạy **ngoài** sandbox.
+  - macOS chưa có sandbox. Profile `sandbox = true` bị từ chối từ đầu (`task add` / `plan approve` / `plan amend` / `reassign` / `task edit --agents`): `profile "{p}" has sandbox = true, but {lý do}` (ngoài Linux: `the sandbox needs Linux (Landlock); this system is {OS}`; kernel không có Landlock: `Landlock is not available in this kernel: {lỗi}`).
+  - Run đã xếp hàng mà profile đổi sang `sandbox = true` sau đó, hoặc một thư mục bắt buộc bị thiếu, thì run `Failed(sandbox-unavailable)` với dòng `cannot sandbox the agent: {lý do}` (herd không bao giờ chạy agent không sandbox thay thế; trạng thái profile không đổi). Worktree và branch của run đó được giữ như các lỗi khởi động khác. `herd resume` không kiểm sandbox trước: run được resume sẽ lỗi `sandbox-unavailable`, khi đó chỉ còn `herd reassign`.
+  - `herd profile check` in thêm một dòng mỗi profile `sandbox = true`: `{id}: sandbox on (Landlock ABI {n})` (kèm `; truncate(2) outside the allowed paths is not blocked below ABI 3` khi n < 3) hoặc `{id}: sandbox unavailable: {lý do}`; dòng này không đổi mã thoát. Lượt deny-probe chạy dưới cùng sandbox (không có file DB của agy).
+- Chạy test Landlock thật cần kernel có Landlock: Docker Desktop không có, dùng VM Lima (`scripts/test-lima.sh`); xem [`docs/m7/linux.md`](docs/m7/linux.md). Nghiệm thu với CLI thật: [`docs/m7/probes/sandbox.md`](docs/m7/probes/sandbox.md).
+
 ### `herd tui`
 
 `herd tui` mở một giao diện terminal (ratatui) gồm ba khung — Tasks, Runs (của task đang chọn), Requests — và một khung chi tiết (đuôi log 200 dòng, diff, hoặc toàn bộ một request). Dữ liệu làm mới mỗi giây; herd cũng dọn run mất supervisor mỗi 10 giây, như `herd status`. TUI **chỉ xem và trả lời hộp duyệt**: nó ghi đúng những gì `herd approve|deny|answer [--all]` ghi (cộng việc dọn run mất supervisor); `pick`, `merge`, `abort`, `reassign` vẫn dùng CLI.
@@ -227,6 +243,8 @@ config_dir     = "/Users/you/.herd/profiles/claude-max"   # đường dẫn tuy�
 max_concurrent = 2
 auto_approve   = ["cargo test", "cargo build", "git diff", "git status"]
 # blocking_approval = true     # mặc định; false = park-and-resume (xem "Hộp duyệt"); không dùng cho kind "exec"
+# sandbox       = false        # true = agent chạy dưới Landlock, chỉ ghi được vài thư mục (xem "Sandbox Linux (M7)")
+# sandbox_write = ["/home/you/.cache/sccache"]   # thư mục tuyệt đối (không có ".."), cần sandbox = true
 
 [profiles.codex-plus]
 kind           = "codex"
@@ -386,16 +404,16 @@ Các trường hợp còn lại (không có mã phiên, `exec`, mất worktree, 
 - Hộp duyệt một chiều: agent chỉ tạo request; `herd approve/deny/answer` từ chối chạy bên trong agent (`HERD_RUN_ID`) và cần TTY. `herd __mcp` có token ngẫu nhiên 32 byte riêng mỗi run (env `HERD_MCP_TOKEN`, lưu ở `runs.mcp_token`), kiểm tra ở mọi lời gọi: run đã kết thúc / sai run / không có token → `herd: not authorized for this run`, không tạo request. Transcript và stderr được che token. `notifications/cancelled` cho một lời gọi `ask_user` đang chờ, hoặc stdin đóng (với mọi lời gọi đang chờ) → request tương ứng thành `expired` ngay (run rời `Waiting`); lời gọi đã huỷ không được trả lời. **Giới hạn:** agent vẫn đọc được DB trên đĩa; token chỉ ngăn nhầm lẫn giữa các run, không phải ranh giới bảo mật. **Giới hạn thiết kế:** một agent có pty có thể vượt qua chặn `HERD_RUN_ID` bằng `env -u HERD_RUN_ID herd approve …`; chặn này chỉ ngăn lỗi vô tình, không phải ranh giới bảo mật.
 - **Verify chạy code do agent viết mà không hỏi.** `[verify].commands` (cả lần verify lại trong `herd merge`) chạy trong worktree với code agent vừa viết (build script, test, ...). Chỉ verify run của agent bạn tin ở mức đó. Sau mỗi lệnh, herd kill cả process group của lệnh đó.
 - **Quy tắc đường dẫn chỉ chặn yêu cầu sửa file**, không chặn code do lệnh được duyệt chạy.
-- **Profile chưa từng probe được coi là dùng được.** Chạy `herd profile check` trước khi giao việc. Lượt probe chạy trong một thư mục rỗng tạm thời, nên quy tắc trong `.claude/settings*.json` của **project** không được probe kiểm tra.
+- **Profile chưa từng check không dùng được (M7).** Profile kind khác `exec` mà chưa có trạng thái thì bị từ chối: `profile "{p}" has never been checked (run `herd profile check {p}`)`; `herd dispatch` coi nó là chờ (`profile {p} unusable`). `herd profile login` ghi `ok` nên đăng nhập qua herd tính là đã check; `profile check --no-probe` và lượt probe kết thúc `failed` không ghi trạng thái nên vẫn bị từ chối. Còn lệch: `herd profile list` vẫn hiện profile chưa check là `ok`. Lượt probe chạy trong một thư mục rỗng tạm thời, nên quy tắc trong `.claude/settings*.json` của **project** không được probe kiểm tra.
 - herd tự gọi git trên worktree của run với git dir lấy từ repo chính (không tin file `.git` trong worktree, agent có thể sửa nó), tắt hook và `core.fsmonitor`, và chỉ commit khi HEAD của worktree đúng là branch `herd/<task>/<profile>`.
 - **Cấu hình của người dùng có thể âm thầm duyệt thay herd** (M-1 đã gặp: Claude `defaultMode = auto`, hook `PreToolUse` trả allow, sandbox tự duyệt Bash; agy nạp MCP toàn cục). herd cô lập cấu hình của từng CLI, và `herd profile check` chạy một lượt thử có trả **deny**: không nhận được yêu cầu duyệt → profile bị đánh dấu `unsafe-auto-approve` và không được dùng.
 - Lệnh verify do planner viết vào plan mà không có trong `herd.toml` được liệt kê và phải xác nhận riêng khi `herd plan approve` (`[y/N]` trên TTY, hoặc `--yes`; không TTY mà thiếu `--yes` → từ chối).
 - Planner chạy trong worktree riêng và không thể tự duyệt plan: `herd plan approve` từ chối khi có `HERD_RUN_ID` (chặn này có giới hạn đã nêu ở trên: agent có pty vượt được bằng `env -u HERD_RUN_ID`, nên chỉ ngăn lỗi vô tình). herd chỉ chạy task do bạn tạo (`task add`) hoặc duyệt (`plan approve`), không tự tạo task từ output của agent.
 - Với hàng đợi (M2), run có thể khởi chạy khi bạn không ngồi trước máy: chạy `herd profile check` **trước** `herd plan approve`.
 - **Giới hạn M3 còn mở:** adapter Codex / `local` chưa được thử với CLI thật; prompt của lượt probe viết "Use the Bash tool" (cách nói của claude) nên chưa rõ agy / codex thật có phát sinh yêu cầu `COMMAND` không; prompt của `exec` đi qua biến môi trường (prompt `reassign` rất lớn có thể chạm giới hạn đối số trên Linux). Agy: MCP toàn cục luôn hỏi; cô lập `home` của agy chưa kiểm chứng với CLI thật.
-- **Giới hạn M1 còn mở:** profile chưa từng `profile check` vẫn dùng được; git của herd vẫn đọc config git dùng chung (filter driver).
+- **Giới hạn M1 còn mở:** git của herd vẫn đọc config git dùng chung (filter driver); run có sandbox thì không ghi được `.git/config` nhưng git của herd (ngoài sandbox) vẫn đọc nó.
 - Timeout git / gh (M5): `[git].timeout` (mặc định `5m`) áp cho mọi lệnh git và gh herd chạy; quá hạn thì cả process group bị SIGKILL và lệnh báo `git … timed out after N s` (không retry). Lệnh chậm hợp lệ (lần `git push` đầu của một nhánh lớn, `git worktree add` với LFS) có thể vượt mặc định: tăng `[git].timeout`. Nếu git bị kill để lại `index.lock`, lỗi ghi thêm đường dẫn của nó: xoá file đó khi không còn tiến trình git nào chạy, rồi xem `git status` (herd không tự xoá). `git rebase` của herd quá hạn mà còn dở thì herd chạy `rebase --abort`; nếu không được, lỗi ghi lệnh cần chạy (`git -C <worktree> rebase --abort`). Lệnh git / gh cần nhập từ terminal (ssh hỏi passphrase hoặc host key) bị dừng ngay và báo `… needs terminal input …`: thêm key vào ssh-agent hoặc tự chạy lệnh. `Ctrl-C` trong lúc `herd merge` chỉ dừng herd, không dừng lệnh git / gh đang chạy (nó chạy tiếp tới khi xong hoặc hết timeout của nó). Sau khi tiến trình con thoát, herd chờ tối đa 500 ms cho mỗi pipe đóng nên tiến trình con cháu tách rời không làm herd treo.
-- Linux: tùy chọn sandbox (landlock / bubblewrap) — xem Roadmap.
+- Linux: `sandbox = true` (Landlock, chỉ chặn ghi) — xem "Sandbox Linux (M7)"; macOS chưa có sandbox.
 
 ## Chính sách nhà cung cấp
 
@@ -480,8 +498,14 @@ Kết quả: [`docs/PLAN.md`](docs/PLAN.md), fixture trong `docs/m1/fixtures/`.
 - [x] Tồn đọng M5: lời nhắc `index.lock` có sẵn từ trước, ECHILD không `killpg`, cảnh báo khi `gh pr list` lỗi, ghi chú PR của `reassign` kể cả khi không khởi động được, lỗi CLI được làm sạch, TUI (cuộn log neo từ đáy, độ rộng hiển thị của thanh, đọc đuôi transcript 256 KiB cuối, request mồ côi hiện `?`)
 - [ ] Nghiệm thu thủ công resume / park với CLI thật — xem `docs/m6/probes/resume.md` và `docs/PLAN.md`
 
-**Sau M6**
-- [ ] Sandbox Linux, daemon nếu cần realtime
+**M7 — sandbox Linux và test trên Linux**
+- [x] Profile `sandbox = true` / `sandbox_write`: Landlock chỉ cho ghi worktree, `config_dir` / `home`, `/tmp`…; `Failed(sandbox-unavailable)`; dòng sandbox trong `herd profile check`
+- [x] Profile chưa từng check bị từ chối (trừ `exec`); `herd profile login` tính là đã check
+- [x] Chạy gate trên Linux: `scripts/test-linux.sh` (Docker), `scripts/test-lima.sh` (VM Lima có Landlock) — [`docs/m7/linux.md`](docs/m7/linux.md); sửa lỗi nhỏ của M6 (đuôi transcript quá dài trong TUI, lời nhắc `index.lock`), sửa test chập chờn `lock_present_before_is_not_blamed`
+- [ ] Nghiệm thu sandbox với CLI thật trên Linux — xem `docs/m7/probes/sandbox.md` và `docs/PLAN.md`
+
+**Sau M7**
+- [ ] Daemon nếu cần realtime, sandbox macOS
 
 ## Non-goals
 
