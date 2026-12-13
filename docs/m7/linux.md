@@ -16,9 +16,17 @@ Lệnh: `scripts/test-linux.sh [cargo args…]`. Không có đối số thì ch�
 
 ## Test Landlock (Task 3)
 
-`crates/herd-cli/tests/sandbox_unit.rs` cần kernel có Landlock. Trên kernel không có, mỗi test in `skipped: Landlock is not available in this kernel: …` và return sớm (test `unavailable_kernel_refuses_to_prepare` kiểm rằng `prepare` trả đúng lý do đó). Vì vậy trên Docker Desktop **phần chạy thật của sandbox (Review Focus 1–3) chưa được kiểm**: cần chạy `HERD_REQUIRE_LANDLOCK=1 cargo test -p herd-cli --test sandbox_unit -- --nocapture` trên một máy Linux có Landlock (kernel ≥ 5.13, `landlock` trong `/sys/kernel/security/lsm`) và ghi ABI ở đây.
+Docker Desktop không có Landlock, nên hai harness có hai việc khác nhau:
 
-- ABI Landlock đo được: chưa có (Docker Desktop 6.10.14-linuxkit không có Landlock).
+- `scripts/test-linux.sh` (Docker): chỉ kiểm build/clippy trên Linux và nhánh "không có sandbox". Các test cần Landlock trong `crates/herd-cli/tests/sandbox_unit.rs` in `skipped: Landlock is not available in this kernel: …` rồi return sớm; `unavailable_kernel_refuses_to_prepare` kiểm `prepare` trả đúng lý do đó.
+- `scripts/test-lima.sh [cargo args…]` (Lima VM `herd-landlock`): chạy test Landlock thật. Script đặt `HERD_REQUIRE_LANDLOCK=1`, nên một test bị bỏ qua sẽ tính là thất bại. Không có đối số thì chạy gate đầy đủ (build, test, clippy, offline). Script không tự tạo VM; nếu VM chưa có hoặc đang dừng, nó báo lỗi và in lệnh `limactl start --name=herd-landlock template:ubuntu-24.04` cùng các bước cài toolchain. Cargo chạy offline với `CARGO_HOME=~/.cargo-herd` (`registry` là symlink tới `~/.cargo/registry` của host, mount chỉ-đọc) và `CARGO_TARGET_DIR=~/herd-target` trên đĩa VM.
+
+### Lima VM
+
+- `herd-landlock`: Ubuntu 24.04, vz, aarch64, kernel `6.8.0-147-generic`; `/sys/kernel/security/lsm` = `lockdown,capability,landlock,yama,apparmor`; rustup stable 1.100.1 (có clippy).
+- **ABI Landlock đo được (`availability_reports_abi`): 4.** Ở ABI 4, `TRUNCATE` (ABI ≥ 3) và `REFER` (ABI ≥ 2) đều có trong `WRITE_SET`.
+- `scripts/test-lima.sh test -p herd-cli --test sandbox_unit -- --nocapture`: 10/10 qua, không test nào bị bỏ qua: `availability_reports_abi`, `child_writes_only_allowed_dirs`, `parent_stays_unrestricted`, `symlinked_allowed_dir`, `rename_out_of_allowed_dir_denied` (ở ABI 4, rename giữa hai thư mục cùng được phép cũng thành công), `missing_required_dir_is_an_error`, `missing_optional_dir_is_skipped`, `regular_file_rule_allows_writing_that_file_only`, `grandchild_is_restricted_too`, `unavailable_kernel_refuses_to_prepare` (không làm gì khi kernel có Landlock).
+- Gate đầy đủ `scripts/test-lima.sh`: thoát với mã 0. Có một test chỉ lỗi trong VM, đã sửa: `herd-verify` `timeout_kills_group`. Ngay sau SIGKILL, `kill(-pgid, 0)` vẫn trả 0, vì các thành viên mồ côi của group (`sleep 30 &`) chưa được init dọn (zombie). Test giờ thử lại tới 5 s cho tới khi gặp `ESRCH`; hành vi trên macOS không đổi.
 
 ## Kết quả
 

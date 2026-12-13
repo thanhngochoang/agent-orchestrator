@@ -97,12 +97,19 @@ async fn timeout_kills_group() {
         .trim()
         .parse()
         .unwrap();
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    assert_eq!(rc, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    // The killed members are orphans reaped by init (or a subreaper) on its
+    // own schedule; until then `kill(-pgid, 0)` still finds the zombies.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let err = loop {
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        if rc == -1 || std::time::Instant::now() > deadline {
+            assert_eq!(rc, -1);
+            break err;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(err, Some(libc::ESRCH));
 }
 
 #[tokio::test]

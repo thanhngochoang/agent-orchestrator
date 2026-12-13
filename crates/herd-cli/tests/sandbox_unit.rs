@@ -22,7 +22,12 @@ fn spec(dirs: &[&Path]) -> SandboxSpec {
 async fn run(spec: &SandboxSpec, script: &str, a: &Path, b: &Path) -> Output {
     let prepared = sandbox::prepare(spec).expect("prepare");
     let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c").arg(script).env("A", a).env("B", b);
+    cmd.arg("-c")
+        .arg(script)
+        .env("A", a)
+        .env("B", b)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     sandbox::apply(&mut cmd, &prepared);
     let child = cmd.spawn().expect("spawn");
     // The ruleset fd only has to live until spawn() returned.
@@ -180,8 +185,10 @@ async fn rename_out_of_allowed_dir_denied() {
         c.path(),
     )
     .await;
-    if o.status.success() {
-        assert!(abi >= 2);
+    if abi >= 2 {
+        assert!(o.status.success(), "abi {abi}: {}", stderr(&o));
+        assert!(c.path().join("g").exists());
+    } else if o.status.success() {
         assert!(c.path().join("g").exists());
     } else {
         assert!(a.path().join("g").exists());
