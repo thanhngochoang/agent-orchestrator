@@ -149,6 +149,11 @@ fn lock_present_before_is_not_blamed() {
     std::fs::create_dir_all(d.path().join(".git/info")).unwrap();
     std::fs::write(d.path().join(".git/info/attributes"), "*.txt filter=slow\n").unwrap();
     std::fs::write(wt.path.join("new.txt"), "x\n").unwrap();
+    // Make a tracked file stat-dirty with the same size, so git must hash it
+    // (through the filter) to know whether it changed. Without this the hang
+    // only happens when the entry is racily clean; otherwise git got to
+    // index.lock first and failed fast, which made this test flaky (~6%).
+    std::fs::write(wt.path.join("b.txt"), "x\n").unwrap();
     let lock = wt.git_dir.join("index.lock");
     std::fs::write(&lock, "").unwrap();
     let err = rebase(&wt.tree(), "refs/heads/main").unwrap_err();
