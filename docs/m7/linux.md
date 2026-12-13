@@ -15,12 +15,9 @@ Lệnh: `scripts/test-linux.sh [cargo args…]`. Không có đối số thì ch�
 ## Kết quả
 
 - `cargo test --offline` trên Linux: tất cả qua, không test nào bị ignore.
-- `cargo clippy`: image `rust:1-slim` không có clippy. Xem "Chưa làm".
+- `cargo clippy --all-targets -- -D warnings` trên Linux: sạch (image cài thêm thành phần `clippy` bằng `rustup component add clippy`).
+- `scripts/test-linux.sh` (build + test + clippy, offline) thoát với mã 0.
 
 ## Chưa sửa
 
 Không có test nào bị đánh dấu ignore.
-
-## Chưa làm
-
-- Image chưa có thành phần `clippy` (`rustup component add clippy` cần tải thêm từ mạng, chưa được duyệt). Cho tới khi có, bước clippy của `scripts/test-linux.sh` mặc định sẽ lỗi.

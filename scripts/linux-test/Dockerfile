@@ -5,3 +5,4 @@ RUN apt-get update \
 # Tests create commits, so git needs an identity.
 RUN git config --system user.name herd-test \
     && git config --system user.email herd-test@example.invalid
+RUN rustup component add clippy
