@@ -173,6 +173,56 @@ mod linux {
         assert_eq!(std::fs::read_to_string(extra.join("x")).unwrap(), "x\n");
     }
 
+    /// A writable directory containing the repo would let the agent write the
+    /// main tree, the git dir and the DB: the run fails instead.
+    #[tokio::test]
+    async fn sandbox_write_above_repo_fails_run() {
+        let Some(_) = landlock() else { return };
+        let env = TestEnv::outside_tmp();
+        let root = env.root();
+        let outside = env.repo.join("outside.txt");
+        let script = format!("echo out > '{}'", outside.display());
+        let toml = sh_profile(
+            "e",
+            &script,
+            &format!(
+                "sandbox_write = [{}]\n",
+                toml_edit::Value::from(root.to_str().unwrap())
+            ),
+        );
+        std::fs::write(&env.paths.config, &toml).unwrap();
+        let reason = format!(
+            "{} contains or is inside the repository {}; the agent could write the main working tree",
+            root.display(),
+            env.repo.display()
+        );
+        let run = env.start_run("e").await;
+        let r = env.wait_terminal(&run).await;
+        assert_eq!(
+            r.state,
+            RunState::Failed(herd_core::state::FailureKind::SandboxUnavailable),
+            "{}",
+            env.supervisor_log(&run)
+        );
+        let want = format!("cannot sandbox the agent: {reason}");
+        let herd_lines = stream_lines(&env, &run, "herd");
+        assert!(herd_lines.contains(&want), "{herd_lines:?}");
+        assert!(env.supervisor_log(&run).contains(&want));
+        assert!(!outside.exists());
+        // Refused up front too, and `profile check` names the reason.
+        env.herd(["task", "add", "T", "--agents", "e", "--allow-overlap"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(format!(
+                "profile \"e\" has sandbox = true, but {reason}"
+            )));
+        env.herd(["profile", "check", "--no-probe", "e"])
+            .assert()
+            .stdout(predicates::str::contains(format!(
+                "e: sandbox unavailable: {reason}\n"
+            )));
+    }
+
     #[tokio::test]
     async fn sandboxed_run_cannot_write_herd_db() {
         let Some(_) = landlock() else { return };

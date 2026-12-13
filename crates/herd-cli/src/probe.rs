@@ -104,6 +104,7 @@ fn probe_sandbox(
     let tmpdir = std::env::var_os("TMPDIR").map(PathBuf::from);
     let mut spec = sandbox::spec_for(p, scratch, paths, tmpdir.as_deref());
     spec.files.clear();
+    sandbox::check_spec(&spec, scratch, paths).map_err(failed)?;
     sandbox::prepare(&spec).map(Some).map_err(failed)
 }
 

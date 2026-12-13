@@ -72,14 +72,17 @@ pub(crate) fn require_main_commit(paths: &HerdPaths, cfg: &HerdConfig) -> Result
 /// `needs-login`, ...); `None` when it is usable or only in a cooldown,
 /// which ends on its own so the task queues.
 pub(crate) async fn unusable_profile_error(
+    paths: &HerdPaths,
     store: &Store,
     cfg: &HerdConfig,
     p: &ProfileId,
 ) -> Result<Option<String>> {
     // First: no status (not even a never-checked exec profile) makes a
-    // sandboxed profile usable on a system without the sandbox.
-    if cfg.profiles.get(p.as_str()).is_some_and(|c| c.sandbox)
-        && let Err(reason) = crate::sandbox::availability()
+    // sandboxed profile usable on a system without the sandbox, or with a
+    // writable directory that overlaps the repository.
+    if let Some(c) = cfg.profiles.get(p.as_str()).filter(|c| c.sandbox)
+        && let Err(reason) =
+            crate::sandbox::availability().and_then(|_| crate::sandbox::check_profile(c, paths))
     {
         return Ok(Some(format!(
             "profile \"{p}\" has sandbox = true, but {}",
@@ -118,12 +121,13 @@ pub(crate) async fn unusable_profile_error(
 
 /// Refuses profiles the user must fix first; see `unusable_profile_error`.
 pub(crate) async fn refuse_unusable_profiles(
+    paths: &HerdPaths,
     store: &Store,
     cfg: &HerdConfig,
     profiles: &[ProfileId],
 ) -> Result<()> {
     for p in profiles {
-        if let Some(e) = unusable_profile_error(store, cfg, p).await? {
+        if let Some(e) = unusable_profile_error(paths, store, cfg, p).await? {
             bail!("{e}");
         }
     }
@@ -150,7 +154,7 @@ pub async fn add_task(paths: &HerdPaths, args: AddArgs) -> Result<(String, i32)>
     warn_unignored_worktree_root(&cfg);
 
     let store = open_store(paths).await?;
-    refuse_unusable_profiles(&store, &cfg, &profiles).await?;
+    refuse_unusable_profiles(paths, &store, &cfg, &profiles).await?;
 
     let prompt = args.prompt.unwrap_or_else(|| args.title.clone());
     let task = store
@@ -357,7 +361,7 @@ pub async fn edit_task(paths: &HerdPaths, task: &str, args: EditArgs) -> Result<
         Some(a) => {
             let cfg = load_config(paths)?;
             let profiles = parse_agents(&cfg, a)?;
-            refuse_unusable_profiles(&store, &cfg, &profiles).await?;
+            refuse_unusable_profiles(paths, &store, &cfg, &profiles).await?;
             Some(profiles)
         }
         None => None,

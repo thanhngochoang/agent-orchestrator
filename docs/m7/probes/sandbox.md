@@ -7,7 +7,7 @@ Tham chiếu: README mục "Sandbox Linux (M7)".
 ## Các bước
 
 1. `herd profile check`: với mỗi profile có `sandbox = true` phải in `{id}: sandbox on (Landlock ABI {n})`. Ghi lại ABI. Nếu in `sandbox unavailable: …` thì dừng, kernel không dùng được.
-2. Với từng profile (claude, antigravity, codex; local nếu có), thêm `sandbox = true` vào `herd.toml`, rồi chạy lại `herd profile check <profile>`. Lượt deny-probe chạy dưới cùng sandbox: phải ra `Verified` (có ask `COMMAND`), không phải `failed: cannot sandbox the agent: …`.
+2. Với từng profile (claude, antigravity, codex; local nếu có), thêm `sandbox = true` vào `herd.toml`, rồi chạy lại `herd profile check <profile>`. Lượt deny-probe chạy dưới cùng sandbox: phải ra `approval: verified` (có ask `COMMAND`), không phải một probe thất bại có lý do `cannot sandbox the agent: …` (dòng `approval: failed: cannot sandbox the agent: …`).
 3. Giao một task nhỏ có sửa file và chạy test: `herd task add "sandbox smoke" --agents <profile> --prompt "<sửa một file, chạy cargo test>" --scope <thư mục>` (hoặc lệnh build tương ứng của repo thử). Duyệt các request như bình thường.
 4. Khi run xong, tìm lỗi ghi ngoài ý muốn trong transcript:
    `grep -n -i "permission denied\|operation not permitted\|read-only file system" .herd/runs/<run>/transcript.jsonl`

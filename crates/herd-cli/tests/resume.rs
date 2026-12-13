@@ -683,3 +683,35 @@ async fn exec_sql(db: &Path, sql: &str) {
     sqlx::query(sql).execute(&mut conn).await.unwrap();
     conn.close().await.unwrap();
 }
+
+/// Like `task add`: a `sandbox = true` profile whose sandbox cannot be set
+/// up (no Landlock here, or on Linux the temp repo beneath /tmp) is refused
+/// before the run is claimed.
+#[tokio::test]
+async fn resume_refuses_unavailable_sandbox() {
+    let env = TestEnv::with_fake_claude("c", &first_claude(), "");
+    let run = really_lost(&env, &second_claude()).await;
+    let mut toml = std::fs::read_to_string(&env.paths.config).unwrap();
+    toml.push_str("sandbox = true\n");
+    std::fs::write(&env.paths.config, toml).unwrap();
+    let out = env.herd(["resume", "task-1"]).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        stderr.contains("profile \"c\" has sandbox = true, but "),
+        "{stderr}"
+    );
+    if !cfg!(target_os = "linux") {
+        assert!(
+            stderr.contains(&format!(
+                "profile \"c\" has sandbox = true, but the sandbox needs Linux (Landlock); this system is {}",
+                std::env::consts::OS
+            )),
+            "{stderr}"
+        );
+    }
+    // Nothing claimed.
+    let r = env.store().await.get_run(&run).await.unwrap().unwrap();
+    assert_eq!(r.state, RunState::Failed(FailureKind::SupervisorLost));
+    assert_eq!(r.resumes, 0);
+}

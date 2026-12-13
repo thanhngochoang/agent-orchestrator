@@ -361,7 +361,7 @@ pub fn create_worktree(
 }
 
 /// Absolute common git dir of the main repository at `repo`.
-fn common_dir(repo: &Path) -> Result<PathBuf, GitError> {
+pub fn common_dir(repo: &Path) -> Result<PathBuf, GitError> {
     let out = run_ok(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

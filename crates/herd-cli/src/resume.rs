@@ -135,6 +135,19 @@ pub async fn resume(paths: &HerdPaths, task: &str, agent: Option<&str>) -> Resul
         );
     }
 
+    // Same refusal as `task add`: never claim a run whose sandbox cannot be
+    // set up (it would only fail at start).
+    if let Some(c) = cfg.profiles.get(run.profile.as_str()).filter(|c| c.sandbox)
+        && let Err(reason) =
+            crate::sandbox::availability().and_then(|_| crate::sandbox::check_profile(c, paths))
+    {
+        bail!(
+            "profile \"{}\" has sandbox = true, but {}",
+            run.profile,
+            herd_core::text::sanitise(&reason)
+        );
+    }
+
     let now = now_ms();
     let started = store
         .resume_run(&run.id, |snap| {

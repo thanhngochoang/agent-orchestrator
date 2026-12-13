@@ -476,7 +476,7 @@ async fn start_agent(
     let sandbox = match crate::sandbox::prepare_for(profile, &worktree.path, paths) {
         Ok(s) => s,
         Err(reason) => {
-            let e = crate::sandbox::Unavailable(reason);
+            let e = crate::sandbox::Unavailable(herd_core::text::sanitise(&reason));
             if let Err(e2) = transcript.record("herd", &e.to_string()) {
                 return Err(anyhow::Error::new(e)
                     .context(format!("cannot write {}: {e2}", transcript_path.display())));

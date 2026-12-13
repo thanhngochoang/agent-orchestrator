@@ -329,6 +329,39 @@ async fn login_success_clears_needs_login() {
     assert_eq!(status_of(&env, "p").await, ProfileStatus::Ok);
 }
 
+/// `profile login` does not run the deny-probe, so it never counts as a
+/// check: a profile with no status row stays refused after it.
+#[tokio::test]
+async fn login_does_not_count_as_checked() {
+    let env = TestEnv::with_fake_claude("p", "", "");
+    // `with_fake_claude` records `ok`; drop that row (store kept).
+    let store = env.store().await;
+    drop(store);
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", env.paths.db.display()))
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM profile_status WHERE profile = 'p'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    env.herd(["profile", "login", "p"]).assert().success();
+    assert!(
+        env.store()
+            .await
+            .find_profile_status(&pid("p"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    env.herd(["task", "add", "T", "--agents", "p"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "profile \"p\" has never been checked (run `herd profile check p`)",
+        ));
+}
+
 #[test]
 fn static_probe_timeout_is_overridable() {
     let env = TestEnv::with_fake_claude("p", "", "");
@@ -778,11 +811,16 @@ fn sandbox_line(id: &str) -> String {
 
 #[test]
 fn profile_check_prints_sandbox_line() {
-    let env = TestEnv::with_config(
+    // Outside /tmp: a repo beneath a directory the agent may write makes the
+    // sandbox unavailable.
+    let env = TestEnv::outside_tmp();
+    std::fs::write(
+        &env.paths.config,
         "[profiles.zz]\nkind = \"exec\"\ncommand = [\"true\"]\nsandbox = true\n\n\
          [profiles.plain]\nkind = \"exec\"\ncommand = [\"true\"]\n\n\
          [profiles.aa]\nkind = \"exec\"\ncommand = [\"true\"]\nsandbox = true\n",
-    );
+    )
+    .unwrap();
     if cfg!(target_os = "linux") {
         if let Ok(abi) = herd_cli::sandbox::availability() {
             assert!(sandbox_line("aa").starts_with(&format!("aa: sandbox on (Landlock ABI {abi}")));

@@ -202,7 +202,7 @@ pub async fn reassign(
     if !cfg.profiles.contains_key(to.as_str()) {
         bail!("unknown profile '{to}' (see `herd profile list`)");
     }
-    if let Some(e) = crate::task::unusable_profile_error(&store, &cfg, &to).await? {
+    if let Some(e) = crate::task::unusable_profile_error(paths, &store, &cfg, &to).await? {
         bail!("{e}");
     }
     if runs.iter().any(|r| r.profile == to) {

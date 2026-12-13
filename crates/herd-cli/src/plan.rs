@@ -46,7 +46,7 @@ pub async fn plan_command(paths: &HerdPaths, goal: &str, agent: Option<&str>) ->
     require_main_commit(paths, &cfg)?;
     warn_unignored_worktree_root(&cfg);
     let store = open_store(paths).await?;
-    refuse_unusable_profiles(&store, &cfg, std::slice::from_ref(&id)).await?;
+    refuse_unusable_profiles(paths, &store, &cfg, std::slice::from_ref(&id)).await?;
 
     let all: Vec<ProfileId> = cfg
         .profiles
@@ -292,6 +292,7 @@ fn confirm(prompt: &str) -> Result<bool> {
 /// Errors for every distinct profile of `specs` that is not usable now, as
 /// `task add` requires.
 async fn unusable_profiles(
+    paths: &HerdPaths,
     store: &Store,
     cfg: &HerdConfig,
     specs: &[PlannedTaskSpec],
@@ -301,7 +302,7 @@ async fn unusable_profiles(
     for p in specs.iter().flat_map(|t| &t.agents) {
         if !seen.contains(&p) {
             seen.push(p);
-            if let Some(e) = unusable_profile_error(store, cfg, p).await? {
+            if let Some(e) = unusable_profile_error(paths, store, cfg, p).await? {
                 errors.push(e);
             }
         }
@@ -353,7 +354,7 @@ pub async fn plan_approve(paths: &HerdPaths, plan: &str, yes: bool) -> Result<St
         Err(errors) => bail!("{}", invalid_text(&errors).trim_end()),
     };
 
-    let errors = unusable_profiles(&store, &cfg, &specs).await?;
+    let errors = unusable_profiles(paths, &store, &cfg, &specs).await?;
     if !errors.is_empty() {
         bail!("{}", invalid_text(&errors).trim_end());
     }
@@ -579,7 +580,7 @@ pub async fn plan_amend(paths: &HerdPaths, plan: &str, yes: bool) -> Result<(Str
         .cloned()
         .chain(amend.update.iter().map(|(_, s)| s.clone()))
         .collect();
-    let errors = unusable_profiles(&store, &cfg, &touched).await?;
+    let errors = unusable_profiles(paths, &store, &cfg, &touched).await?;
     if !errors.is_empty() {
         return Ok((invalid_text(&errors) + &retry, 1));
     }
