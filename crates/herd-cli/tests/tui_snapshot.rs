@@ -186,3 +186,22 @@ async fn request_without_run_is_kept() {
     );
     assert!(snap.requests[0].line.contains("orphan"));
 }
+
+#[tokio::test]
+async fn tail_of_overlong_last_line() {
+    let env = TestEnv::new();
+    let run = env.new_run("claude").await;
+    std::fs::create_dir_all(env.run_dir(&run)).unwrap();
+    let mut text = serde_json::json!({"t_ms": 1, "stream": "stdout", "line": "short"}).to_string();
+    text.push('\n');
+    text.push_str(
+        &serde_json::json!({"t_ms": 2, "stream": "stdout", "line": "a".repeat(300 * 1024)})
+            .to_string(),
+    );
+    text.push('\n');
+    std::fs::write(env.run_dir(&run).join("transcript.jsonl"), text).unwrap();
+    assert_eq!(
+        transcript_tail(&env.paths, &run, 200).unwrap(),
+        vec!["herd: the last transcript line is longer than 256 KiB; see herd logs".to_string()]
+    );
+}

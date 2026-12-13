@@ -1513,6 +1513,47 @@ async fn resume_run_refuses_other_states() {
 }
 
 #[tokio::test]
+async fn resume_run_refuses_unknown_run() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("t", "p", &[]).await.unwrap();
+    let missing = herd_core::ids::RunId::new(&t, &pid("nobody"));
+    assert!(matches!(
+        s.resume_run(&missing, |_| Ok(())).await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn resume_run_refuses_wrong_task_state() {
+    let (_d, s) = open_tmp().await;
+    let t = s.create_task("t", "p", &[]).await.unwrap();
+    let done = s.create_run(&t, &pid("a")).await.unwrap();
+    let lost = s.create_run(&t, &pid("b")).await.unwrap();
+    s.set_session_id(&lost.id, "s1").await.unwrap();
+    s.set_run_state(&lost.id, &RunState::Failed(FailureKind::SupervisorLost))
+        .await
+        .unwrap();
+    s.set_run_state(&done.id, &RunState::Running).await.unwrap();
+    s.set_run_state(&done.id, &RunState::Verifying)
+        .await
+        .unwrap();
+    s.set_run_state(
+        &done.id,
+        &RunState::Done {
+            verify_passed: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    s.set_task_picked(&t, Some(&done.id)).await.unwrap();
+    s.set_task_merged(&t).await.unwrap();
+    assert!(matches!(
+        s.resume_run(&lost.id, |_| Ok(())).await,
+        Err(StoreError::TaskState { .. })
+    ));
+}
+
+#[tokio::test]
 async fn resume_run_needs_session() {
     let (_d, s) = open_tmp().await;
     let id = lost_run(&s).await;

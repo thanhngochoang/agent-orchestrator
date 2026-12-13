@@ -104,7 +104,10 @@ fn timed_out_rebase_that_cannot_be_aborted_names_recovery() {
     let lock = wt.git_dir.join("index.lock");
     if lock.exists() {
         assert!(
-            err.contains(&format!("git left {} behind", lock.display())),
+            err.contains(&format!(
+                "{} exists: the killed git left it behind",
+                lock.display()
+            )),
             "{err}"
         );
     }
@@ -125,7 +128,8 @@ fn timeout_names_stale_index_lock() {
     assert!(lock.exists(), "git should have left its lock");
     assert!(
         err.to_string().ends_with(&format!(
-            "; git left {} behind: remove it once no git process is running, then check git status",
+            "; {} exists: the killed git left it behind, or another git process created it \
+             meanwhile; remove it once no git process is running, then check git status",
             lock.display()
         )),
         "{err}"
@@ -150,7 +154,7 @@ fn lock_present_before_is_not_blamed() {
     let err = rebase(&wt.tree(), "refs/heads/main").unwrap_err();
     assert!(matches!(err, GitError::Timeout { .. }), "{err}");
     let text = err.to_string();
-    assert!(!text.contains("git left"), "{text}");
+    assert!(!text.contains("killed git left it behind"), "{text}");
     assert!(
         text.contains(&format!(
             "; {} exists (it was already there when this git command started): another git \

@@ -62,7 +62,8 @@ fn lock_note(left_behind: Option<&Path>, preexisting: bool) -> String {
             p.display()
         ),
         Some(p) => format!(
-            "; git left {} behind: remove it once no git process is running, then check git status",
+            "; {} exists: the killed git left it behind, or another git process created it \
+             meanwhile; remove it once no git process is running, then check git status",
             p.display()
         ),
         None => String::new(),
@@ -875,8 +876,9 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "git status timed out after 1 s; git left {} behind: remove it once no git \
-                 process is running, then check git status",
+                "git status timed out after 1 s; {} exists: the killed git left it behind, or \
+                 another git process created it meanwhile; remove it once no git process is \
+                 running, then check git status",
                 lock.display()
             )
         );

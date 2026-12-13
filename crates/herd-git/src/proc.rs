@@ -86,9 +86,7 @@ fn poll_child(pid: libc::pid_t) -> std::io::Result<Wait> {
     }
 }
 
-/// SIGKILLs the child's whole process group (stopped members die too), then
-/// reaps the child. The child is not reaped yet, so its pid (= the group id)
-/// cannot have been reused.
+/// SIGKILLs process group `pgid`.
 fn kill_group(pgid: libc::pid_t) {
     // SAFETY: the child led its own group (process_group(0)) and was not
     // reaped before this call, so the pgid is still ours.
@@ -97,6 +95,9 @@ fn kill_group(pgid: libc::pid_t) {
     }
 }
 
+/// SIGKILLs the child's whole process group (stopped members die too), then
+/// reaps the child. The child is not reaped yet, so its pid (= the group id)
+/// cannot have been reused.
 fn kill_and_reap(pid: libc::pid_t) {
     let mut status = 0;
     // A child someone else already reaped (ECHILD) no longer holds its pgid:

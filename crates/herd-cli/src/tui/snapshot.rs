@@ -117,6 +117,11 @@ pub fn transcript_tail(paths: &HerdPaths, run: &RunId, max_lines: usize) -> Resu
         }
         tail.push_back(sanitise(&expand_tabs(&format!("{stream}: {line}"))));
     }
+    if tail.is_empty() && start > 0 && max_lines > 0 {
+        return Ok(vec![sanitise(
+            "herd: the last transcript line is longer than 256 KiB; see herd logs",
+        )]);
+    }
     Ok(tail.into())
 }
 
